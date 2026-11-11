@@ -241,6 +241,13 @@ impl<const BACK: bool> LsbBits<'_, BACK> {
         self.count -= n;
     }
 
+    /// Step past `n` bits a [`Self::peek`] of at least `n` has just looked at.
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.acc >>= n;
+        self.count -= n;
+    }
+
     /// `n` bits, at most 32: one refill check for both the look and the step.
     #[inline(always)]
     fn read(&mut self, n: u32) -> u32 {
@@ -258,18 +265,61 @@ impl<const BACK: bool> LsbBits<'_, BACK> {
 fn prefix(vlc: &mut LsbBits<'_, true>) -> (u32, u32) {
     let b = vlc.peek(3);
     if b & 1 == 1 {
-        vlc.skip(1);
+        vlc.consume(1);
         (1, 0)
     } else if b & 2 == 2 {
-        vlc.skip(2);
+        vlc.consume(2);
         (2, 0)
     } else if b & 4 == 4 {
-        vlc.skip(3);
+        vlc.consume(3);
         (3, 1)
     } else {
-        vlc.skip(3);
+        vlc.consume(3);
         (5, 5)
     }
+}
+
+/// The cleanup segment's three streams: MagSgn forward from its start, MEL forward from its
+/// suffix, VLC backward from its end.
+struct Streams<'a> {
+    magsgn: LsbBits<'a, false>,
+    mel: Mel<'a>,
+    vlc: LsbBits<'a, true>,
+}
+
+/// The streams of the cleanup segment, the first `cleanup` bytes of `data`.
+fn streams(data: &[u8], cleanup: usize) -> Result<Streams<'_>> {
+    if cleanup < 2 || cleanup > data.len() {
+        return corrupt("an HT cleanup segment shorter than two bytes");
+    }
+    let lcup = cleanup;
+    let scup = (usize::from(data[lcup - 1]) << 4) | usize::from(data[lcup - 2] & 0x0f);
+    if scup < 2 || scup > lcup || scup > 4079 {
+        return corrupt("an HT cleanup segment's Scup out of range");
+    }
+    let pcup = lcup - scup;
+    let magsgn = LsbBits::forward(&data[..pcup], 0xff);
+    let mel = Mel {
+        bits: MelBits {
+            data,
+            pos: pcup,
+            end: lcup - 1,
+            acc: 0,
+            count: 0,
+            unstuff: false,
+        },
+        k: 0,
+        zeros: 0,
+        one: false,
+    };
+    // VLC: backward from the upper nibble of the cleanup segment's second last byte.
+    let mut vlc = LsbBits::backward(&data[pcup..lcup - 2], false);
+    let d = u64::from(data[lcup - 2]);
+    let nibble = d >> 4;
+    vlc.acc = nibble;
+    vlc.count = if nibble & 7 == 7 { 3 } else { 4 };
+    vlc.unstuff = (d | 0x0f) > 0x8f;
+    Ok(Streams { magsgn, mel, vlc })
 }
 
 /// One code-block: `data` holds the cleanup segment (`cleanup` bytes) then the refinement
@@ -286,42 +336,22 @@ pub(crate) fn decode(
     causal: bool,
     out: &mut Vec<i32>,
 ) -> Result<()> {
-    if cleanup < 2 || cleanup > data.len() {
-        return corrupt("an HT cleanup segment shorter than two bytes");
-    }
+    let Streams {
+        mut magsgn,
+        mut mel,
+        mut vlc,
+    } = streams(data, cleanup)?;
     let lcup = cleanup;
-    let scup = (usize::from(data[lcup - 1]) << 4) | usize::from(data[lcup - 2] & 0x0f);
-    if scup < 2 || scup > lcup || scup > 4079 {
-        return corrupt("an HT cleanup segment's Scup out of range");
-    }
-    let pcup = lcup - scup;
     let tables = tables();
-    let mut magsgn = LsbBits::forward(&data[..pcup], 0xff);
-    let mut mel = Mel {
-        bits: MelBits {
-            data,
-            pos: pcup,
-            end: lcup - 1,
-            acc: 0,
-            count: 0,
-            unstuff: false,
-        },
-        k: 0,
-        zeros: 0,
-        one: false,
-    };
-    // VLC: backward from the upper nibble of the cleanup segment's second last byte.
-    let mut vlc = LsbBits::backward(&data[pcup..lcup - 2], false);
-    {
-        let d = u64::from(data[lcup - 2]);
-        let nibble = d >> 4;
-        vlc.acc = nibble;
-        vlc.count = if nibble & 7 == 7 { 3 } else { 4 };
-        vlc.unstuff = (d | 0x0f) > 0x8f;
-    }
 
     if passes <= 1 {
-        return cleanup_alone(&mut magsgn, &mut mel, &mut vlc, tables, p, w, h, out);
+        // Blocks of two bits a sample or more, most of whose samples are significant, are
+        // decoded without branching on each sample's significance.
+        return if 4 * lcup >= w * h {
+            cleanup_alone::<true>(&mut magsgn, &mut mel, &mut vlc, tables, p, w, h, out)
+        } else {
+            cleanup_alone::<false>(&mut magsgn, &mut mel, &mut vlc, tables, p, w, h, out)
+        };
     }
     let n = w * h;
     let mut sig = vec![false; n];
@@ -555,7 +585,7 @@ pub(crate) fn decode(
 /// no more than the row above it: the significance and exponents its contexts read.
 /// The streams are read as [`decode`] reads them, so the coefficients are its own.
 #[allow(clippy::too_many_arguments)]
-fn cleanup_alone(
+fn cleanup_alone<const DENSE: bool>(
     magsgn: &mut LsbBits<'_, false>,
     mel: &mut Mel<'_>,
     vlc: &mut LsbBits<'_, true>,
@@ -606,9 +636,9 @@ fn cleanup_alone(
                         let rho = if last_row { rho & 5 } else { rho };
                         u32::from(rho & 12 != 0)
                     };
-                    u32::from(above_sig[x] || above_sig[x + 1])
+                    u32::from(above_sig[x] | above_sig[x + 1])
                         | (left << 1)
-                        | (u32::from(above_sig[x + 2] || above_sig[x + 3]) << 2)
+                        | (u32::from(above_sig[x + 2] | above_sig[x + 3]) << 2)
                 };
                 let word = if c == 0 && mel.event() == 0 {
                     0
@@ -618,7 +648,7 @@ fn cleanup_alone(
                     if len == 0 {
                         return corrupt("an HT CxtVLC codeword the table lacks");
                     }
-                    vlc.skip(len);
+                    vlc.consume(len);
                     word
                 };
                 words[q] = word;
@@ -666,60 +696,60 @@ fn cleanup_alone(
                 us[qx + 1] = u[1];
             }
             for q in qx..pair_end {
-                let word = words[q];
+                let word = u32::from(words[q]);
                 let rho = (word >> 4) & 15;
                 let x = 2 * q;
-                let (top, bottom) = (&mut upper[x..x + 2], &mut lower[x..x + 2]);
-                top.fill(0);
-                bottom.fill(0);
-                if rho == 0 {
-                    continue;
-                }
-                let kappa = if initial || rho.count_ones() < 2 {
-                    1
-                } else {
+                let mut quad = [0_i32; 4];
+                if rho != 0 {
+                    // κ from the exponents above where two or more samples are significant past
+                    // the first line pair.
                     let emax = above_exp[x..x + 4].iter().copied().max().unwrap_or(0);
-                    u32::from(emax).saturating_sub(1).max(1)
-                };
-                let big_u = us[q] + kappa;
-                for k in 0..4 {
-                    if rho >> k & 1 == 0 {
-                        continue;
-                    }
-                    let ek = u32::from((word >> (12 + k)) & 1);
-                    let e1 = u32::from((word >> (8 + k)) & 1);
-                    let m = big_u.checked_sub(ek).filter(|&m| m <= 31).ok_or_else(|| {
-                        Error::Corrupt(
-                            "an HT sample with more magnitude bits than it can hold".into(),
-                        )
-                    })?;
-                    let v =
-                        u64::from(if m == 0 { 0 } else { magsgn.read(m) }) | (u64::from(e1) << m);
-                    let sx = x + k as usize / 2;
-                    // (2μ + 1) · 2^p, μ being v's magnitude part plus one.
-                    let value = ((v & !1) + 3) << p;
-                    if value > i32::MAX as u64 {
-                        // Samples past the block's edges are read but not kept.
-                        if sx < w && r + k as usize % 2 < h {
-                            return corrupt("an HT coefficient past 31 bits");
-                        }
-                        continue;
-                    }
-                    let value = if v & 1 == 1 {
-                        -(value as i32)
+                    let kappa = if initial || rho.count_ones() < 2 {
+                        1
                     } else {
-                        value as i32
+                        u32::from(emax).saturating_sub(1).max(1)
                     };
-                    if k % 2 == 0 {
-                        top[k as usize / 2] = value;
-                    } else {
-                        bottom[k as usize / 2] = value;
-                        if sx < w {
-                            below_sig[sx + 1] = true;
-                            below_exp[sx + 1] = (64 - (v | 1).leading_zeros()) as u8;
+                    let big_u = us[q] + kappa;
+                    // The quad's samples in turn (upper left, lower left, upper right, lower
+                    // right). In a dense block all four with no branch on their significance,
+                    // an insignificant one reading no bits and being zero; in a sparse one,
+                    // the significant ones alone.
+                    for k in 0..4 {
+                        let sig = (rho >> k) & 1;
+                        if !DENSE && sig == 0 {
+                            continue;
+                        }
+                        // U is at least one, so m is never below zero.
+                        let m = (big_u - ((word >> (12 + k)) & 1)) & 0_u32.wrapping_sub(sig);
+                        if m > 31 {
+                            return corrupt(
+                                "an HT sample with more magnitude bits than it can hold",
+                            );
+                        }
+                        let v = u64::from(magsgn.read(m)) | (u64::from((word >> (8 + k)) & 1) << m);
+                        let sx = x + k as usize / 2;
+                        // (2μ + 1) · 2^p, μ being v's magnitude part plus one.
+                        let value = (((v & !1) + 3) << p) & 0_u64.wrapping_sub(u64::from(sig));
+                        if value > i32::MAX as u64 {
+                            // Samples past the block's edges are read but not kept.
+                            if sx < w && r + k as usize % 2 < h {
+                                return corrupt("an HT coefficient past 31 bits");
+                            }
+                            continue;
+                        }
+                        let neg = (v & 1) as i32 & sig as i32;
+                        quad[k as usize] = ((value as i32) ^ -neg) + neg;
+                        if k & 1 == 1 && sx < w {
+                            below_sig[sx + 1] |= sig == 1;
+                            below_exp[sx + 1] |= ((64 - (v | 1).leading_zeros()) as u8)
+                                & (0_u8.wrapping_sub(sig as u8));
                         }
                     }
                 }
+                upper[x] = quad[0];
+                lower[x] = quad[1];
+                upper[x + 1] = quad[2];
+                lower[x + 1] = quad[3];
             }
             qx = pair_end;
         }
@@ -731,4 +761,100 @@ fn cleanup_alone(
         std::mem::swap(&mut above_exp, &mut below_exp);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The dense and the sparse cleanup kernels decode any block alike, whichever its density.
+    #[test]
+    fn dense_and_sparse_kernels_agree() {
+        let mut seed = 5_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let mut checked = 0;
+        for trial in 0..600 {
+            let (w, h) = (
+                [1, 3, 4, 17, 32, 64][trial % 6],
+                [1, 2, 5, 16, 33, 64][(trial / 6) % 6],
+            );
+            // From almost every sample significant down to almost none.
+            let keep = 1 + next() % 16;
+            let bits = 1 + next() % 14;
+            let q: Vec<i32> = (0..w * h)
+                .map(|_| {
+                    if next() % 16 >= keep {
+                        return 0;
+                    }
+                    let m = (next() % (1 << bits)) as i32;
+                    if next() % 2 == 0 { -m } else { m }
+                })
+                .collect();
+            let mb = (32
+                - q.iter()
+                    .map(|v| v.unsigned_abs())
+                    .max()
+                    .unwrap()
+                    .leading_zeros())
+            .max(2) as u8;
+            let Some(block) =
+                emuella_j2k_ht::encode_ht_cleanup_block(&q, w as u16, h as u16, w, mb).unwrap()
+            else {
+                continue;
+            };
+            let data = &block.segment;
+            let p = 1;
+            let run = |dense: bool| {
+                let mut out = Vec::new();
+                let Streams {
+                    mut magsgn,
+                    mut mel,
+                    mut vlc,
+                } = streams(data, data.len()).unwrap();
+                let got = if dense {
+                    cleanup_alone::<true>(
+                        &mut magsgn,
+                        &mut mel,
+                        &mut vlc,
+                        tables(),
+                        p,
+                        w,
+                        h,
+                        &mut out,
+                    )
+                } else {
+                    cleanup_alone::<false>(
+                        &mut magsgn,
+                        &mut mel,
+                        &mut vlc,
+                        tables(),
+                        p,
+                        w,
+                        h,
+                        &mut out,
+                    )
+                };
+                got.map(|()| out)
+            };
+            let (dense, sparse) = (run(true).unwrap(), run(false).unwrap());
+            assert_eq!(dense, sparse, "trial {trial}: {w} by {h}");
+            // Each coefficient twice its magnitude plus the half step, signed.
+            let want: Vec<i32> = q
+                .iter()
+                .map(|&v| {
+                    if v == 0 {
+                        0
+                    } else {
+                        v.signum() * (4 * v.abs() + 2)
+                    }
+                })
+                .collect();
+            assert_eq!(dense, want, "trial {trial}: {w} by {h}");
+            checked += 1;
+        }
+        assert!(checked > 400, "{checked} blocks");
+    }
 }
