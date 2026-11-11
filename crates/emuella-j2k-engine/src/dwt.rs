@@ -74,15 +74,16 @@ impl<T: Copy> Line<T> for Strip<'_, T> {
 /// Columns lifted together in a strip.
 const STRIP: usize = 64;
 
-/// The vertical pass of one level: `rh` rows of `rw` columns, `ph` low rows first, laid out by
-/// position, lifted by `line`, and written back.
+/// The vertical pass of one level over `rows` (each a level's row, or the part of it one
+/// thread takes), `ph` low rows first, laid out by position, lifted by `line`, and written back.
 fn inverse_columns<T: Copy + Default>(
-    plane: &mut [T],
-    stride: usize,
-    (rw, rh, ph, cas): (usize, usize, usize, usize),
+    rows: &mut [&mut [T]],
+    (ph, cas): (usize, usize),
     scratch: &mut Vec<T>,
     line: impl Fn(&mut Strip<'_, T>),
 ) {
+    let rh = rows.len();
+    let rw = rows.first().map_or(0, |r| r.len());
     let mut x0 = 0;
     while x0 < rw {
         let s = (rw - x0).min(STRIP);
@@ -90,26 +91,102 @@ fn inverse_columns<T: Copy + Default>(
         if scratch.len() < rh * s {
             scratch.resize(rh * s, T::default());
         }
-        for i in 0..rh {
+        for (i, row) in rows.iter().enumerate() {
             let pos = if i < ph {
                 cas + 2 * i
             } else {
                 1 - cas + 2 * (i - ph)
             };
-            scratch[pos * s..(pos + 1) * s]
-                .copy_from_slice(&plane[i * stride + x0..i * stride + x0 + s]);
+            scratch[pos * s..(pos + 1) * s].copy_from_slice(&row[x0..x0 + s]);
         }
         line(&mut Strip {
             buf: &mut scratch[..rh * s],
             s,
             n: rh,
         });
-        for y in 0..rh {
-            plane[y * stride + x0..y * stride + x0 + s]
-                .copy_from_slice(&scratch[y * s..(y + 1) * s]);
+        for (y, row) in rows.iter_mut().enumerate() {
+            row[x0..x0 + s].copy_from_slice(&scratch[y * s..(y + 1) * s]);
         }
         x0 += s;
     }
+}
+
+/// The samples of a level at which its passes are shared out between threads.
+const SHARED: usize = 1 << 16;
+
+/// Run `work` on each part, on a thread each but the first, which the calling thread takes.
+fn run_parts<P: Send>(parts: Vec<P>, work: impl Fn(P) + Sync) {
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next() else {
+        return;
+    };
+    if parts.len() == 0 {
+        work(first);
+        return;
+    }
+    let work = &work;
+    std::thread::scope(|s| {
+        for part in parts {
+            s.spawn(move || work(part));
+        }
+        work(first);
+    });
+}
+
+/// How many parts a level of `rw` by `rh` is shared out in on `threads` threads.
+fn parts_for(rw: usize, rh: usize, threads: usize) -> usize {
+    if rw * rh >= SHARED { threads.max(1) } else { 1 }
+}
+
+/// The first `rh` rows of `plane` (`stride` apart) in `parts` runs of whole rows, each a
+/// multiple of `step` rows but the last: (its rows, how many).
+fn row_parts<T>(
+    plane: &mut [T],
+    stride: usize,
+    rh: usize,
+    parts: usize,
+    step: usize,
+) -> Vec<(&mut [T], usize)> {
+    let per = rh.div_ceil(parts).next_multiple_of(step);
+    let mut out = Vec::with_capacity(parts);
+    let mut rest = plane;
+    let mut y = 0;
+    while y < rh {
+        let n = per.min(rh - y);
+        let take = (n * stride).min(rest.len());
+        let (part, after) = std::mem::take(&mut rest).split_at_mut(take);
+        out.push((part, n));
+        rest = after;
+        y += n;
+    }
+    out
+}
+
+/// The first `rw` columns of the first `rh` rows of `plane` (`stride` apart) in `parts` runs
+/// of whole strips: each part its rows' pieces.
+fn column_parts<T>(
+    plane: &mut [T],
+    stride: usize,
+    (rw, rh): (usize, usize),
+    parts: usize,
+) -> Vec<Vec<&mut [T]>> {
+    let per = rw.div_ceil(parts).next_multiple_of(STRIP);
+    let n = rw.div_ceil(per);
+    let mut out: Vec<Vec<&mut [T]>> = (0..n).map(|_| Vec::with_capacity(rh)).collect();
+    let mut rest = plane;
+    for _ in 0..rh {
+        let take = stride.min(rest.len());
+        let (row, after) = std::mem::take(&mut rest).split_at_mut(take);
+        rest = after;
+        let mut row = &mut row[..rw];
+        for part in &mut out {
+            let at = per.min(row.len());
+            let (piece, others) = std::mem::take(&mut row).split_at_mut(at);
+            part.push(piece);
+            row = others;
+        }
+    }
+    out
 }
 
 /// The vertical pass of one forward level: rows laid out by position lifted by `line`, then
@@ -283,28 +360,29 @@ fn row_53(row: &mut [i32], out: &mut [i32], sn: usize, cas: usize) {
     }
 }
 
-/// The reversible inverse transform of `plane` (`stride` columns) through `res`.
-pub(crate) fn inverse_53(plane: &mut [i32], stride: usize, res: &[Res]) {
-    let mut a = Vec::new();
-    let mut b = Vec::new();
+/// The reversible inverse transform of `plane` (`stride` columns) through `res`, on up to
+/// `threads` threads.
+pub(crate) fn inverse_53(plane: &mut [i32], stride: usize, res: &[Res], threads: usize) {
     for (rw, rh, pw, ph, casx, casy) in levels(res) {
         if rw == 0 || rh == 0 {
             continue;
         }
-        a.resize(rw.max(rh), 0);
-        b.resize(rw.max(rh), 0);
-        for y in 0..rh {
-            let row = &mut plane[y * stride..y * stride + rw];
-            if rw >= 4 {
-                row_53(row, &mut b[..rw], pw, casx);
-            } else {
-                interleave(row, &mut b[..rw], pw, casx);
-                line_53(&mut b[..rw], casx);
-                row.copy_from_slice(&b[..rw]);
+        let parts = parts_for(rw, rh, threads);
+        run_parts(row_parts(plane, stride, rh, parts, 1), |(rows, n)| {
+            let mut b = vec![0; rw];
+            for y in 0..n {
+                let row = &mut rows[y * stride..y * stride + rw];
+                if rw >= 4 {
+                    row_53(row, &mut b, pw, casx);
+                } else {
+                    interleave(row, &mut b, pw, casx);
+                    line_53(&mut b[..], casx);
+                    row.copy_from_slice(&b);
+                }
             }
-        }
-        inverse_columns(plane, stride, (rw, rh, ph, casy), &mut a, |x| {
-            line_53(x, casy)
+        });
+        run_parts(column_parts(plane, stride, (rw, rh), parts), |mut rows| {
+            inverse_columns(&mut rows, (ph, casy), &mut Vec::new(), |x| line_53(x, casy));
         });
     }
 }
@@ -428,72 +506,71 @@ fn lanes_97(buf: &mut [f32], s: usize, sn: usize, dn: usize, cas: usize) {
     lift_lanes(high, low, s, dn, mh, highs_left, -ALPHA);
 }
 
-/// The irreversible inverse transform of `plane` (`stride` columns) through `res`: rows eight
-/// at a time, columns in strips, each lane's arithmetic [`line_97`]'s.
-pub(crate) fn inverse_97(plane: &mut [f32], stride: usize, res: &[Res]) {
+/// The irreversible inverse transform of `plane` (`stride` columns) through `res`, on up to
+/// `threads` threads: rows eight at a time, columns in strips, each lane's arithmetic
+/// [`line_97`]'s.
+pub(crate) fn inverse_97(plane: &mut [f32], stride: usize, res: &[Res], threads: usize) {
     const LANES: usize = 8;
-    let mut buf = Vec::new();
     for (rw, rh, pw, ph, casx, casy) in levels(res) {
         if rw == 0 || rh == 0 {
             continue;
         }
+        let parts = parts_for(rw, rh, threads);
         // Rows: each row's lows then highs, as lanes.
-        let mut y0 = 0;
-        while y0 < rh {
-            let k = (rh - y0).min(LANES);
-            // Every element is written before it is read.
-            if buf.len() < rw * k {
-                buf.resize(rw * k, 0.0);
-            }
-            let rows = &mut plane[y0 * stride..];
-            if k == LANES {
-                gather::<LANES>(rows, stride, rw, &mut buf);
-            } else {
-                for j in 0..k {
-                    for (i, &v) in rows[j * stride..j * stride + rw].iter().enumerate() {
-                        buf[i * k + j] = v;
-                    }
-                }
-            }
-            lanes_97(&mut buf, k, pw, rw - pw, casx);
-            if k == LANES {
-                scatter::<LANES>(rows, stride, rw, pw, casx, &buf);
-            } else {
-                for j in 0..k {
-                    let row = &mut rows[j * stride..j * stride + rw];
-                    for i in 0..pw {
-                        row[casx + 2 * i] = buf[i * k + j];
-                    }
-                    for i in 0..rw - pw {
-                        row[1 - casx + 2 * i] = buf[(pw + i) * k + j];
-                    }
-                }
-            }
-            y0 += k;
-        }
-        // Columns, in strips: the low rows then the high rows are the lanes' lines.
-        let mut x0 = 0;
-        while x0 < rw {
-            let s = (rw - x0).min(STRIP);
-            if buf.len() < rh * s {
-                buf.resize(rh * s, 0.0);
-            }
-            for y in 0..rh {
-                buf[y * s..(y + 1) * s]
-                    .copy_from_slice(&plane[y * stride + x0..y * stride + x0 + s]);
-            }
-            lanes_97(&mut buf, s, ph, rh - ph, casy);
-            for y in 0..rh {
-                let at = if y % 2 == casy {
-                    (y - casy) / 2
+        run_parts(row_parts(plane, stride, rh, parts, LANES), |(part, n)| {
+            let mut buf = vec![0.0; rw * LANES.min(n)];
+            let mut y0 = 0;
+            while y0 < n {
+                let k = (n - y0).min(LANES);
+                let rows = &mut part[y0 * stride..];
+                if k == LANES {
+                    gather::<LANES>(rows, stride, rw, &mut buf);
                 } else {
-                    ph + (y - (1 - casy)) / 2
-                };
-                plane[y * stride + x0..y * stride + x0 + s]
-                    .copy_from_slice(&buf[at * s..(at + 1) * s]);
+                    for j in 0..k {
+                        for (i, &v) in rows[j * stride..j * stride + rw].iter().enumerate() {
+                            buf[i * k + j] = v;
+                        }
+                    }
+                }
+                lanes_97(&mut buf, k, pw, rw - pw, casx);
+                if k == LANES {
+                    scatter::<LANES>(rows, stride, rw, pw, casx, &buf);
+                } else {
+                    for j in 0..k {
+                        let row = &mut rows[j * stride..j * stride + rw];
+                        for i in 0..pw {
+                            row[casx + 2 * i] = buf[i * k + j];
+                        }
+                        for i in 0..rw - pw {
+                            row[1 - casx + 2 * i] = buf[(pw + i) * k + j];
+                        }
+                    }
+                }
+                y0 += k;
             }
-            x0 += s;
-        }
+        });
+        // Columns, in strips: the low rows then the high rows are the lanes' lines.
+        run_parts(column_parts(plane, stride, (rw, rh), parts), |mut rows| {
+            let width = rows.first().map_or(0, |r| r.len());
+            let mut buf = vec![0.0; rh * width.min(STRIP)];
+            let mut x0 = 0;
+            while x0 < width {
+                let s = (width - x0).min(STRIP);
+                for (y, row) in rows.iter().enumerate() {
+                    buf[y * s..(y + 1) * s].copy_from_slice(&row[x0..x0 + s]);
+                }
+                lanes_97(&mut buf, s, ph, rh - ph, casy);
+                for (y, row) in rows.iter_mut().enumerate() {
+                    let at = if y % 2 == casy {
+                        (y - casy) / 2
+                    } else {
+                        ph + (y - (1 - casy)) / 2
+                    };
+                    row[x0..x0 + s].copy_from_slice(&buf[at * s..(at + 1) * s]);
+                }
+                x0 += s;
+            }
+        });
     }
 }
 
@@ -1072,6 +1149,57 @@ pub(crate) fn atk_forward_i32(x: &mut [i32], cas: usize, kernel: &crate::markers
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inverse transforms give the general transform's samples, line by line, on one thread
+    /// and shared out between threads, bit for bit, levels large and small, at every origin's
+    /// parity.
+    #[test]
+    fn threads_leave_samples_alone() {
+        let mut seed = 3_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for (w, h, x0, y0, levels) in [
+            (64_usize, 64_usize, 0_u32, 0_u32, 3_u32),
+            (300, 257, 1, 0, 5),
+            (17, 300, 0, 1, 2),
+            (600, 601, 3, 5, 5),
+        ] {
+            let res: Vec<Res> = (0..=levels)
+                .map(|r| {
+                    let d = 1 << (levels - r);
+                    Res {
+                        x0: x0.div_ceil(d),
+                        y0: y0.div_ceil(d),
+                        x1: (x0 + w as u32).div_ceil(d),
+                        y1: (y0 + h as u32).div_ceil(d),
+                        bands: Vec::new(),
+                        split: (true, true),
+                    }
+                })
+                .collect();
+            let ints: Vec<i32> = (0..w * h).map(|_| (next() % 4000) as i32 - 2000).collect();
+            let floats: Vec<f32> = (0..w * h)
+                .map(|_| next() as f32 / 65536.0 - 128.0)
+                .collect();
+            // Each against the general transform's, a line at a time.
+            let (mut a, mut b, mut c) = (ints.clone(), ints.clone(), ints);
+            inverse_general(&mut a, w, &res, line_53_slice);
+            inverse_53(&mut b, w, &res, 1);
+            inverse_53(&mut c, w, &res, 3);
+            assert_eq!(a, b, "5-3 {w} by {h}");
+            assert_eq!(a, c, "5-3 {w} by {h}, threads");
+            let (mut a, mut b, mut c) = (floats.clone(), floats.clone(), floats);
+            inverse_general(&mut a, w, &res, line_97_slice);
+            inverse_97(&mut b, w, &res, 1);
+            inverse_97(&mut c, w, &res, 3);
+            let same =
+                |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same(&a, &b), "9-7 {w} by {h}");
+            assert!(same(&a, &c), "9-7 {w} by {h}, threads");
+        }
+    }
 
     /// The lanes' lifting is each line's, bit for bit, at every length and origin.
     #[test]

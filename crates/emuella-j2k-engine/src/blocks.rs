@@ -7,6 +7,7 @@ use emuella_j2k_tier1 as tier1;
 
 use crate::tile::{Band, Block};
 use crate::{Error, Result, Stop, unsupported};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(crate) struct BlockInput<'a> {
     pub block: &'a Block,
@@ -28,39 +29,61 @@ impl Scratch {
     }
 }
 
-/// Every job's coefficients, in order, on up to `threads` threads.
+/// Every job's coefficients, in order, on up to `threads` threads, each taking the next job
+/// left as it finishes one. A job that fails stops the taking of more; the error given is the
+/// first job's to fail in order, as on one thread.
 pub(crate) fn decode_all(
     jobs: &[(BlockInput<'_>, usize, usize)],
     threads: usize,
     stop: &Stop<'_>,
 ) -> Result<Vec<Vec<i32>>> {
-    let run = |part: &[(BlockInput<'_>, usize, usize)]| -> Result<Vec<Vec<i32>>> {
+    if threads <= 1 || jobs.len() < 2 * threads {
         let mut scratch = Scratch::new();
-        part.iter()
+        return jobs
+            .iter()
             .map(|(job, _, _)| {
                 stop.check()?;
                 decode_one(job, &mut scratch)
             })
-            .collect()
-    };
-    if threads <= 1 || jobs.len() < 2 * threads {
-        return run(jobs);
-    }
-    let chunk = jobs.len().div_ceil(threads);
-    std::thread::scope(|s| {
-        let handles: Vec<_> = jobs
-            .chunks(chunk)
-            .map(|part| s.spawn(move || run(part)))
             .collect();
-        let mut out = Vec::with_capacity(jobs.len());
-        for h in handles {
-            out.extend(
-                h.join()
-                    .map_err(|_| Error::Corrupt("a decoding thread panicked".into()))??,
-            );
+    }
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let run = || {
+        let mut scratch = Scratch::new();
+        let mut done = Vec::new();
+        while !failed.load(Ordering::Relaxed) {
+            let k = next.fetch_add(1, Ordering::Relaxed);
+            let Some((job, _, _)) = jobs.get(k) else {
+                break;
+            };
+            let got = stop.check().and_then(|()| decode_one(job, &mut scratch));
+            if got.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            done.push((k, got));
         }
-        Ok(out)
-    })
+        done
+    };
+    let mut slots: Vec<Option<Result<Vec<i32>>>> = Vec::new();
+    slots.resize_with(jobs.len(), || None);
+    std::thread::scope(|s| -> Result<()> {
+        let handles: Vec<_> = (0..threads).map(|_| s.spawn(run)).collect();
+        for h in handles {
+            let done = h
+                .join()
+                .map_err(|_| Error::Corrupt("a decoding thread panicked".into()))?;
+            for (k, got) in done {
+                slots[k] = Some(got);
+            }
+        }
+        Ok(())
+    })?;
+    // Jobs are taken in order, so every job before one that failed was decoded.
+    slots
+        .into_iter()
+        .map_while(|slot| slot)
+        .collect::<Result<Vec<_>>>()
 }
 
 fn decode_one(job: &BlockInput<'_>, scratch: &mut Scratch) -> Result<Vec<i32>> {

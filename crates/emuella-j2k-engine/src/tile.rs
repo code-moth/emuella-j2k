@@ -919,7 +919,7 @@ fn decode_tile(
                     dwt::atk_line_i32(x, cas, k)
                 });
             } else if style.decomposition.is_empty() {
-                dwt::inverse_53(&mut plane, w, &comp.res[..=top]);
+                dwt::inverse_53(&mut plane, w, &comp.res[..=top], threads);
             } else {
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], dwt::line_53_slice);
             }
@@ -941,7 +941,7 @@ fn decode_tile(
                     dwt::atk_line_f32(x, cas, k)
                 });
             } else if style.decomposition.is_empty() {
-                dwt::inverse_97(&mut plane, w, &comp.res[..=top]);
+                dwt::inverse_97(&mut plane, w, &comp.res[..=top], threads);
             } else {
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], dwt::line_97_slice);
             }
@@ -1122,7 +1122,8 @@ pub(crate) fn decode(
             y0,
             precision: comp.precision,
             signed: comp.signed,
-            data: crate::zeroed(samples as usize, "a delivered plane")?,
+            // Filled as tiles are delivered: in order where one tile covers it.
+            data: crate::reserved(samples as usize, "a delivered plane")?,
         });
     }
     // The tiles the area meets.
@@ -1173,12 +1174,30 @@ pub(crate) fn decode(
                 if xs >= xe || ys >= ye {
                     continue;
                 }
+                // A tile covering the whole plane writes its rows in order onto it, unwritten;
+                // others onto zeros.
+                let total = plane.width as usize * plane.height as usize;
+                let fresh = plane.data.is_empty()
+                    && (xs, xe, ys, ye)
+                        == (
+                            plane.x0,
+                            plane.x0 + plane.width,
+                            plane.y0,
+                            plane.y0 + plane.height,
+                        );
+                if !fresh && plane.data.len() != total {
+                    plane.data.resize(total, 0);
+                }
                 for y in ys..ye {
                     let src = (y - top.y0) as usize * tw + (xs - top.x0) as usize;
                     let dst =
                         (y - plane.y0) as usize * plane.width as usize + (xs - plane.x0) as usize;
                     let n = (xe - xs) as usize;
-                    let out = &mut plane.data[dst..dst + n];
+                    let out = Out {
+                        data: &mut plane.data,
+                        fresh,
+                        at: dst,
+                    };
                     // Up to 24 bits a sample, the bounds less the shift are exact in f32 and
                     // i32, so the clamp is made before the shift, over lanes.
                     let narrow = comp.precision <= 24;
@@ -1186,14 +1205,12 @@ pub(crate) fn decode(
                         Samples::Int(v) if narrow => {
                             let (l, h, k) =
                                 ((lo - shift) as i32, (hi - shift) as i32, shift as i32);
-                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
-                                *o = s.clamp(l, h) + k;
-                            }
+                            out.put(&v[src..src + n], |s| s.clamp(l, h) + k);
                         }
                         Samples::Int(v) => {
-                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
-                                *o = (i64::from(s) + shift).clamp(lo, hi) as i32;
-                            }
+                            out.put(&v[src..src + n], |s| {
+                                (i64::from(s) + shift).clamp(lo, hi) as i32
+                            });
                         }
                         Samples::Float(v) if comp.precision <= 22 => {
                             // Clamped to the bounds, then rounded to the nearest, ties to even,
@@ -1201,14 +1218,12 @@ pub(crate) fn decode(
                             // the same as rounding first for whole-number bounds, and over lanes.
                             let (l, h, k) =
                                 ((lo - shift) as f32, (hi - shift) as f32, shift as i32);
-                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
-                                *o = rounded_within(s, l, h) + k;
-                            }
+                            out.put(&v[src..src + n], |s| rounded_within(s, l, h) + k);
                         }
                         Samples::Float(v) if narrow => {
                             let (l, h, k) =
                                 ((lo - shift) as f32, (hi - shift) as f32, shift as i32);
-                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
+                            out.put(&v[src..src + n], |s| {
                                 // NaN as zero, as the cast below makes it.
                                 let s = if s.is_nan() { 0.0 } else { s };
                                 // round_even's arithmetic without its branches, so the loop
@@ -1216,30 +1231,64 @@ pub(crate) fn decode(
                                 const BIG: f32 = 8_388_608.0;
                                 let a = s.abs();
                                 let r = if a < BIG { (a + BIG) - BIG } else { a };
-                                *o = (r.copysign(s).max(l).min(h) as i32) + k;
-                            }
+                                (r.copysign(s).max(l).min(h) as i32) + k
+                            });
                         }
                         Samples::Float(v) => {
-                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
-                                *o = if s > i32::MAX as f32 {
+                            out.put(&v[src..src + n], |s| {
+                                if s > i32::MAX as f32 {
                                     hi as i32
                                 } else if s < i32::MIN as f32 {
                                     lo as i32
                                 } else {
                                     (i64::from(round_even(s) as i32) + shift).clamp(lo, hi) as i32
-                                };
-                            }
+                                }
+                            });
                         }
                     }
                 }
             }
         }
     }
+    // A plane no tile wrote is zeros.
+    for plane in &mut planes {
+        plane
+            .data
+            .resize(plane.width as usize * plane.height as usize, 0);
+    }
     // Part 2's non-linear point transform, last of all.
     for plane in &mut planes {
         apply_nlt(cs.main.nlt[plane.component], plane);
     }
     Ok(planes)
+}
+
+/// Where a delivered row goes: onto the end of a plane being written in order (`fresh`), or
+/// over its samples from `at`.
+struct Out<'a> {
+    data: &'a mut Vec<i32>,
+    fresh: bool,
+    at: usize,
+}
+
+impl Out<'_> {
+    #[inline(always)]
+    fn put<T: Copy>(self, src: &[T], f: impl Fn(T) -> i32) {
+        if self.fresh {
+            // Through a run kept in cache, so that the arithmetic runs over lanes.
+            let mut run = [0; 64];
+            for part in src.chunks(64) {
+                for (o, &s) in run.iter_mut().zip(part) {
+                    *o = f(s);
+                }
+                self.data.extend_from_slice(&run[..part.len()]);
+            }
+        } else {
+            for (o, &s) in self.data[self.at..self.at + src.len()].iter_mut().zip(src) {
+                *o = f(s);
+            }
+        }
+    }
 }
 
 /// Part 2's non-linear point transform of one delivered plane (Annex K).

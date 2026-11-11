@@ -197,6 +197,18 @@ pub(crate) fn zeroed<T: Clone + Default>(n: usize, what: &str) -> Result<Vec<T>>
     Ok(vec![T::default(); n])
 }
 
+/// Room for `n` values, empty, or an error naming `what` where the memory cannot be had.
+pub(crate) fn reserved<T>(n: usize, what: &str) -> Result<Vec<T>> {
+    let mut v: Vec<T> = Vec::new();
+    v.try_reserve_exact(n).map_err(|_| {
+        Error::Limit(format!(
+            "{what}: {n} values of {} bytes, more memory than can be had",
+            std::mem::size_of::<T>()
+        ))
+    })?;
+    Ok(v)
+}
+
 pub(crate) fn read_at(source: &dyn Source, offset: u64, len: usize) -> Result<Vec<u8>> {
     let mut buf = zeroed(len, "bytes read")?;
     source.read_exact_at(&mut buf, offset).map_err(|e| {

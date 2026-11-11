@@ -24,7 +24,7 @@ const fn visit(r: usize) -> u32 {
     1 << (24 + r)
 }
 /// The stripe's rows' first refinements done, from bit 28.
-const fn refined(r: usize) -> u32 {
+const fn refined(r: u32) -> u32 {
     1 << (28 + r)
 }
 /// A sample's own significance in its neighbourhood of nine.
@@ -235,6 +235,8 @@ const fn table() -> [u64; 128] {
 }
 
 const TABLE: [u64; 128] = table();
+/// Qe's bits in a [`TABLE`] entry.
+const QE: u64 = 0xffff << 48;
 
 /// Each context's state and most probable symbol as its [`TABLE`] entry itself, so a decision
 /// reads it with no lookup and only a change of state looks one up.
@@ -248,14 +250,17 @@ fn initial_contexts() -> Contexts {
     c
 }
 
-/// The MQ decoder (C.3), or the raw bits of a bypassed pass. A is kept shifted up sixteen, in
-/// line with C's high half, so neither is shifted to be compared.
+/// The MQ decoder (C.3), or the raw bits of a bypassed pass. C.3's 32-bit register C is the
+/// high half of `c`, and A, like Qe in a context's entry, is kept in line with it at the top of
+/// 64 bits, so none is shifted to be compared. The bytes after those C holds are read ahead
+/// into the low half, `ct` bits in all that renormalization can shift in before more are read,
+/// so that bytes are fetched several at a time rather than as each runs out.
 #[derive(Clone, Copy)]
 struct Mq<'a> {
     data: &'a [u8],
     at: usize,
-    a: u32,
-    c: u32,
+    a: u64,
+    c: u64,
     ct: u32,
     raw: bool,
     byte: u32,
@@ -266,15 +271,15 @@ impl<'a> Mq<'a> {
         let mut d = Self {
             data,
             at: 0,
-            a: 0x8000_0000,
+            a: 0x8000 << 48,
             c: 0,
             ct: 0,
             raw,
             byte: 0,
         };
         if !raw {
-            d.c = u32::from(d.get(0)) << 16;
-            d.byte_in();
+            d.c = u64::from(d.get(0)) << 48;
+            d.fill(1);
             d.c <<= 7;
             d.ct -= 7;
         }
@@ -286,65 +291,61 @@ impl<'a> Mq<'a> {
         self.data.get(i).copied().unwrap_or(0xff)
     }
 
-    #[inline(always)]
-    fn byte_in(&mut self) {
-        let next = self.get(self.at + 1);
-        if self.get(self.at) == 0xff {
-            if next > 0x8f {
-                self.c = self.c.wrapping_add(0xff00);
-                self.ct = 8;
+    /// Read bytes ahead, as C.3's BYTEIN takes them, until more than 32 bits are held past C,
+    /// and at least `need`. A byte after 0xff with its high bit set carries into the byte
+    /// before it: it is read only where it is needed, when C.3 reads it, so that C is never
+    /// compared with a carry it would not yet hold.
+    #[inline(never)]
+    fn fill(&mut self, need: u32) {
+        while self.ct <= 32 {
+            let next = self.get(self.at + 1);
+            if self.get(self.at) == 0xff {
+                if next > 0x8f {
+                    // A marker, or the end: ones from here on.
+                    self.c = self.c.wrapping_add(0xff << (40 - self.ct));
+                    self.ct += 8;
+                } else {
+                    if next & 0x80 != 0 && self.ct >= need {
+                        break;
+                    }
+                    self.at += 1;
+                    self.c = self.c.wrapping_add(u64::from(next) << (41 - self.ct));
+                    self.ct += 7;
+                }
             } else {
                 self.at += 1;
-                self.c = self.c.wrapping_add(u32::from(next) << 9);
-                self.ct = 7;
+                self.c = self.c.wrapping_add(u64::from(next) << (40 - self.ct));
+                self.ct += 8;
             }
-        } else {
-            self.at += 1;
-            self.c = self.c.wrapping_add(u32::from(next) << 8);
-            self.ct = 8;
         }
     }
 
+    /// One decision in context `cx`, its state moved on. The sub-interval, the conditional
+    /// exchange and the next state are chosen without branches, as no predictor foresees
+    /// them; only reading bytes ahead branches.
     #[inline(always)]
     fn decode(&mut self, cx: &mut u64) -> u32 {
         let e = *cx;
-        let qe = (e >> 32) as u32;
+        // Qe in line with A and with C.3's C: the top sixteen bits.
+        let qe = e & QE;
         let mps = (e & 1) as u32;
-        self.a -= qe;
-        let bit;
-        if self.c < qe {
-            // The LPS sub-interval, with the conditional exchange.
-            if self.a < qe {
-                bit = mps;
-                *cx = TABLE[((e >> 1) & 0x7f) as usize];
-            } else {
-                bit = mps ^ 1;
-                *cx = TABLE[((e >> 8) & 0x7f) as usize];
-            }
-            self.a = qe;
-        } else {
-            self.c -= qe;
-            if self.a & 0x8000_0000 != 0 {
-                return mps;
-            }
-            if self.a < qe {
-                bit = mps ^ 1;
-                *cx = TABLE[((e >> 8) & 0x7f) as usize];
-            } else {
-                bit = mps;
-                *cx = TABLE[((e >> 1) & 0x7f) as usize];
-            }
+        let a = self.a.wrapping_sub(qe);
+        // The LPS sub-interval where C is below Qe; the conditional exchange where A is.
+        let lower = self.c < qe;
+        let flip = lower ^ (a < qe);
+        let bit = mps ^ u32::from(flip);
+        let a = if lower { qe } else { a };
+        self.c = if lower { self.c } else { self.c - qe };
+        // The state moves where A is renormalized: the LPS sub-interval, or A below 0x8000.
+        let moves = lower | (a >> 63 == 0);
+        let next = TABLE[((e >> if flip { 8 } else { 1 }) & 0x7f) as usize];
+        *cx = if moves { next } else { e };
+        // Renormalize: shift A back to 0x8000 or above, with C.
+        let n = a.leading_zeros();
+        if n > self.ct {
+            self.fill(n);
         }
-        // Renormalize: shift A back to 0x8000 or above, a byte in as the register empties.
-        let mut n = self.a.leading_zeros();
-        while n > self.ct {
-            self.a <<= self.ct;
-            self.c <<= self.ct;
-            n -= self.ct;
-            self.ct = 0;
-            self.byte_in();
-        }
-        self.a <<= n;
+        self.a = a << n;
         self.c <<= n;
         self.ct -= n;
         bit
@@ -520,6 +521,17 @@ fn out_row<const R: usize>(
 /// Bit 3R for each row R of a stripe.
 const ROWS: u32 = 0x249;
 
+/// Four rows' bits (bit R for row R) spread to bit 3R.
+const SPREAD: [u32; 16] = {
+    let mut t = [0; 16];
+    let mut i = 0;
+    while i < 16 {
+        t[i] = (i as u32 & 1) | (i as u32 & 2) << 2 | (i as u32 & 4) << 4 | (i as u32 & 8) << 6;
+        i += 1;
+    }
+    t
+};
+
 /// The rows of a stripe column whose neighbourhood of nine in `sigs` (its significance bits,
 /// with the row below cleared where the mode is causal) has a significant sample while the
 /// row itself, in its word `f`, is insignificant: bit 3R for row R.
@@ -593,56 +605,70 @@ impl Stripes<'_> {
         (d.decode(&mut cx[usize::from(c) & 31]) ^ u32::from(xor)) != 0
     }
 
+    /// The neighbourhood of nine of the row at bit `b` (3R for row R) of a stripe column's word
+    /// `f`: its row below left out for the stripe's last row in the vertically causal mode.
+    #[inline(always)]
+    fn nine_at<const CAUSAL: bool>(f: u32, b: u32) -> u32 {
+        let f = if CAUSAL && b == 9 { f & !BELOW } else { f };
+        (f >> b) & 0x1ff
+    }
+
+    /// Turn the row at bit `b` (row `r`) of the stripe column at word `i` significant, negative
+    /// where `neg`: its own word `f` and its neighbours' words.
+    #[inline(always)]
+    fn turn_at(&self, flags: &mut [u32; FLAGS], f: &mut u32, i: usize, b: u32, r: u32, neg: u32) {
+        *f |= (SELF << b) | (neg << (19 + r));
+        flags[(i - 1) & (FLAGS - 1)] |= 0x20 << b;
+        flags[(i + 1) & (FLAGS - 1)] |= 0x8 << b;
+        // The stripe above for the first row, below for the last, with no branch: no bits for
+        // the rows between.
+        let (top, bottom) = (u32::from(b == 0), u32::from(b == 9));
+        let v = if b == 0 { i - self.cols } else { i + self.cols };
+        flags[(v - 1) & (FLAGS - 1)] |= (top << 17) | (bottom << 2);
+        flags[v & (FLAGS - 1)] |= (top * ((1 << 16) | (neg << 23))) | (bottom * (2 | (neg << 18)));
+        flags[(v + 1) & (FLAGS - 1)] |= (top << 15) | bottom;
+    }
+
+    /// The sign of the row at bit `b` (row `r`) of the column at word `i` (own word `f`), by
+    /// its four neighbours: 1 where negative.
+    #[inline(always)]
+    fn sign_at<const CAUSAL: bool>(
+        flags: &[u32; FLAGS],
+        d: &mut Mq<'_>,
+        cx: &mut Contexts,
+        f: u32,
+        i: usize,
+        b: u32,
+        r: u32,
+    ) -> u32 {
+        let n = Self::nine_at::<CAUSAL>(f, b);
+        let west = flags[(i - 1) & (FLAGS - 1)];
+        let east = flags[(i + 1) & (FLAGS - 1)];
+        // The four neighbours' significance where the nine hold it (bits 1, 3, 5, 7: north,
+        // west, east, south), the north and south signs beside them (bits 0, 2), the west
+        // and east signs from their words (bits 8, 9).
+        let key = (n & 0xaa)
+            | ((f >> (18 + r)) & 5)
+            | (((west >> (19 + r)) & 1) << 8)
+            | (((east >> (19 + r)) & 1) << 9);
+        let (c, xor) = SIGN_NINE[key as usize];
+        d.decode(&mut cx[usize::from(c) & 31]) ^ u32::from(xor)
+    }
+
     #[inline(never)]
     fn significance<const RAW: bool, const CAUSAL: bool>(
         &self,
         flags: &mut [u32; FLAGS],
         mags: &mut [i32; MAGS],
         coder: &mut Mq<'_>,
-        cx: &mut Contexts,
+        outer: &mut Contexts,
         start: i32,
     ) {
-        #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
-        fn row<const RAW: bool, const CAUSAL: bool, const R: usize>(
-            st: &Stripes<'_>,
-            flags: &mut [u32; FLAGS],
-            mags: &mut [i32; MAGS],
-            d: &mut Mq<'_>,
-            cx: &mut Contexts,
-            f: &mut u32,
-            coded: &mut u32,
-            in_stripe: u32,
-            i: usize,
-            start: i32,
-        ) {
-            if *coded & (1 << (3 * R)) == 0 {
-                return;
-            }
-            let n = Stripes::nine::<CAUSAL, R>(*f);
-            let bit = if RAW {
-                d.raw_bit()
-            } else {
-                d.decode(&mut cx[usize::from(st.zero[n as usize]) & 31])
-            };
-            if bit != 0 {
-                let neg = if RAW {
-                    d.raw_bit() != 0
-                } else {
-                    Stripes::sign::<CAUSAL, R>(flags, d, cx, *f, i)
-                };
-                mags[(4 * i + R) & (MAGS - 1)] = start;
-                st.turn::<R>(flags, f, i, neg);
-                // The row below now has a significant neighbour: coded, if insignificant.
-                if R < 3 {
-                    *coded |= (1 << (3 * R + 3)) & !(*f >> 4) & in_stripe;
-                }
-            }
-            *f |= visit(R);
-        }
-        // The coder's registers held locally for the pass.
+        // The coder's registers and the contexts held locally for the pass.
         let mut local = *coder;
         let d = &mut local;
+        let mut held = *outer;
+        let cx = &mut held;
         let seen = if CAUSAL { SIGS & !BELOW } else { SIGS };
         for s in 0..self.h.div_ceil(4) {
             let rows = (self.h - 4 * s).min(4);
@@ -660,21 +686,36 @@ impl Stripes<'_> {
                 if coded == 0 {
                     continue;
                 }
-                macro_rules! go {
-                    ($r:literal) => {
-                        row::<RAW, CAUSAL, $r>(
-                            self, flags, mags, d, cx, &mut f, &mut coded, in_stripe, i, start,
-                        )
+                while coded != 0 {
+                    // Row r at bit b = 3r: b · 11 / 32 is r for b up to 9.
+                    let b = coded.trailing_zeros();
+                    coded &= coded - 1;
+                    let r = (b * 11) >> 5;
+                    let bit = if RAW {
+                        d.raw_bit()
+                    } else {
+                        let n = Self::nine_at::<CAUSAL>(f, b);
+                        d.decode(&mut cx[usize::from(self.zero[n as usize]) & 31])
                     };
+                    if bit != 0 {
+                        let neg = if RAW {
+                            d.raw_bit()
+                        } else {
+                            Self::sign_at::<CAUSAL>(flags, d, cx, f, i, b, r)
+                        };
+                        mags[(4 * i + r as usize) & (MAGS - 1)] = start;
+                        self.turn_at(flags, &mut f, i, b, r, neg);
+                        // The row below now has a significant neighbour: coded, if
+                        // insignificant.
+                        coded |= (8 << b) & !(f >> 4) & in_stripe;
+                    }
+                    f |= visit(r as usize);
                 }
-                go!(0);
-                go!(1);
-                go!(2);
-                go!(3);
                 flags[i & (FLAGS - 1)] = f;
             }
         }
         *coder = local;
+        *outer = held;
     }
 
     #[inline(never)]
@@ -683,69 +724,49 @@ impl Stripes<'_> {
         flags: &mut [u32; FLAGS],
         mags: &mut [i32; MAGS],
         coder: &mut Mq<'_>,
-        cx: &mut Contexts,
+        outer: &mut Contexts,
         half: i32,
     ) {
-        #[inline(always)]
-        fn row<const RAW: bool, const CAUSAL: bool, const R: usize>(
-            mags: &mut [i32; MAGS],
-            d: &mut Mq<'_>,
-            cx: &mut Contexts,
-            f: &mut u32,
-            i: usize,
-            half: i32,
-        ) {
-            if *f & ((SELF << (3 * R)) | visit(R)) != SELF << (3 * R) {
-                return;
-            }
-            let bit = if RAW {
-                d.raw_bit()
-            } else {
-                let c = if *f & refined(R) != 0 {
-                    16
-                } else if Stripes::nine::<CAUSAL, R>(*f) & AROUND != 0 {
-                    15
-                } else {
-                    14
-                };
-                d.decode(&mut cx[c])
-            };
-            let m = &mut mags[(4 * i + R) & (MAGS - 1)];
-            *m = if bit != 0 { *m + half } else { *m - half };
-            *f |= refined(R);
-        }
-        // The coder's registers held locally for the pass.
+        // The coder's registers and the contexts held locally for the pass.
         let mut local = *coder;
         let d = &mut local;
-        // The four rows' own significance.
-        const OWN: u32 = SELF | SELF << 3 | SELF << 6 | SELF << 9;
+        let mut held = *outer;
+        let cx = &mut held;
         for s in 0..self.h.div_ceil(4) {
             let rows = (self.h - 4 * s).min(4);
+            let in_stripe = ROWS & ((1 << (3 * rows)) - 1);
             let first = (s + 1) * self.cols + 1;
             for i in first..first + self.w {
                 let mut f = flags[i & (FLAGS - 1)];
-                if f & OWN == 0 {
+                // The rows refined: significant and not visited in this bit-plane, bit 3R.
+                let mut todo = (f >> 4) & !SPREAD[(f >> 24) as usize & 15] & in_stripe;
+                if todo == 0 {
                     continue;
                 }
-                macro_rules! go {
-                    ($r:literal) => {
-                        row::<RAW, CAUSAL, $r>(mags, d, cx, &mut f, i, half)
+                while todo != 0 {
+                    let b = todo.trailing_zeros();
+                    todo &= todo - 1;
+                    let r = (b * 11) >> 5;
+                    let bit = if RAW {
+                        d.raw_bit()
+                    } else {
+                        let around = Self::nine_at::<CAUSAL>(f, b) & AROUND != 0;
+                        let c = if f & refined(r) != 0 {
+                            16
+                        } else {
+                            14 + usize::from(around)
+                        };
+                        d.decode(&mut cx[c])
                     };
-                }
-                go!(0);
-                if rows > 1 {
-                    go!(1);
-                    if rows > 2 {
-                        go!(2);
-                        if rows > 3 {
-                            go!(3);
-                        }
-                    }
+                    let m = &mut mags[(4 * i + r as usize) & (MAGS - 1)];
+                    *m = if bit != 0 { *m + half } else { *m - half };
+                    f |= refined(r);
                 }
                 flags[i & (FLAGS - 1)] = f;
             }
         }
         *coder = local;
+        *outer = held;
     }
 
     #[inline(never)]
@@ -754,7 +775,7 @@ impl Stripes<'_> {
         flags: &mut [u32; FLAGS],
         mags: &mut [i32; MAGS],
         coder: &mut Mq<'_>,
-        cx: &mut Contexts,
+        outer: &mut Contexts,
         start: i32,
     ) {
         #[inline(always)]
@@ -805,9 +826,11 @@ impl Stripes<'_> {
                 row::<CAUSAL, 3>(st, flags, mags, d, cx, f, i, start);
             }
         }
-        // The coder's registers held locally for the pass.
+        // The coder's registers and the contexts held locally for the pass.
         let mut local = *coder;
         let d = &mut local;
+        let mut held = *outer;
+        let cx = &mut held;
         let seen = if CAUSAL { !BELOW } else { !0 };
         for s in 0..self.h.div_ceil(4) {
             let rows = (self.h - 4 * s).min(4);
@@ -852,6 +875,7 @@ impl Stripes<'_> {
             }
         }
         *coder = local;
+        *outer = held;
     }
 }
 
@@ -859,6 +883,116 @@ impl Stripes<'_> {
 mod tests {
     use super::*;
     use emuella_j2k_tier1 as tier1;
+
+    /// C.3's decoder as the standard draws it, a byte at a time: the read-ahead decoder gives
+    /// its decisions and states over any bytes, markers, carries after 0xff and ends included.
+    #[test]
+    fn read_ahead_decodes_as_byte_at_a_time() {
+        struct Plain<'a> {
+            data: &'a [u8],
+            at: usize,
+            a: u32,
+            c: u32,
+            ct: u32,
+        }
+        impl Plain<'_> {
+            fn get(&self, i: usize) -> u8 {
+                self.data.get(i).copied().unwrap_or(0xff)
+            }
+            fn byte_in(&mut self) {
+                let next = self.get(self.at + 1);
+                if self.get(self.at) == 0xff {
+                    if next > 0x8f {
+                        self.c = self.c.wrapping_add(0xff00);
+                        self.ct = 8;
+                    } else {
+                        self.at += 1;
+                        self.c = self.c.wrapping_add(u32::from(next) << 9);
+                        self.ct = 7;
+                    }
+                } else {
+                    self.at += 1;
+                    self.c = self.c.wrapping_add(u32::from(next) << 8);
+                    self.ct = 8;
+                }
+            }
+            fn decode(&mut self, cx: &mut u64) -> u32 {
+                let e = *cx;
+                let qe = (e >> 32) as u32;
+                let mps = (e & 1) as u32;
+                self.a -= qe;
+                let bit;
+                if self.c < qe {
+                    if self.a < qe {
+                        bit = mps;
+                        *cx = TABLE[((e >> 1) & 0x7f) as usize];
+                    } else {
+                        bit = mps ^ 1;
+                        *cx = TABLE[((e >> 8) & 0x7f) as usize];
+                    }
+                    self.a = qe;
+                } else {
+                    self.c -= qe;
+                    if self.a & 0x8000_0000 != 0 {
+                        return mps;
+                    }
+                    if self.a < qe {
+                        bit = mps ^ 1;
+                        *cx = TABLE[((e >> 8) & 0x7f) as usize];
+                    } else {
+                        bit = mps;
+                        *cx = TABLE[((e >> 1) & 0x7f) as usize];
+                    }
+                }
+                while self.a & 0x8000_0000 == 0 {
+                    if self.ct == 0 {
+                        self.byte_in();
+                    }
+                    self.a <<= 1;
+                    self.c <<= 1;
+                    self.ct -= 1;
+                }
+                bit
+            }
+        }
+        let mut seed = 7_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        for trial in 0..3000 {
+            // Bytes rich in 0xff, carries after it (0x80 to 0x8f) and markers.
+            let data: Vec<u8> = (0..next() % 300)
+                .map(|_| match next() % 8 {
+                    0 | 1 => 0xff,
+                    2 => 0x80 | (next() % 16) as u8,
+                    3 => 0x90 | (next() % 16) as u8,
+                    _ => next() as u8,
+                })
+                .collect();
+            let mut plain = Plain {
+                data: &data,
+                at: 0,
+                a: 0x8000_0000,
+                c: u32::from(data.first().copied().unwrap_or(0xff)) << 16,
+                ct: 0,
+            };
+            plain.byte_in();
+            plain.c <<= 7;
+            plain.ct -= 7;
+            let mut fast = Mq::new(&data, false);
+            let (mut cx, mut cy) = (initial_contexts(), initial_contexts());
+            for k in 0..4000 {
+                let i = (next() % 19) as usize;
+                assert_eq!(
+                    plain.decode(&mut cx[i]),
+                    fast.decode(&mut cy[i]),
+                    "trial {trial}, decision {k}"
+                );
+                assert_eq!(cx, cy, "trial {trial}, decision {k}");
+            }
+        }
+    }
 
     /// Every pass end the encoder reports is a truncation point: the block cut there decodes
     /// those passes as the whole block does.
