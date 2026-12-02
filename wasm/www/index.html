@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emuella-j2k in WebAssembly</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+  body { margin: 0 auto; max-width: 72rem; padding: 1rem; }
+  #drop { border: 2px dashed #888; border-radius: 8px; padding: 1.5rem; text-align: center; cursor: pointer; }
+  #drop.over { border-color: #2a7; background: rgba(40, 170, 120, 0.08); }
+  .controls { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin: 1rem 0; }
+  .controls label { display: inline-flex; gap: 0.4rem; align-items: center; }
+  #status { min-height: 1.5em; }
+  #status.error { color: #c33; }
+  .panes { display: grid; grid-template-columns: minmax(16rem, 1fr) 3fr; gap: 1rem; align-items: start; }
+  pre { margin: 0; padding: 0.6rem; background: rgba(127, 127, 127, 0.12); border-radius: 6px; overflow: auto; max-height: 70vh; font-size: 0.8rem; }
+  canvas { max-width: 100%; height: auto; image-rendering: pixelated; background: repeating-conic-gradient(#ccc 0 25%, #fff 0 50%) 0 0 / 16px 16px; }
+  fieldset { border: 1px solid #8884; border-radius: 6px; }
+  fieldset label { margin-right: 0.8rem; white-space: nowrap; }
+  @media (max-width: 50rem) { .panes { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<h1>emuella-j2k in WebAssembly</h1>
+<p>JPEG 2000 and HTJ2K, decoded and encoded in this page: nothing is uploaded.</p>
+
+<div id="drop" tabindex="0">Drop a .jp2, .jph, .j2k, .j2c, .jhc, .jpx or .mj2 file here, or click to choose one
+  <input id="file" type="file" hidden accept=".jp2,.jph,.j2k,.j2c,.jhc,.jpx,.jpf,.mj2">
+</div>
+
+<div class="controls">
+  <label>Reduce <select id="reduce"><option value="0">0 (full size)</option></select></label>
+  <label>Layers <select id="layers"><option value="">all</option></select></label>
+  <label id="index-label" hidden><span id="index-name">Codestream</span> <input id="index" type="number" min="0" value="0" style="width: 5em"></label>
+  <label><input id="raw" type="checkbox"> Raw components (no JP2 palette or channel definitions)</label>
+</div>
+<div id="status">Loading the decoder…</div>
+
+<div class="panes">
+  <div>
+    <h2>File</h2>
+    <pre id="info">–</pre>
+    <fieldset>
+      <legend>Encode what is shown</legend>
+      <label><input id="enc-lossless" type="checkbox" checked> Lossless</label>
+      <label><input id="enc-ht" type="checkbox"> HTJ2K</label>
+      <label><input id="enc-alpha" type="checkbox"> Keep opacity</label>
+      <label>Bits per pixel <input id="enc-bpp" type="number" min="0.01" step="0.1" placeholder="any" style="width: 5em"></label>
+      <p><button id="encode" disabled>Encode</button> <span id="enc-status"></span> <a id="download" hidden>Download</a></p>
+    </fieldset>
+  </div>
+  <div>
+    <h2>Image</h2>
+    <canvas id="canvas" width="0" height="0"></canvas>
+  </div>
+</div>
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# emuella-j2k for WebAssembly: decode, info and encode for JavaScript through wasm-bindgen.
+# A workspace of its own, outside the root one; see README.md for the build.
+[package]
+name = "emuella-j2k-wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.0"
+license = "Apache-2.0"
+description = "emuella-j2k's JPEG 2000 and HTJ2K decoder and encoder for JavaScript, through WebAssembly."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+emuella-j2k-engine = { path = "../crates/emuella-j2k-engine" }
+# Pinned: wasm-bindgen-cli must be this same version.
+wasm-bindgen = "=0.2.130"
+js-sys = "=0.3.107"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]
