@@ -1,0 +1,30 @@
+[package]
+name = "emuella-j2k-capi-engine"
+description = "C API for the Emuella JPEG 2000 and HTJ2K codec: decode and encode from C and C++."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+include = ["build.rs", "src/**", "include/**", "tests/**", "Cargo.toml"]
+
+[lib]
+name = "emuella_j2k_capi_engine"
+# A shared and a static library for C and C++, and an rlib for the Rust tests.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# The engine directly, not the facade: enabling the facade's `general` feature here would
+# unify it into every workspace build and hide the builds without it.
+emuella-j2k-engine = { workspace = true }
+
+[dev-dependencies]
+# Finds the system C compiler (MSVC included) for the C test program.
+cc = "1"
+
+[lints]
+workspace = true

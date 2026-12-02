@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Encoding component planes into a codestream or a JP2 or JPH file.
+
+use std::borrow::Cow;
+use std::ffi::{CStr, c_char};
+
+use emuella_j2k_engine::{
+    ChannelDefinitions, EncodeComponent, EncodeParams, Jp2Boxes, Progression, TileParts, encode,
+};
+
+use crate::file::give_buffer;
+use crate::{
+    Result, Versioned, argument, ej2k_buffer, ej2k_status, guard, init_versioned, read_versioned,
+    slice,
+};
+
+/// Layer, resolution, component, position.
+pub const EJ2K_PROGRESSION_LRCP: u32 = 0;
+/// Resolution, layer, component, position.
+pub const EJ2K_PROGRESSION_RLCP: u32 = 1;
+/// Resolution, position, component, layer.
+pub const EJ2K_PROGRESSION_RPCL: u32 = 2;
+/// Position, component, resolution, layer.
+pub const EJ2K_PROGRESSION_PCRL: u32 = 3;
+/// Component, position, resolution, layer.
+pub const EJ2K_PROGRESSION_CPRL: u32 = 4;
+
+/// A bare codestream.
+pub const EJ2K_FORMAT_CODESTREAM: u32 = 0;
+/// A JP2 file, or JPH with HT code-blocks.
+pub const EJ2K_FORMAT_JP2: u32 = 1;
+
+/// With a JP2 file, the last of two or four components straight alpha, the rest colour (the
+/// default); no channel definitions for other counts.
+pub const EJ2K_ALPHA_AUTO: u32 = 0;
+/// No channel definitions: every component colour.
+pub const EJ2K_ALPHA_NONE: u32 = 1;
+/// The last of two or four components straight alpha.
+pub const EJ2K_ALPHA_STRAIGHT: u32 = 2;
+/// The last of two or four components premultiplied alpha.
+pub const EJ2K_ALPHA_PREMULTIPLIED: u32 = 3;
+
+/// One component to encode (`ej2k_component`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ej2k_component {
+    pub samples: *const i32,
+    pub stride: usize,
+    pub precision: u32,
+    pub is_signed: u32,
+    pub dx: u32,
+    pub dy: u32,
+}
+
+/// How to encode (`ej2k_encode_options`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ej2k_encode_options {
+    pub struct_size: u32,
+    pub width: u32,
+    pub height: u32,
+    pub x0: u32,
+    pub y0: u32,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub tile_x0: u32,
+    pub tile_y0: u32,
+    pub reversible: u32,
+    pub step: f32,
+    pub levels: u32,
+    pub code_block_width_exp: u32,
+    pub code_block_height_exp: u32,
+    pub progression: u32,
+    pub mct: u32,
+    pub ht: u32,
+    pub mixed: u32,
+    pub code_block_style: u32,
+    pub sop: u32,
+    pub eph: u32,
+    pub tlm: u32,
+    pub tile_parts_by_resolution: u32,
+    pub format: u32,
+    pub guard_bits: u32,
+    pub threads: u32,
+    pub layer_rates: *const f64,
+    pub num_layer_rates: usize,
+    pub layer_psnr: *const f64,
+    pub num_layer_psnr: usize,
+    pub precincts: *const u8,
+    pub num_precincts: usize,
+    pub comment: *const c_char,
+    pub icc_profile: *const u8,
+    pub icc_profile_size: usize,
+    /// Appended after ABI version 1: `EJ2K_ALPHA_*`, with a JP2 file.
+    pub alpha: u32,
+}
+
+impl Default for ej2k_encode_options {
+    /// The engine's defaults: lossless, five levels, 64 by 64 code-blocks, LRCP, the colour
+    /// transform, two guard bits, one thread, one layer, a bare codestream.
+    fn default() -> Self {
+        let e = EncodeParams::default();
+        Self {
+            struct_size: size_of::<Self>() as u32,
+            width: 0,
+            height: 0,
+            x0: 0,
+            y0: 0,
+            tile_width: 0,
+            tile_height: 0,
+            tile_x0: 0,
+            tile_y0: 0,
+            reversible: e.reversible.into(),
+            step: e.step,
+            levels: e.levels.into(),
+            code_block_width_exp: e.code_block.0.into(),
+            code_block_height_exp: e.code_block.1.into(),
+            progression: EJ2K_PROGRESSION_LRCP,
+            mct: e.mct.into(),
+            ht: 0,
+            mixed: 0,
+            code_block_style: e.code_block_style.into(),
+            sop: 0,
+            eph: 0,
+            tlm: 0,
+            tile_parts_by_resolution: 0,
+            format: EJ2K_FORMAT_CODESTREAM,
+            guard_bits: e.guard_bits.into(),
+            threads: e.threads as u32,
+            layer_rates: std::ptr::null(),
+            num_layer_rates: 0,
+            layer_psnr: std::ptr::null(),
+            num_layer_psnr: 0,
+            precincts: std::ptr::null(),
+            num_precincts: 0,
+            comment: std::ptr::null(),
+            icc_profile: std::ptr::null(),
+            icc_profile_size: 0,
+            alpha: EJ2K_ALPHA_AUTO,
+        }
+    }
+}
+
+// SAFETY: repr(C), a u32 first; integers, a float and raw pointers, any bit pattern valid.
+unsafe impl Versioned for ej2k_encode_options {
+    /// Up to `icc_profile_size`, before `alpha` was appended.
+    const V1_SIZE: usize = std::mem::offset_of!(Self, alpha);
+    fn defaults() -> Self {
+        Self::default()
+    }
+}
+
+fn small<T: TryFrom<u32>>(value: u32, what: &str) -> Result<T> {
+    T::try_from(value).or_else(|_| argument(format!("{what} {value} is out of range")))
+}
+
+/// The engine's parameters from the caller's options.
+///
+/// # Safety
+/// The options' pointers are valid for their counts (the comment NUL-terminated).
+unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
+    let progression = match o.progression {
+        EJ2K_PROGRESSION_LRCP => Progression::Lrcp,
+        EJ2K_PROGRESSION_RLCP => Progression::Rlcp,
+        EJ2K_PROGRESSION_RPCL => Progression::Rpcl,
+        EJ2K_PROGRESSION_PCRL => Progression::Pcrl,
+        EJ2K_PROGRESSION_CPRL => Progression::Cprl,
+        p => return argument(format!("progression {p} is none of EJ2K_PROGRESSION_*")),
+    };
+    let jp2 = match o.format {
+        EJ2K_FORMAT_CODESTREAM => false,
+        EJ2K_FORMAT_JP2 => true,
+        f => return argument(format!("format {f} is none of EJ2K_FORMAT_*")),
+    };
+    let channels = match o.alpha {
+        EJ2K_ALPHA_AUTO => ChannelDefinitions::Auto,
+        EJ2K_ALPHA_NONE => ChannelDefinitions::None,
+        EJ2K_ALPHA_STRAIGHT => ChannelDefinitions::Opacity,
+        EJ2K_ALPHA_PREMULTIPLIED => ChannelDefinitions::PremultipliedOpacity,
+        a => return argument(format!("alpha {a} is none of EJ2K_ALPHA_*")),
+    };
+    // SAFETY: the caller's contract, for each pointer and its count.
+    let (rates, psnr, precincts, icc) = unsafe {
+        (
+            slice(o.layer_rates, o.num_layer_rates, "layer_rates")?,
+            slice(o.layer_psnr, o.num_layer_psnr, "layer_psnr")?,
+            slice(
+                o.precincts,
+                o.num_precincts.checked_mul(2).ok_or_else(|| crate::Fail {
+                    status: crate::EJ2K_ERR_ARGUMENT,
+                    message: "num_precincts is out of range".into(),
+                })?,
+                "precincts",
+            )?,
+            slice(o.icc_profile, o.icc_profile_size, "icc_profile")?,
+        )
+    };
+    let comment = if o.comment.is_null() {
+        None
+    } else {
+        // SAFETY: non-null and NUL-terminated by the caller's contract.
+        let text = unsafe { CStr::from_ptr(o.comment) };
+        Some(
+            text.to_str()
+                .map(str::to_owned)
+                .or_else(|_| argument("the comment is not UTF-8"))?,
+        )
+    };
+    let defaults = EncodeParams::default();
+    Ok(EncodeParams {
+        width: o.width,
+        height: o.height,
+        x0: o.x0,
+        y0: o.y0,
+        tile_size: (o.tile_width != 0 || o.tile_height != 0)
+            .then_some((o.tile_width, o.tile_height)),
+        tile_origin: (o.tile_x0, o.tile_y0),
+        reversible: o.reversible != 0,
+        step: o.step,
+        levels: small(o.levels, "levels")?,
+        code_block: (
+            small(o.code_block_width_exp, "code_block_width_exp")?,
+            small(o.code_block_height_exp, "code_block_height_exp")?,
+        ),
+        precincts: precincts.chunks_exact(2).map(|p| (p[0], p[1])).collect(),
+        progression,
+        mct: o.mct != 0,
+        ht: o.ht != 0,
+        mixed: o.mixed != 0,
+        code_block_style: small(o.code_block_style, "code_block_style")?,
+        sop: o.sop != 0,
+        eph: o.eph != 0,
+        tile_parts: if o.tile_parts_by_resolution != 0 {
+            TileParts::ByResolution
+        } else {
+            TileParts::One
+        },
+        tlm: o.tlm != 0,
+        comment,
+        jp2,
+        jp2_boxes: Jp2Boxes {
+            icc_profile: (!icc.is_empty()).then(|| icc.to_vec()),
+            channels,
+            ..Jp2Boxes::default()
+        },
+        guard_bits: small(o.guard_bits, "guard_bits")?,
+        threads: o.threads.max(1) as usize,
+        layers: rates.to_vec(),
+        layer_psnr: psnr.to_vec(),
+        ..defaults
+    })
+}
+
+/// The caller's component as the engine takes it: rows made contiguous where a stride
+/// separates them.
+///
+/// # Safety
+/// `c.samples` points to the rows the image's grid gives the component, `c.stride` apart.
+unsafe fn component<'a>(
+    c: &ej2k_component,
+    index: usize,
+    p: &EncodeParams,
+) -> Result<(Cow<'a, [i32]>, u32, u32)> {
+    let (dx, dy) = (c.dx.max(1), c.dy.max(1));
+    let (x1, y1) = (
+        u64::from(p.x0) + u64::from(p.width),
+        u64::from(p.y0) + u64::from(p.height),
+    );
+    let w = (x1.div_ceil(dx.into()) - u64::from(p.x0.div_ceil(dx))) as usize;
+    let h = (y1.div_ceil(dy.into()) - u64::from(p.y0.div_ceil(dy))) as usize;
+    let stride = if c.stride == 0 { w } else { c.stride };
+    if stride < w {
+        return argument(format!(
+            "component {index}: a stride of {stride} samples under its width of {w}"
+        ));
+    }
+    let len = if h == 0 || w == 0 {
+        0
+    } else {
+        (h - 1)
+            .checked_mul(stride)
+            .and_then(|n| n.checked_add(w))
+            .ok_or_else(|| crate::Fail {
+                status: crate::EJ2K_ERR_ARGUMENT,
+                message: format!("component {index}: its rows pass the address space"),
+            })?
+    };
+    // SAFETY: the caller's contract: `len` samples from `c.samples`.
+    let all = unsafe { slice(c.samples, len, "a component's samples") }?;
+    let samples = if stride == w {
+        Cow::Borrowed(all)
+    } else {
+        Cow::Owned(
+            (0..h)
+                .flat_map(|y| &all[y * stride..y * stride + w])
+                .copied()
+                .collect(),
+        )
+    };
+    Ok((samples, dx, dy))
+}
+
+/// Fill encode options with the defaults; `struct_size` is `sizeof(*options)`.
+///
+/// # Safety
+/// `options` is null or valid for writing `struct_size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ej2k_encode_options_init(
+    options: *mut ej2k_encode_options,
+    struct_size: usize,
+) -> ej2k_status {
+    // SAFETY: the caller's contract.
+    guard(|| unsafe { init_versioned(options, struct_size) })
+}
+
+/// Encode `count` components into a codestream, or a JP2 or JPH file, as `options` say.
+///
+/// # Safety
+/// `components` points to `count` components, each with the samples its grid needs;
+/// `options` was prepared by [`ej2k_encode_options_init`], its pointers valid for their
+/// counts; `out` is null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ej2k_encode(
+    components: *const ej2k_component,
+    count: usize,
+    options: *const ej2k_encode_options,
+    out: *mut *mut ej2k_buffer,
+) -> ej2k_status {
+    guard(|| {
+        if out.is_null() {
+            return argument("out is null");
+        }
+        // SAFETY: the caller's contract.
+        let options = unsafe { read_versioned(options, "options") }?;
+        // SAFETY: the caller's contract.
+        let params = unsafe { params(&options) }?;
+        // SAFETY: the caller's contract.
+        let list = unsafe { slice(components, count, "components") }?;
+        let owned = list
+            .iter()
+            .enumerate()
+            // SAFETY: the caller's contract, for each component.
+            .map(|(i, c)| unsafe { component(c, i, &params) })
+            .collect::<Result<Vec<_>>>()?;
+        let comps: Vec<EncodeComponent<'_>> = owned
+            .iter()
+            .zip(list)
+            .map(|((samples, dx, dy), c)| EncodeComponent {
+                samples,
+                precision: c.precision,
+                signed: c.is_signed != 0,
+                dx: *dx,
+                dy: *dy,
+            })
+            .collect();
+        give_buffer(out, encode(&comps, &params)?)
+    })
+}
