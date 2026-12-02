@@ -18,6 +18,8 @@ parallel = [
   "emuella-j2k-codestream/parallel",
 ]
 simd = ["std", "emuella-j2k-codestream/simd"]
+# The general engine: decodes what no route admits (see `general`).
+general = ["std", "dep:emuella-j2k-engine"]
 std = [
   "emuella-j2k-codestream/std",
   "emuella-j2k-container/std",
@@ -26,6 +28,7 @@ std = [
 [dependencies]
 emuella-j2k-codestream.workspace = true
 emuella-j2k-container.workspace = true
+emuella-j2k-engine = { workspace = true, optional = true }
 
 [dev-dependencies]
 emuella-j2k-codestream = { workspace = true, features = ["test-fixtures"] }

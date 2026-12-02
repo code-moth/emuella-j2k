@@ -76,6 +76,11 @@
 // lower-layer crate part of this facade's compatibility surface.
 
 // Results and structured failures.
+/// The general engine: a decoder for any Part 1 codestream and any HTJ2K codestream,
+/// read tile by tile from any [`engine::Source`], and an encoder for Part 1 and HTJ2K.
+#[cfg(feature = "general")]
+pub use emuella_j2k_engine as engine;
+
 pub use emuella_j2k_core::{J2kError, Result, UnsupportedFeature};
 
 // Image description, sample storage and caller-owned views.

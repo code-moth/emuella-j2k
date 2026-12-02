@@ -1,5 +1,5 @@
 //! Public API qualification using the same authored patterns as calibration.
-use super::ht_lossy_tests::{assert_caller, options, sse};
+use super::ht_lossy_tests::{assert_caller_with, options, sse};
 use super::*;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -359,10 +359,15 @@ impl Report {
                                 .unwrap(),
                                 Some(image.clone())
                             );
-                            assert_caller(input, &image, false);
+                            assert_caller_with(decode_into, input, &image, false);
                             // An early truncation failure must leave all active and
                             // padding bytes untouched for every selected success.
-                            assert_caller(&input[..input.len() - 1], &image, true);
+                            assert_caller_with(
+                                decode_into,
+                                &input[..input.len() - 1],
+                                &image,
+                                true,
+                            );
                         }
                     }
                     self.successes += 1;

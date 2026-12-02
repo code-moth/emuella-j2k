@@ -105,6 +105,7 @@ pub(super) fn decode(input: &[u8], options: &PartialDecodeOptions) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::{decode_partial, decode_partial_into};
 
     #[test]
     fn ht_tile_window_public_routes_preserve_native_metadata_and_atomicity() {
@@ -399,7 +400,7 @@ mod tests {
             metadata.support,
             SupportStatus::Unsupported { .. }
         ));
-        assert!(super::super::decode(&bytes, &DecodeOptions::default()).is_err());
+        assert!(crate::routes::decode(&bytes, &DecodeOptions::default()).is_err());
         let mut rejects = Vec::new();
         let mut jph = Vec::new();
         write_jph_encode_output(metadata.image.as_ref().unwrap(), &bytes, &mut jph).unwrap();

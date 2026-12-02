@@ -225,6 +225,7 @@ name = "emuella-j2k"
 version = "0.1.0"
 dependencies = [
  "emuella-j2k-core",
+ "emuella-j2k-engine",
 ]
 
 [[package]]
@@ -272,6 +273,7 @@ version = "0.1.0"
 dependencies = [
  "emuella-j2k-codestream",
  "emuella-j2k-container",
+ "emuella-j2k-engine",
  "sha2",
 ]
 

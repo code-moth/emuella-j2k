@@ -14,12 +14,20 @@ categories.workspace = true
 
 [features]
 default = ["std"]
+# The general engine behind the decode calls, where no route of the core admits a codestream,
+# and `emuella_j2k::engine` itself: its decoder over any source, and its encoder.
+general = ["std", "emuella-j2k-core/general", "dep:emuella-j2k-engine"]
 parallel = ["std", "emuella-j2k-core/parallel"]
 simd = ["std", "emuella-j2k-core/simd"]
 std = ["emuella-j2k-core/std"]
 
 [dependencies]
 emuella-j2k-core = { workspace = true, default-features = false }
+emuella-j2k-engine = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The route comparison example measures the core's routes against the engine.
+emuella-j2k-engine = { workspace = true }
 
 [lints]
 workspace = true

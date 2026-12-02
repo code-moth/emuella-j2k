@@ -1,5 +1,9 @@
 //! Full-image and negative-path proof for the shared irreversible HT boundary.
 use super::*;
+use crate::routes::{
+    decode, decode_htj2k_with_workspace, decode_into, decode_partial, decode_partial_into,
+    decode_partial_into_with_workspace, decode_shape,
+};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
@@ -443,7 +447,19 @@ pub(super) fn options(layout: ComponentLayout) -> DecodeOptions {
         ..DecodeOptions::default()
     }
 }
+/// The decode into callers' buffers.
+pub(super) type DecodeInto = fn(&[u8], &mut ImageViewMut<'_>, &DecodeOptions) -> Result<()>;
+
 pub(super) fn assert_caller(input: &[u8], expected: &Image, failure: bool) {
+    assert_caller_with(decode_into, input, expected, failure);
+}
+
+pub(super) fn assert_caller_with(
+    decode_into: DecodeInto,
+    input: &[u8],
+    expected: &Image,
+    failure: bool,
+) {
     let width = expected.info.width as usize;
     let height = expected.info.height as usize;
     let bytes = usize::from(expected.info.sample_format.bits_per_sample / 8);

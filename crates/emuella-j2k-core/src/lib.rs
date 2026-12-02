@@ -24,11 +24,83 @@ use core::fmt;
 use emuella_j2k_codestream as codestream;
 use emuella_j2k_container as container;
 #[cfg(feature = "std")]
+#[cfg(feature = "general")]
+mod general;
+#[cfg(feature = "std")]
 mod ht_high_component;
 #[cfg(feature = "std")]
 mod ht_roi;
 mod jp2_presentation;
 mod native_planes;
+
+/// The routes alone, for tests of what the routes admit and refuse: with the `general`
+/// feature the public [`decode`] and [`decode_partial`] hand a route's refusal to the
+/// general engine, so a test of a refusal names these instead. Without the feature they are
+/// the same calls.
+#[cfg(test)]
+mod routes {
+    use super::*;
+
+    pub(crate) fn decode(input: &[u8], options: &DecodeOptions) -> Result<Image> {
+        decode_impl(input, options, None)
+    }
+
+    pub(crate) fn decode_partial(input: &[u8], options: &PartialDecodeOptions) -> Result<Image> {
+        decode_partial_routes(input, options)
+    }
+
+    pub(crate) fn decode_into(
+        input: &[u8],
+        target: &mut ImageViewMut<'_>,
+        options: &DecodeOptions,
+    ) -> Result<()> {
+        decode_into_with_workspace_routes(input, target, options, &mut Part1DecodeWorkspace::new())
+    }
+
+    pub(crate) fn decode_into_with_workspace(
+        input: &[u8],
+        target: &mut ImageViewMut<'_>,
+        options: &DecodeOptions,
+        workspace: &mut Part1DecodeWorkspace,
+    ) -> Result<()> {
+        decode_into_with_workspace_routes(input, target, options, workspace)
+    }
+
+    pub(crate) fn decode_partial_into(
+        input: &[u8],
+        target: &mut ImageViewMut<'_>,
+        options: &PartialDecodeOptions,
+    ) -> Result<()> {
+        decode_partial_into_with_workspace_routes(
+            input,
+            target,
+            options,
+            &mut Part1DecodeWorkspace::new(),
+        )
+    }
+
+    pub(crate) fn decode_partial_into_with_workspace(
+        input: &[u8],
+        target: &mut ImageViewMut<'_>,
+        options: &PartialDecodeOptions,
+        workspace: &mut Part1DecodeWorkspace,
+    ) -> Result<()> {
+        decode_partial_into_with_workspace_routes(input, target, options, workspace)
+    }
+
+    pub(crate) fn decode_shape(input: &[u8], options: &DecodeOptions) -> Result<DecodeShape> {
+        decode_shape_routes(input, options)
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn decode_htj2k_with_workspace(
+        input: &[u8],
+        options: &DecodeOptions,
+        workspace: &mut Htj2kDecodeWorkspace,
+    ) -> Result<Option<Image>> {
+        decode_htj2k_with_workspace_routes(input, options, workspace)
+    }
+}
 
 #[cfg(test)]
 mod htj2k_encode_tests {
@@ -740,6 +812,9 @@ mod htj2k_encode_tests {
 #[cfg(test)]
 mod htj2k_native_component_grid_tests {
     use super::*;
+    use crate::routes::{
+        decode, decode_htj2k_with_workspace, decode_into, decode_partial, decode_shape,
+    };
 
     #[test]
     fn native_mct_multitile_routes_preserve_component_zero_and_atomicity() {
@@ -1055,6 +1130,7 @@ mod htj2k_native_component_grid_tests {
 #[cfg(test)]
 mod htj2k_reduced_component_tests {
     use super::*;
+    use crate::routes::{decode, decode_partial, decode_partial_into};
 
     fn fixture() -> Vec<u8> {
         let width = 49_u32;
@@ -2235,6 +2311,10 @@ mod htj2k_reduced_component_tests {
 #[cfg(test)]
 mod jp2_header_validation_tests {
     use super::*;
+    use crate::routes::{
+        decode, decode_htj2k_with_workspace, decode_into, decode_into_with_workspace,
+        decode_partial, decode_partial_into, decode_partial_into_with_workspace, decode_shape,
+    };
 
     fn codestream(components: usize) -> Vec<u8> {
         let samples = (0..15)
@@ -4508,6 +4588,7 @@ mod jp2_header_validation_tests {
 
     #[test]
     fn htmix_disposition_is_fail_closed_across_public_routes() {
+        #[track_caller]
         fn unsupported<T>(result: Result<T>) {
             assert!(matches!(result, Err(J2kError::Unsupported { .. })));
         }
@@ -4595,7 +4676,15 @@ mod jp2_header_validation_tests {
                         .support,
                     SupportStatus::Unsupported { .. }
                 ));
+                // The incremental decoder decodes through the public facade, which with the
+                // `general` feature hands the route's refusal to the engine.
+                #[cfg(not(feature = "general"))]
                 unsupported(incremental.decode(&options));
+                #[cfg(feature = "general")]
+                assert_eq!(
+                    incremental.decode(&options).ok(),
+                    crate::decode(&input, &options).ok()
+                );
 
                 for partial in [
                     PartialDecodeOptions::default(),
@@ -4618,7 +4707,13 @@ mod jp2_header_validation_tests {
                     unsupported(decode_partial(&input, &partial));
                     unsupported(decode_partial_info(&input, &partial));
                     unsupported(decode_partial_component_info(&input, &partial));
+                    #[cfg(not(feature = "general"))]
                     unsupported(incremental.decode_partial(&partial));
+                    #[cfg(feature = "general")]
+                    assert_eq!(
+                        incremental.decode_partial(&partial).ok(),
+                        crate::decode_partial(&input, &partial).ok()
+                    );
                     unsupported(prepare_part1_decode(&input, &partial));
                     unsupported(decode_rendered_partial(&input, &partial));
                     unsupported(decode_rendered_partial_info(&input, &partial));
@@ -7040,7 +7135,27 @@ pub use native_diagnostics::{NativeDecodeTimings, NativePackingRoute};
 /// unsupported input/request combinations or reconstruction failures. A prior
 /// inspection or successful [`decode_shape`] does not prove sample decode.
 pub fn decode(input: &[u8], options: &DecodeOptions) -> Result<Image> {
-    decode_impl(input, options, None)
+    // The engine first for the irreversible wavelet, wherever it serves the request: its
+    // samples are OpenJPEG's, the routes' differ by one in places. For Part 1's coder too,
+    // where it is the faster.
+    #[cfg(feature = "general")]
+    if general::preferred_whole(input)
+        && let Some(Ok(image)) = general::decode(input, options, false)
+    {
+        return Ok(image);
+    }
+    let result = decode_impl(input, options, None);
+    // Where the routes refuse the input, or parse it more strictly than the standard: the
+    // engine's answer where it decodes, the routes' error where it does not.
+    #[cfg(feature = "general")]
+    if matches!(
+        result,
+        Err(J2kError::Unsupported { .. } | J2kError::InvalidInput { .. })
+    ) && let Some(Ok(image)) = general::decode(input, options, true)
+    {
+        return Ok(image);
+    }
+    result
 }
 
 #[cfg_attr(not(feature = "std"), allow(unused_mut))]
@@ -7124,6 +7239,29 @@ pub fn decode_htj2k_with_workspace(
     options: &DecodeOptions,
     workspace: &mut Htj2kDecodeWorkspace,
 ) -> Result<Option<Image>> {
+    // The engine first for HTJ2K's irreversible wavelet too, wherever it serves the request:
+    // its samples are OpenJPEG's, the routes' differ by one in places.
+    #[cfg(feature = "general")]
+    if general::preferred(input)
+        && let Ok(metadata) = inspect(input, &InspectOptions::default())
+        && matches!(
+            metadata.format,
+            InputFormat::Jph | InputFormat::Htj2kCodestream
+        )
+        && validate_htj2k_native_component_grid_request(input, &metadata, options).is_ok()
+        && let Some(Ok(image)) = general::decode(input, options, false)
+    {
+        return Ok(Some(image));
+    }
+    decode_htj2k_with_workspace_routes(input, options, workspace)
+}
+
+#[cfg(feature = "std")]
+fn decode_htj2k_with_workspace_routes(
+    input: &[u8],
+    options: &DecodeOptions,
+    workspace: &mut Htj2kDecodeWorkspace,
+) -> Result<Option<Image>> {
     if input.is_empty() {
         return Err(J2kError::TruncatedInput {
             needed: 1,
@@ -7134,6 +7272,7 @@ pub fn decode_htj2k_with_workspace(
     enforce_decode_limits(input, options)?;
     let native_component_grid =
         validate_htj2k_native_component_grid_request(input, &metadata, options)?;
+    #[cfg(feature = "std")]
     if let Some(image) = ht_high_component::decode(input, options, workspace)? {
         return Ok(Some(image));
     }
@@ -7200,6 +7339,40 @@ pub fn decode_htj2k_cleanup_vlc_output_probe_with_workspace(
 /// Invalid/truncated structure, invalid options and unsupported request profiles
 /// return [`J2kError`]. Discovery success is not a pixel-reconstruction pass.
 pub fn decode_shape(input: &[u8], options: &DecodeOptions) -> Result<DecodeShape> {
+    // The engine first for the irreversible wavelet, wherever it serves the request: its
+    // samples are OpenJPEG's, the routes' differ by one in places. For Part 1's coder too,
+    // where it is the faster.
+    #[cfg(feature = "general")]
+    if general::preferred_whole(input)
+        && general::serves(input, options, false)
+        && let Ok(metadata) = inspect(input, &InspectOptions::default())
+        && let Ok(shape) = decode_shape_from_metadata(&metadata, options)
+    {
+        return Ok(shape);
+    }
+    let result = decode_shape_routes(input, options);
+    // Where the routes refuse the input, or parse it more strictly than the standard: the
+    // engine's answer where it decodes, the routes' error where it does not.
+    #[cfg(feature = "general")]
+    if matches!(
+        result,
+        Err(J2kError::Unsupported { .. } | J2kError::InvalidInput { .. })
+    ) {
+        // A palette or sYCC the engine renders: its channels, not the metadata's components.
+        if let Some(shape) = general::presented_shape(input, options) {
+            return Ok(shape);
+        }
+        if general::serves(input, options, true)
+            && let Ok(metadata) = inspect(input, &InspectOptions::default())
+            && let Ok(shape) = decode_shape_from_metadata(&metadata, options)
+        {
+            return Ok(shape);
+        }
+    }
+    result
+}
+
+fn decode_shape_routes(input: &[u8], options: &DecodeOptions) -> Result<DecodeShape> {
     if input.is_empty() {
         return Err(J2kError::TruncatedInput {
             needed: 1,
@@ -7453,9 +7626,10 @@ fn render_bounded_sycc_420(decoded: codestream::DecodedImage) -> Result<codestre
             let chroma_offset = (y / 2) * chroma_width + x / 2;
             let cb = f64::from(cb.samples[chroma_offset]) - 128.0;
             let cr = f64::from(cr.samples[chroma_offset]) - 128.0;
-            red.push(round_and_clip_u8(luma + 1.402 * cr));
-            green.push(round_and_clip_u8(luma - 0.344_13 * cb - 0.714_14 * cr));
-            blue.push(round_and_clip_u8(luma + 1.772 * cb));
+            let [r, g, b] = sycc_to_srgb_u8(luma, cb, cr);
+            red.push(r);
+            green.push(g);
+            blue.push(b);
         }
     }
 
@@ -7469,6 +7643,16 @@ fn render_bounded_sycc_420(decoded: codestream::DecodedImage) -> Result<codestre
             .map(|samples| codestream::DecodedComponent { samples })
             .collect(),
     })
+}
+
+/// One sYCC sample (luma, and chroma less 128) as sRGB: binary64 arithmetic, each channel
+/// rounded to the nearest integer and clipped to unsigned 8 bits.
+fn sycc_to_srgb_u8(luma: f64, cb: f64, cr: f64) -> [u8; 3] {
+    [
+        round_and_clip_u8(luma + 1.402 * cr),
+        round_and_clip_u8(luma - 0.344_13 * cb - 0.714_14 * cr),
+        round_and_clip_u8(luma + 1.772 * cb),
+    ]
 }
 
 fn round_and_clip_u8(value: f64) -> u8 {
@@ -7818,9 +8002,10 @@ fn execute_bounded_sycc_partial(
             let y = f64::from(*luma.get(luma_offset).ok_or_else(sample_size_overflow)?);
             let cb = f64::from(*cb.get(chroma_offset).ok_or_else(sample_size_overflow)?) - 128.0;
             let cr = f64::from(*cr.get(chroma_offset).ok_or_else(sample_size_overflow)?) - 128.0;
-            red.push(round_and_clip_u8(y + 1.402 * cr));
-            green.push(round_and_clip_u8(y - 0.344_13 * cb - 0.714_14 * cr));
-            blue.push(round_and_clip_u8(y + 1.772 * cb));
+            let [r, g, b] = sycc_to_srgb_u8(y, cb, cr);
+            red.push(r);
+            green.push(g);
+            blue.push(b);
         }
     }
     let decoded = codestream::DecodedImage {
@@ -8952,6 +9137,37 @@ pub fn decode_into_with_workspace(
     options: &DecodeOptions,
     workspace: &mut Part1DecodeWorkspace,
 ) -> Result<()> {
+    // The engine first for the irreversible wavelet, wherever it serves the request: its
+    // samples are OpenJPEG's, the routes' differ by one in places. For Part 1's coder too,
+    // where it is the faster.
+    #[cfg(feature = "general")]
+    if general::preferred_whole(input)
+        && let Some(Ok(image)) = general::decode(input, options, false)
+        && copy_image_into_target(&image, target).is_ok()
+    {
+        return Ok(());
+    }
+    let result = decode_into_with_workspace_routes(input, target, options, workspace);
+    // Where the routes refuse the input, or parse it more strictly than the standard: the
+    // engine's answer where it decodes, the routes' error where it does not.
+    #[cfg(feature = "general")]
+    if matches!(
+        result,
+        Err(J2kError::Unsupported { .. } | J2kError::InvalidInput { .. })
+    ) && let Some(Ok(image)) = general::decode(input, options, true)
+        && copy_image_into_target(&image, target).is_ok()
+    {
+        return Ok(());
+    }
+    result
+}
+
+fn decode_into_with_workspace_routes(
+    input: &[u8],
+    target: &mut ImageViewMut<'_>,
+    options: &DecodeOptions,
+    workspace: &mut Part1DecodeWorkspace,
+) -> Result<()> {
     if input.is_empty() {
         return Err(J2kError::TruncatedInput {
             needed: 1,
@@ -8965,7 +9181,7 @@ pub fn decode_into_with_workspace(
         ImageViewMut::Planar { .. } => ComponentLayout::Planar,
         ImageViewMut::Interleaved { .. } => ComponentLayout::Interleaved,
     };
-    let expected_shape = decode_shape(input, &owned_options)?;
+    let expected_shape = decode_shape_routes(input, &owned_options)?;
     let expected_info = expected_shape.image_info()?;
     let metadata = inspect(input, &InspectOptions::default())?;
     let native_component_info =
@@ -8978,7 +9194,7 @@ pub fn decode_into_with_workspace(
     if decode_part1_components_into_direct(input, target, &owned_options, workspace)? {
         return Ok(());
     }
-    let decoded = decode(input, &owned_options)?;
+    let decoded = decode_impl(input, &owned_options, None)?;
     if native_component_info.is_some() {
         return copy_native_component_image_into_target(&decoded, target);
     }
@@ -9058,6 +9274,29 @@ fn decode_part1_components_into_direct(
 /// synthesis work into the requested output geometry. Other supported inputs
 /// retain the compatibility full-decode-and-crop route.
 pub fn decode_partial(input: &[u8], options: &PartialDecodeOptions) -> Result<Image> {
+    // The engine first for the irreversible wavelet, wherever it serves the request: its
+    // samples are OpenJPEG's, the routes' differ by one in places.
+    #[cfg(feature = "general")]
+    if general::preferred(input)
+        && let Some(Ok(image)) = general::decode_partial(input, options)
+    {
+        return Ok(image);
+    }
+    let result = decode_partial_routes(input, options);
+    // Where the routes refuse the input, or parse it more strictly than the standard: the
+    // engine's answer where it decodes, the routes' error where it does not.
+    #[cfg(feature = "general")]
+    if matches!(
+        result,
+        Err(J2kError::Unsupported { .. } | J2kError::InvalidInput { .. })
+    ) && let Some(Ok(image)) = general::decode_partial(input, options)
+    {
+        return Ok(image);
+    }
+    result
+}
+
+fn decode_partial_routes(input: &[u8], options: &PartialDecodeOptions) -> Result<Image> {
     if input.is_empty() {
         return Err(J2kError::TruncatedInput {
             needed: 1,
@@ -11053,6 +11292,45 @@ pub fn decode_partial_into_with_workspace(
     options: &PartialDecodeOptions,
     workspace: &mut Part1DecodeWorkspace,
 ) -> Result<()> {
+    #[cfg(feature = "general")]
+    let owned = {
+        let mut owned = options.clone();
+        owned.target_layout = match target {
+            ImageViewMut::Planar { .. } => ComponentLayout::Planar,
+            ImageViewMut::Interleaved { .. } => ComponentLayout::Interleaved,
+        };
+        owned
+    };
+    // The engine first for the irreversible wavelet, wherever it serves the request: its
+    // samples are OpenJPEG's, the routes' differ by one in places.
+    #[cfg(feature = "general")]
+    if general::preferred(input)
+        && let Some(Ok(image)) = general::decode_partial(input, &owned)
+        && copy_image_into_target(&image, target).is_ok()
+    {
+        return Ok(());
+    }
+    let result = decode_partial_into_with_workspace_routes(input, target, options, workspace);
+    // Where the routes refuse the input, or parse it more strictly than the standard: the
+    // engine's answer where it decodes, the routes' error where it does not.
+    #[cfg(feature = "general")]
+    if matches!(
+        result,
+        Err(J2kError::Unsupported { .. } | J2kError::InvalidInput { .. })
+    ) && let Some(Ok(image)) = general::decode_partial(input, &owned)
+        && copy_image_into_target(&image, target).is_ok()
+    {
+        return Ok(());
+    }
+    result
+}
+
+fn decode_partial_into_with_workspace_routes(
+    input: &[u8],
+    target: &mut ImageViewMut<'_>,
+    options: &PartialDecodeOptions,
+    workspace: &mut Part1DecodeWorkspace,
+) -> Result<()> {
     if input.is_empty() {
         return Err(J2kError::TruncatedInput {
             needed: 1,
@@ -11091,7 +11369,7 @@ pub fn decode_partial_into_with_workspace(
     if decode_partial_part1_components_into_direct(input, target, &owned_options, workspace)? {
         return Ok(());
     }
-    let decoded = decode_partial(input, &owned_options)?;
+    let decoded = decode_partial_routes(input, &owned_options)?;
     copy_image_into_target(&decoded, target)
 }
 
@@ -13934,6 +14212,7 @@ fn decode_algorithmic_htj2k_with_workspace(
     options: &DecodeOptions,
     workspace: &mut Htj2kDecodeWorkspace,
 ) -> Result<Option<Image>> {
+    #[cfg(feature = "std")]
     if let Some(image) = ht_high_component::decode(input, options, workspace)? {
         return Ok(Some(image));
     }
@@ -15655,6 +15934,7 @@ fn checked_public_row_bytes(
 #[cfg(test)]
 mod effective_coding_style_tests {
     use super::*;
+    use crate::routes::{decode, decode_into, decode_partial, decode_partial_into, decode_shape};
 
     fn subsampled_fixture(width: u32, height: u32) -> (Vec<u8>, Vec<Vec<u8>>) {
         let sampling = [(1_u8, 1_u8), (2, 1), (2, 2)];

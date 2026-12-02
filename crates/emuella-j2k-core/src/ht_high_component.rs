@@ -44,6 +44,7 @@ pub(super) fn shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::{decode_htj2k_with_workspace, decode_into, decode_partial, decode_shape};
 
     fn request() -> DecodeOptions {
         DecodeOptions {
@@ -69,7 +70,7 @@ mod tests {
             (257, 1)
         );
         let info = shape.image_info().unwrap();
-        let image = super::super::decode(&bytes, &options).unwrap();
+        let image = crate::routes::decode(&bytes, &options).unwrap();
         assert_eq!(image.info, info);
         assert_eq!(image.component_info.len(), 1);
         assert_eq!(image.component_info[0].source_component, Some(0));
@@ -128,7 +129,7 @@ mod tests {
             },
         ] {
             assert!(decode_shape(&bytes, &other).is_err());
-            assert!(super::super::decode(&bytes, &other).is_err());
+            assert!(crate::routes::decode(&bytes, &other).is_err());
         }
         let mut jph = Vec::new();
         write_jph_encode_output(metadata.image.as_ref().unwrap(), &bytes, &mut jph).unwrap();
@@ -157,7 +158,7 @@ mod tests {
         rejects.push(late);
         for bad in rejects {
             assert!(decode_shape(&bad, &options).is_err());
-            assert!(super::super::decode(&bad, &options).is_err());
+            assert!(crate::routes::decode(&bad, &options).is_err());
             let mut untouched = vec![0xa6; 23 * 29];
             {
                 let mut planes =
@@ -176,7 +177,7 @@ mod tests {
             .unwrap()
             .image_info()
             .unwrap();
-        assert!(super::super::decode(&entropy, &options).is_err());
+        assert!(crate::routes::decode(&entropy, &options).is_err());
         let mut untouched = [0xa6; 3];
         {
             let mut planes = [PlaneMut::new(&mut untouched, 1, 1, 3, info.sample_format).unwrap()];
@@ -232,7 +233,7 @@ mod tests {
             for result in [
                 inspect(&bad, &InspectOptions::default()).map(|_| ()),
                 decode_shape(&bad, &request()).map(|_| ()),
-                super::super::decode(&bad, &request()).map(|_| ()),
+                crate::routes::decode(&bad, &request()).map(|_| ()),
                 decode_htj2k_with_workspace(&bad, &request(), &mut Htj2kDecodeWorkspace::new())
                     .map(|_| ()),
             ] {
