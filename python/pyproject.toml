@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "emuella-j2k"
+description = "JPEG 2000 and HTJ2K codec (Part 1, HTJ2K, HTMIX; J2K, JP2, JPH, JPX, MJ2) in Rust, for numpy"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.21"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Multimedia :: Graphics",
+]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Repository = "https://github.com/code-moth/emuella-j2k"
+
+[tool.maturin]
+module-name = "emuella_j2k"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

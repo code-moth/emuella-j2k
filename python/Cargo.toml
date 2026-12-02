@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Python bindings, a workspace of their own (excluded from the root one, like fuzz/):
+# built by maturin from pyproject.toml into the `emuella_j2k` Python package.
+[package]
+name = "emuella-j2k-python"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Python bindings for the Emuella JPEG 2000 and HTJ2K codec."
+
+[lib]
+name = "emuella_j2k"
+crate-type = ["cdylib"]
+
+[dependencies]
+emuella-j2k = { path = "../crates/emuella-j2k", features = ["general"] }
+numpy = "0.30"
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+
+[workspace]
+
+[profile.release]
+panic = "unwind"
+
+[lints.rust]
+unsafe_code = "forbid"
