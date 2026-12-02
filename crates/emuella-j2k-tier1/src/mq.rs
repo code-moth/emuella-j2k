@@ -350,6 +350,11 @@ impl<'a> Encoder<'a> {
         self.bytes.len() - self.segment_start
     }
 
+    /// Whether a raw segment holds bits not yet written as a byte.
+    pub(super) fn raw_partial(&self) -> bool {
+        self.raw_free < self.raw_capacity
+    }
+
     pub(super) fn restart_segment(&mut self) {
         debug_assert!(self.pending_byte.is_none());
         self.segment_start = self.bytes.len();

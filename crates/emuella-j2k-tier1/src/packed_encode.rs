@@ -273,6 +273,7 @@ pub(super) fn encode(
     spec: CodeBlockEncodeSpec,
     output: &mut Vec<u8>,
     mut segment_lengths: Option<&mut Vec<usize>>,
+    mut pass_ends: Option<&mut Vec<usize>>,
     scratch: &mut Scratch,
 ) -> Result<CodeBlockEncode> {
     debug_assert!(eligible(spec));
@@ -295,6 +296,7 @@ pub(super) fn encode(
     let pass_count = 1 + 3 * u16::from(planes - 1);
     let style = CodeBlockStyle::from_bits(spec.code_block_style);
     let start = output.len();
+    let mut segment_first_pass = 0;
     let mut encoder = ArithmeticEncoder::new(output);
     #[cfg(test)]
     encoder.enable_trace(context.trace.enabled);
@@ -323,7 +325,8 @@ pub(super) fn encode(
                 }
             }
         }
-        if coding_segment_ends_after(style, pass, pass_count) {
+        let ends = coding_segment_ends_after(style, pass, pass_count);
+        if ends {
             if raw {
                 encoder.finish_raw(false);
             } else {
@@ -332,12 +335,22 @@ pub(super) fn encode(
             if let Some(lengths) = segment_lengths.as_deref_mut() {
                 lengths.push(encoder.current_segment_len());
             }
-            if pass + 1 < pass_count {
-                if is_raw_coding_pass(style, pass + 1) {
-                    encoder.restart_raw_segment();
-                } else {
-                    encoder.restart_segment();
-                }
+        }
+        if let Some(out) = pass_ends.as_deref_mut() {
+            super::record_pass_end(
+                out,
+                &mut segment_first_pass,
+                ends,
+                raw,
+                encoder.raw_partial(),
+                encoder.len() - start,
+            );
+        }
+        if ends && pass + 1 < pass_count {
+            if is_raw_coding_pass(style, pass + 1) {
+                encoder.restart_raw_segment();
+            } else {
+                encoder.restart_segment();
             }
         }
     }

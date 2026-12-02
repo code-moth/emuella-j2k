@@ -1517,6 +1517,7 @@ pub fn encode_baseline_code_block_with_scratch(
             spec,
             output,
             None,
+            None,
             &mut scratch.packed,
         );
     }
@@ -1573,6 +1574,7 @@ pub fn encode_baseline_code_block_segments_with_scratch(
             spec,
             output,
             Some(segment_byte_lengths),
+            None,
             &mut scratch.packed,
         );
     }
@@ -1584,6 +1586,80 @@ pub fn encode_baseline_code_block_segments_with_scratch(
         output,
         Some(segment_byte_lengths),
     )
+}
+
+/// Encode a code-block as [`encode_baseline_code_block_segments_with_scratch`] does, and give
+/// each coding pass's truncation point: the bytes from the block's start a decoder needs to
+/// decode every pass up to and including it. A terminated pass's point is exact; any other is
+/// OpenJPEG's estimate, kept within its segment, never decreasing and never ending on 0xFF.
+pub fn encode_baseline_code_block_passes_with_scratch(
+    coefficients: &[i32],
+    spec: CodeBlockEncodeSpec,
+    output: &mut Vec<u8>,
+    segment_byte_lengths: &mut Vec<usize>,
+    pass_ends: &mut Vec<usize>,
+    scratch: &mut CodeBlockEncodeScratch,
+) -> Result<CodeBlockEncode> {
+    segment_byte_lengths.clear();
+    pass_ends.clear();
+    spec.validate()?;
+    let coefficient_count = spec.dimensions.coefficient_count();
+    if coefficients.len() < coefficient_count {
+        return Err(Tier1Error::CoefficientBufferTooSmall {
+            required: coefficient_count,
+            actual: coefficients.len(),
+        });
+    }
+    let coefficients = &coefficients[..coefficient_count];
+    let max_magnitude = coefficients
+        .iter()
+        .map(|coefficient| coefficient.unsigned_abs())
+        .max()
+        .unwrap_or(0);
+    if max_magnitude == 0 {
+        return Ok(CodeBlockEncode {
+            pass_count: 0,
+            included: false,
+            missing_bitplanes: spec.available_bitplanes,
+            byte_len: 0,
+        });
+    }
+    let width = usize::from(spec.dimensions.width());
+    let height = usize::from(spec.dimensions.height());
+    let start = output.len();
+    let r = if scratch.use_packed(spec) {
+        packed_encode::encode(
+            coefficients,
+            width,
+            Some(max_magnitude),
+            spec,
+            output,
+            Some(segment_byte_lengths),
+            Some(&mut *pass_ends),
+            &mut scratch.packed,
+        )?
+    } else {
+        let mut ctx = scratch.prepare(width, height, spec.subband, coefficients);
+        encode_prepared_with_pass_ends(
+            &mut ctx,
+            max_magnitude,
+            spec,
+            output,
+            Some(segment_byte_lengths),
+            Some(&mut *pass_ends),
+        )?
+    };
+    let block = &output[start..];
+    // Terminated ends never close on 0xFF, so only estimates move.
+    let mut floor = 0;
+    for end in pass_ends.iter_mut() {
+        if *end > 1 && block.get(*end - 1) == Some(&0xff) {
+            *end -= 1;
+        }
+        *end = (*end).max(floor);
+        floor = *end;
+    }
+    Ok(r)
 }
 
 /// Encode one classic Part 1 code-block using a caller-provided maximum
@@ -1640,6 +1716,7 @@ pub fn encode_baseline_code_block_with_known_max_scratch(
             spec,
             output,
             None,
+            None,
             &mut scratch.packed,
         );
     }
@@ -1687,6 +1764,7 @@ pub fn encode_baseline_code_block_with_strided_scratch(
             None,
             spec,
             output,
+            None,
             None,
             &mut scratch.packed,
         );
@@ -1754,6 +1832,7 @@ pub fn encode_baseline_code_block_segments_with_strided_scratch(
             spec,
             output,
             Some(segment_byte_lengths),
+            None,
             &mut scratch.packed,
         );
     }
@@ -1782,7 +1861,18 @@ fn encode_prepared_baseline_code_block(
     max_magnitude: u32,
     spec: CodeBlockEncodeSpec,
     output: &mut Vec<u8>,
+    segment_byte_lengths: Option<&mut Vec<usize>>,
+) -> Result<CodeBlockEncode> {
+    encode_prepared_with_pass_ends(ctx, max_magnitude, spec, output, segment_byte_lengths, None)
+}
+
+fn encode_prepared_with_pass_ends(
+    ctx: &mut BitPlaneEncodeContext<'_>,
+    max_magnitude: u32,
+    spec: CodeBlockEncodeSpec,
+    output: &mut Vec<u8>,
     mut segment_byte_lengths: Option<&mut Vec<usize>>,
+    mut pass_ends: Option<&mut Vec<usize>>,
 ) -> Result<CodeBlockEncode> {
     let significant_bitplanes = u8::try_from(32 - max_magnitude.leading_zeros()).map_err(|_| {
         Tier1Error::MalformedBitstream {
@@ -1812,6 +1902,8 @@ fn encode_prepared_baseline_code_block(
                 coded_bitplanes,
                 pass_count,
                 segment_byte_lengths.as_deref_mut(),
+                pass_ends.as_deref_mut(),
+                start_len,
             )?,
             (true, false) => encode_coding_passes::<true, false>(
                 ctx,
@@ -1820,6 +1912,8 @@ fn encode_prepared_baseline_code_block(
                 coded_bitplanes,
                 pass_count,
                 segment_byte_lengths.as_deref_mut(),
+                pass_ends.as_deref_mut(),
+                start_len,
             )?,
             (false, true) => encode_coding_passes::<false, true>(
                 ctx,
@@ -1828,6 +1922,8 @@ fn encode_prepared_baseline_code_block(
                 coded_bitplanes,
                 pass_count,
                 segment_byte_lengths.as_deref_mut(),
+                pass_ends.as_deref_mut(),
+                start_len,
             )?,
             (true, true) => encode_coding_passes::<true, true>(
                 ctx,
@@ -1836,6 +1932,8 @@ fn encode_prepared_baseline_code_block(
                 coded_bitplanes,
                 pass_count,
                 segment_byte_lengths,
+                pass_ends,
+                start_len,
             )?,
         }
         #[cfg(test)]
@@ -1851,6 +1949,7 @@ fn encode_prepared_baseline_code_block(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_coding_passes<const RESET_CONTEXTS: bool, const VERTICAL_CAUSAL: bool>(
     ctx: &mut BitPlaneEncodeContext<'_>,
     encoder: &mut ArithmeticEncoder<'_>,
@@ -1858,7 +1957,10 @@ fn encode_coding_passes<const RESET_CONTEXTS: bool, const VERTICAL_CAUSAL: bool>
     coded_bitplanes: u8,
     pass_count: u16,
     mut segment_byte_lengths: Option<&mut Vec<usize>>,
+    mut pass_ends: Option<&mut Vec<usize>>,
+    base: usize,
 ) -> Result<()> {
+    let mut segment_first_pass = 0_usize;
     for coding_pass in 0..pass_count {
         let current_bitplane = coding_pass.div_ceil(3);
         ctx.current_bit_position = coded_bitplanes
@@ -1900,7 +2002,8 @@ fn encode_coding_passes<const RESET_CONTEXTS: bool, const VERTICAL_CAUSAL: bool>
         if RESET_CONTEXTS {
             encoder.reset_contexts();
         }
-        if coding_segment_ends_after(style, coding_pass, pass_count) {
+        let ends = coding_segment_ends_after(style, coding_pass, pass_count);
+        if ends {
             if raw_pass {
                 encoder.finish_raw(style.has_predictable_termination());
             } else {
@@ -1909,16 +2012,52 @@ fn encode_coding_passes<const RESET_CONTEXTS: bool, const VERTICAL_CAUSAL: bool>
             if let Some(segment_byte_lengths) = segment_byte_lengths.as_deref_mut() {
                 segment_byte_lengths.push(encoder.current_segment_len());
             }
-            if coding_pass + 1 < pass_count {
-                if is_raw_coding_pass(style, coding_pass + 1) {
-                    encoder.restart_raw_segment();
-                } else {
-                    encoder.restart_segment();
-                }
+        }
+        if let Some(ends_out) = pass_ends.as_deref_mut() {
+            record_pass_end(
+                ends_out,
+                &mut segment_first_pass,
+                ends,
+                raw_pass,
+                encoder.raw_partial(),
+                encoder.len() - base,
+            );
+        }
+        if ends && coding_pass + 1 < pass_count {
+            if is_raw_coding_pass(style, coding_pass + 1) {
+                encoder.restart_raw_segment();
+            } else {
+                encoder.restart_segment();
             }
         }
     }
     Ok(())
+}
+
+/// A pass's truncation point: a terminated segment's exact end, which no pass of it may pass,
+/// else bytes written and the coder's register, which OpenJPEG estimates as three bytes for
+/// MQ and one for a raw pass's partial byte.
+pub(crate) fn record_pass_end(
+    ends: &mut Vec<usize>,
+    segment_first_pass: &mut usize,
+    terminated: bool,
+    raw: bool,
+    raw_partial: bool,
+    written: usize,
+) {
+    if terminated {
+        for end in &mut ends[*segment_first_pass..] {
+            *end = (*end).min(written);
+        }
+        ends.push(written);
+        *segment_first_pass = ends.len();
+    } else {
+        // An arithmetic pass's symbols rest on bytes the coder has yet to write: up to 27 bits
+        // of its C register, in four bytes where stuffing leaves seven bits a byte, and the
+        // byte a carry may still change. Three left decoders short: the engine's
+        // `every_pass_end_decodes_its_passes` checks it.
+        ends.push(written + if raw { usize::from(raw_partial) } else { 5 });
+    }
 }
 
 fn coding_segment_ends_after(style: CodeBlockStyle, coding_pass: u16, pass_count: u16) -> bool {
@@ -4488,6 +4627,8 @@ mod tests {
                 coded_bitplanes,
                 coding_passes,
                 Some(&mut segment_lengths),
+                None,
+                0,
             )
             .unwrap();
         }

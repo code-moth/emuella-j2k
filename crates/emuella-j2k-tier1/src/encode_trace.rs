@@ -102,6 +102,10 @@ impl<'a> Encoder<'a> {
         self.inner.current_segment_len()
     }
 
+    pub(super) fn raw_partial(&self) -> bool {
+        self.inner.raw_partial()
+    }
+
     pub(super) fn finish(&mut self) {
         self.inner.finish();
         self.record(Event::Finish {
