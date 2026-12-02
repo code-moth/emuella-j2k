@@ -14,6 +14,7 @@ members = [
   "crates/emuella-j2k-python",
   "crates/emuella-j2k-test-support",
   "crates/emuella-j2k-tier1",
+  "crates/emuella-j2k-tool",
   "crates/emuella-j2k-transform",
 ]
 exclude = ["crates/emuella-j2k-codestream/fuzz"]

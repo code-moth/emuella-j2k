@@ -1,0 +1,27 @@
+[package]
+name = "emuella-j2k-tool"
+description = "The emuella-j2k command: inspect, decode and encode JPEG 2000 and HTJ2K files, pack Motion JPEG 2000 and JPX files, and serve and fetch them over JPIP."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories = ["multimedia::images", "command-line-utilities"]
+
+[[bin]]
+name = "emuella-j2k-tool"
+path = "src/main.rs"
+# Its documentation would take the facade's place (both are `emuella_j2k`); `--help` documents it.
+doc = false
+
+[dependencies]
+# The engine directly, keeping workspace feature unification off `emuella-j2k/general`.
+emuella-j2k-engine = { workspace = true }
+emuella-j2k-jpip = { workspace = true }
+png = "0.18"
+
+[lints]
+workspace = true
