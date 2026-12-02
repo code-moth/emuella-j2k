@@ -1,0 +1,1263 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One tile: its geometry (B.5 to B.7), its packets (B.9, B.10), and its reconstruction.
+
+use crate::blocks::{self, BlockInput};
+use crate::markers;
+use crate::packets::{self, Bits, CompGrid, PacketId, ResGrid, TagTree};
+use crate::{Codestream, DecodeParams, Error, Plane, Result, Stop, corrupt, dwt, unsupported};
+
+fn ceil_div(a: u64, b: u64) -> u64 {
+    a.div_ceil(b)
+}
+
+fn ceil_pow2(a: u64, n: u32) -> u64 {
+    if n >= 64 {
+        u64::from(a != 0)
+    } else {
+        a.div_ceil(1 << n)
+    }
+}
+
+/// `v` rounded to the nearest integer, ties to even, as `f32::round_ties_even` gives it, by
+/// adding and taking away 2^23 (exact for every value below it), without a call.
+#[inline(always)]
+fn round_even(v: f32) -> f32 {
+    const BIG: f32 = 8_388_608.0;
+    let a = v.abs();
+    if a < BIG {
+        let r = (a + BIG) - BIG;
+        if v < 0.0 { -r } else { r }
+    } else {
+        v
+    }
+}
+
+/// `v` rounded to the nearest whole number, ties to even, within whole-number bounds `l` and
+/// `h` of at most 2^22 in size, NaN taken as zero: clamped first, then rounded by adding
+/// 1.5 · 2^23, whose sum's low bits are the integer, with no branch, so loops of it run over
+/// lanes. For whole-number bounds, clamping first changes nothing.
+#[inline(always)]
+fn rounded_within(v: f32, l: f32, h: f32) -> i32 {
+    const MAGIC: f32 = 12_582_912.0;
+    let v = if v.is_nan() { 0.0 } else { v };
+    (v.max(l).min(h) + MAGIC).to_bits() as i32 - MAGIC.to_bits() as i32
+}
+
+#[cfg(test)]
+mod rounding_tests {
+    /// The branch-free rounding against rounding then clamping, on edges, ties and every
+    /// small half-step.
+    #[test]
+    fn rounded_within_is_rounding_then_clamping() {
+        let reference = |v: f32, l: f32, h: f32| -> i32 {
+            if v.is_nan() {
+                0_i32.clamp(l as i32, h as i32)
+            } else {
+                (super::round_even(v) as i64).clamp(l as i64, h as i64) as i32
+            }
+        };
+        let bounds = [
+            (0.0, 255.0),
+            (-128.0, 127.0),
+            (-2_097_152.0, 2_097_151.0),
+            (0.0, 4_194_303.0),
+        ];
+        let mut values = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -0.0,
+            0.0,
+            1e30,
+            -1e30,
+        ];
+        for i in -5000..5000 {
+            values.push(i as f32 * 0.5);
+            values.push(i as f32 * 0.37);
+        }
+        for b in [255.0_f32, 127.0, 2_097_151.0, 4_194_303.0, 4_194_304.0] {
+            for d in [-1.5_f32, -0.5, 0.0, 0.5, 1.5] {
+                values.push(b + d);
+                values.push(-b + d);
+            }
+        }
+        for (l, h) in bounds {
+            for &v in &values {
+                assert_eq!(
+                    super::rounded_within(v, l, h),
+                    reference(v, l, h),
+                    "{v} in {l}..{h}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn round_even_for_tests(v: f32) -> f32 {
+    round_even(v)
+}
+
+/// ⌈a / 2ⁿ⌉ for a signed `a`.
+fn ceil_pow2_signed(a: i64, n: u32) -> i64 {
+    -((-a) >> n.min(63))
+}
+
+/// A codeword segment of a Part 1 code-block (B.10.7).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Seg {
+    pub max_passes: u16,
+    pub passes: u16,
+    pub len: usize,
+}
+
+/// An HT set (ISO/IEC 15444-15 B.3): a cleanup pass and up to two refinement passes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct HtSet {
+    pub index: u16,
+    pub cleanup: usize,
+    pub refinement: usize,
+    pub passes: u8,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Block {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    included: bool,
+    pub zero_planes: u8,
+    lblock: u32,
+    /// Coding passes signalled so far, decoded or not.
+    signalled: u32,
+    /// Part 1: the segments as packet headers build them, for their length fields.
+    segs: Vec<Seg>,
+    /// Part 1: the segments of the data kept.
+    pub kept: Vec<Seg>,
+    pub data: Vec<u8>,
+    /// HT: whether a cleanup pass has had data, and the last set with data kept.
+    ht_nonempty: bool,
+    /// HTMIX: whether the block's first lengths have shown it HT, or Part 1.
+    ht_decided: bool,
+    pub part1: bool,
+    pub ht: Option<HtSet>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Precinct {
+    pub blocks: Vec<Block>,
+    incl: TagTree,
+    zbp: TagTree,
+}
+
+pub(crate) struct Band {
+    /// 0 LL, 1 HL, 2 LH, 3 HH.
+    pub kind: u8,
+    pub x0: u32,
+    pub y0: u32,
+    /// Mb: magnitude bit-planes (E-2).
+    pub mb: u8,
+    /// Half OpenJPEG's step size, for irreversible dequantization.
+    pub half_step: f32,
+    pub precincts: Vec<Precinct>,
+}
+
+pub(crate) struct Res {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    pub bands: Vec<Band>,
+    /// Whether the level that makes this resolution from the one below splits it across and
+    /// down: both for every level but where Part 2's DFS says otherwise.
+    pub split: (bool, bool),
+}
+
+/// The horizontal and vertical splits of the first `k` levels of a decomposition (the
+/// finest first; empty for both ways at every level).
+pub(crate) fn splits(decomposition: &[u8], levels: u32, k: u32) -> (u32, u32) {
+    if decomposition.is_empty() {
+        return (k.min(levels), k.min(levels));
+    }
+    decomposition
+        .iter()
+        .take(k as usize)
+        .fold((0, 0), |(x, y), &t| {
+            (x + u32::from(t != 3), y + u32::from(t != 2))
+        })
+}
+
+pub(crate) struct TileComp {
+    pub res: Vec<Res>,
+    pub grid: CompGrid,
+}
+
+/// A tile-component's geometry: resolutions, subbands, precincts and code-blocks.
+pub(crate) fn make_comp(
+    comp: crate::Component,
+    style: &markers::Style,
+    quant: &markers::Quant,
+    tile: (u32, u32, u32, u32),
+) -> Result<TileComp> {
+    let (dx, dy) = (u64::from(comp.dx), u64::from(comp.dy));
+    let tcx0 = ceil_div(u64::from(tile.0), dx);
+    let tcy0 = ceil_div(u64::from(tile.1), dy);
+    let tcx1 = ceil_div(u64::from(tile.2), dx);
+    let tcy1 = ceil_div(u64::from(tile.3), dy);
+    let levels = u32::from(style.levels);
+    let mut res = Vec::with_capacity(levels as usize + 1);
+    let mut grid = Vec::with_capacity(levels as usize + 1);
+    let mut qi = 0_usize;
+    // Precincts and code-blocks are made for the whole tile-component before any packet is
+    // read, so their count is held to a share of its samples, and to 2^21 (with code-blocks
+    // of 64 by 64, a tile-component of eight billion samples): a codestream cannot ask for
+    // more of them than memory holds.
+    let samples = (tcx1 - tcx0).saturating_mul(tcy1 - tcy0);
+    let budget = (samples / 8 + (1 << 16)).min(1 << 21);
+    let mut made = 0_u64;
+    for r in 0..=levels {
+        let (nx, ny) = splits(&style.decomposition, levels, levels - r);
+        let (x0, y0) = (ceil_pow2(tcx0, nx), ceil_pow2(tcy0, ny));
+        let (x1, y1) = (ceil_pow2(tcx1, nx), ceil_pow2(tcy1, ny));
+        // The level that makes this resolution, and which ways it splits.
+        let kind_of_level = if r == 0 {
+            1
+        } else {
+            style
+                .decomposition
+                .get((levels - r) as usize)
+                .copied()
+                .unwrap_or(1)
+        };
+        let (sx, sy) = if r == 0 {
+            (false, false)
+        } else {
+            (kind_of_level != 3, kind_of_level != 2)
+        };
+        let (ppx, ppy) = style.precincts[r as usize];
+        let (ppx, ppy) = (u32::from(ppx), u32::from(ppy));
+        let (pw, ph) = if x0 == x1 || y0 == y1 {
+            (0, 0)
+        } else {
+            (
+                (x1.div_ceil(1 << ppx) - (x0 >> ppx)) as u32,
+                (y1.div_ceil(1 << ppy) - (y0 >> ppy)) as u32,
+            )
+        };
+        if u64::from(pw) * u64::from(ph) > 1 << 24 {
+            return corrupt("a resolution with more than 2^24 precincts");
+        }
+        // Precincts on the band's grid, and the code-block size within them: halved along
+        // each way the level splits.
+        let (tlx, tly) = ((x0 >> ppx) << ppx, (y0 >> ppy) << ppy);
+        let (cbgw, tlbx) = if sx {
+            (ppx - 1, tlx.div_ceil(2))
+        } else {
+            (ppx, tlx)
+        };
+        let (cbgh, tlby) = if sy {
+            (ppy - 1, tly.div_ceil(2))
+        } else {
+            (ppy, tly)
+        };
+        let xcb = u32::from(style.cbw).min(cbgw);
+        let ycb = u32::from(style.cbh).min(cbgh);
+        let kinds: &[u8] = match (r, sx, sy) {
+            (0, _, _) => &[0],
+            (_, true, true) => &[1, 2, 3],
+            (_, true, false) => &[1],
+            _ => &[2],
+        };
+        let mut bands = Vec::with_capacity(kinds.len());
+        for &kind in kinds {
+            let (xob, yob) = (u64::from(kind & 1), u64::from(kind >> 1));
+            let axis = |a: u64, ob: u64, split: bool, n: u32| -> u64 {
+                if split {
+                    let n = n + 1;
+                    let half = 1_i64 << (n - 1).min(62);
+                    ceil_pow2_signed(a as i64 - half * ob as i64, n).max(0) as u64
+                } else {
+                    ceil_pow2(a, n)
+                }
+            };
+            let (bx0, by0, bx1, by1) = (
+                axis(tcx0, xob, sx, nx),
+                axis(tcy0, yob, sy, ny),
+                axis(tcx1, xob, sx, nx),
+                axis(tcy1, yob, sy, ny),
+            );
+            let index = qi;
+            qi += 1;
+            let (exp, mant) = quant.step(index)?;
+            let mb = i32::from(exp) + i32::from(quant.guard) - 1;
+            if !(0..=30).contains(&mb) {
+                return unsupported(format!("{mb} magnitude bit-planes in a subband"));
+            }
+            let step = ((1.0 + f64::from(mant) / 2048.0)
+                * 2_f64.powi(comp.precision as i32 - i32::from(exp))) as f32;
+            made += u64::from(pw) * u64::from(ph);
+            if made > budget {
+                return Err(Error::Limit(format!(
+                    "more than {budget} precincts and code-blocks in a tile-component of \
+                     {samples} samples"
+                )));
+            }
+            let mut precincts = Vec::with_capacity((pw * ph) as usize);
+            for p in 0..pw * ph {
+                let (px, py) = (u64::from(p % pw), u64::from(p / pw));
+                let gx0 = tlbx + (px << cbgw);
+                let gy0 = tlby + (py << cbgh);
+                let rx0 = gx0.max(bx0);
+                let ry0 = gy0.max(by0);
+                let rx1 = (gx0 + (1 << cbgw)).min(bx1);
+                let ry1 = (gy0 + (1 << cbgh)).min(by1);
+                let (cw, ch) = if rx0 >= rx1 || ry0 >= ry1 {
+                    (0, 0)
+                } else {
+                    (
+                        (rx1.div_ceil(1 << xcb) - (rx0 >> xcb)) as u32,
+                        (ry1.div_ceil(1 << ycb) - (ry0 >> ycb)) as u32,
+                    )
+                };
+                made += u64::from(cw) * u64::from(ch);
+                if made > budget {
+                    return Err(Error::Limit(format!(
+                        "more than {budget} precincts and code-blocks in a tile-component of \
+                         {samples} samples"
+                    )));
+                }
+                let mut blocks = Vec::with_capacity((cw * ch) as usize);
+                for k in 0..cw * ch {
+                    let bxs = ((rx0 >> xcb) + u64::from(k % cw)) << xcb;
+                    let bys = ((ry0 >> ycb) + u64::from(k / cw)) << ycb;
+                    blocks.push(Block {
+                        x0: bxs.max(rx0) as u32,
+                        y0: bys.max(ry0) as u32,
+                        x1: (bxs + (1 << xcb)).min(rx1) as u32,
+                        y1: (bys + (1 << ycb)).min(ry1) as u32,
+                        lblock: 3,
+                        ..Block::default()
+                    });
+                }
+                precincts.push(Precinct {
+                    blocks,
+                    incl: TagTree::new(cw as usize, ch as usize),
+                    zbp: TagTree::new(cw as usize, ch as usize),
+                });
+            }
+            bands.push(Band {
+                kind,
+                x0: bx0 as u32,
+                y0: by0 as u32,
+                mb: mb as u8,
+                half_step: 0.5_f32 * step,
+                precincts,
+            });
+        }
+        res.push(Res {
+            x0: x0 as u32,
+            y0: y0 as u32,
+            x1: x1 as u32,
+            y1: y1 as u32,
+            bands,
+            split: (sx, sy),
+        });
+        grid.push(ResGrid {
+            lx: nx,
+            ly: ny,
+            x0: x0 as u32,
+            y0: y0 as u32,
+            x1: x1 as u32,
+            y1: y1 as u32,
+            ppx: ppx as u8,
+            ppy: ppy as u8,
+            pw,
+            ph,
+        });
+    }
+    Ok(TileComp {
+        res,
+        grid: CompGrid {
+            dx: comp.dx,
+            dy: comp.dy,
+            res: grid,
+        },
+    })
+}
+
+fn floor_log2(n: u32) -> u32 {
+    31 - n.max(1).leading_zeros()
+}
+
+/// A new segment's most passes (B.10.7.1), from the style and the segment before it.
+fn max_passes(cb_style: u8, previous: Option<&Seg>) -> u16 {
+    if cb_style & 0x04 != 0 {
+        1
+    } else if cb_style & 0x01 != 0 {
+        match previous {
+            None => 10,
+            Some(p) if p.max_passes == 1 || p.max_passes == 10 => 2,
+            Some(_) => 1,
+        }
+    } else {
+        109
+    }
+}
+
+/// What a packet header says of one code-block's contribution: the lengths of its new data.
+enum Contribution {
+    None,
+    /// Part 1: (length, passes, segment index) for each length field.
+    Part1(Vec<(usize, u16, usize)>),
+    /// HT: (cleanup length, refinement length, passes in the set, set index, continuing).
+    Ht {
+        cleanup: usize,
+        refinement: usize,
+        passes: u8,
+        set: u16,
+        continuing: bool,
+    },
+}
+
+pub(crate) struct Streams<'a> {
+    pub data: &'a [u8],
+    pub at: usize,
+    pub headers: Option<&'a [u8]>,
+    pub hat: usize,
+}
+
+/// Read one packet, keeping its data where `keep`.
+pub(crate) fn read_packet(
+    comp: &mut TileComp,
+    id: PacketId,
+    cb_style: u8,
+    sop: bool,
+    eph: bool,
+    s: &mut Streams<'_>,
+    keep: bool,
+) -> Result<()> {
+    if sop && s.data.get(s.at..s.at + 2) == Some(&[0xff, 0x91]) {
+        s.at += 6;
+    }
+    let header: &[u8] = match s.headers {
+        Some(h) => h.get(s.hat..).unwrap_or(&[]),
+        None => s.data.get(s.at..).unwrap_or(&[]),
+    };
+    let mut bits = Bits::new(header);
+    let ht = cb_style & 0x40 != 0;
+    let res = &mut comp.res[usize::from(id.res)];
+    let mut contributions = Vec::new();
+    if bits.bit() == 1 {
+        for band in &mut res.bands {
+            let Some(prc) = band.precincts.get_mut(id.precinct as usize) else {
+                return corrupt("a packet for a precinct the resolution lacks");
+            };
+            for (k, block) in prc.blocks.iter_mut().enumerate() {
+                let included = if !block.included {
+                    prc.incl.decode(&mut bits, k, i32::from(id.layer) + 1)
+                } else {
+                    bits.bit() == 1
+                };
+                if !included {
+                    contributions.push(Contribution::None);
+                    continue;
+                }
+                if !block.included {
+                    let mut i = 0;
+                    while !prc.zbp.decode(&mut bits, k, i) {
+                        i += 1;
+                        if i > 74 || bits.overrun {
+                            return corrupt("a code-block's zero bit-planes past any bound");
+                        }
+                    }
+                    block.zero_planes = (i - 1) as u8;
+                    block.included = true;
+                }
+                let n = bits.passes();
+                block.lblock += bits.comma()?;
+                if ht && cb_style & 0x80 != 0 && !block.ht_decided && !block.part1 {
+                    contributions.push(mixed_lengths(block, n, cb_style, &mut bits)?);
+                } else if ht && !block.part1 {
+                    contributions.push(ht_lengths(block, n, &mut bits)?);
+                } else {
+                    contributions.push(part1_lengths(block, n, cb_style, &mut bits, None)?);
+                }
+                if bits.overrun {
+                    return Err(Error::Truncated(
+                        "a packet header runs past the data".into(),
+                    ));
+                }
+            }
+        }
+    }
+    bits.align();
+    if bits.overrun {
+        return Err(Error::Truncated(
+            "a packet header runs past the data".into(),
+        ));
+    }
+    let mut hlen = bits.pos;
+    if eph && header.get(hlen..hlen + 2) == Some(&[0xff, 0x92]) {
+        hlen += 2;
+    }
+    match s.headers {
+        Some(_) => s.hat += hlen,
+        None => s.at += hlen,
+    }
+    // The packet's body: each contribution's bytes, in the same order.
+    let mut contributions = contributions.into_iter();
+    for band in &mut res.bands {
+        for block in &mut band.precincts[id.precinct as usize].blocks {
+            let Some(c) = contributions.next() else {
+                return Ok(());
+            };
+            let total = match &c {
+                Contribution::None => 0,
+                Contribution::Part1(lens) => lens.iter().map(|l| l.0).sum(),
+                Contribution::Ht {
+                    cleanup,
+                    refinement,
+                    ..
+                } => cleanup + refinement,
+            };
+            let bytes = s.data.get(s.at..s.at + total).ok_or_else(|| {
+                Error::Truncated("a code-block's data runs past the tile's data".into())
+            })?;
+            s.at += total;
+            if !keep {
+                continue;
+            }
+            match c {
+                Contribution::None => {}
+                Contribution::Part1(lens) => {
+                    block.data.extend_from_slice(bytes);
+                    for (len, passes, index) in lens {
+                        // Kept segments follow the signalled ones index for index.
+                        while block.kept.len() <= index {
+                            let max_passes = block.segs[block.kept.len()].max_passes;
+                            block.kept.push(Seg {
+                                max_passes,
+                                passes: 0,
+                                len: 0,
+                            });
+                        }
+                        block.kept[index].passes += passes;
+                        block.kept[index].len += len;
+                    }
+                }
+                Contribution::Ht {
+                    cleanup,
+                    refinement,
+                    passes,
+                    set,
+                    continuing,
+                } => {
+                    if continuing {
+                        if let Some(h) = &mut block.ht
+                            && h.index == set
+                        {
+                            block.data.extend_from_slice(bytes);
+                            h.refinement += refinement;
+                            h.passes += passes;
+                        }
+                    } else if cleanup > 0 {
+                        block.data.clear();
+                        block.data.extend_from_slice(bytes);
+                        block.ht = Some(HtSet {
+                            index: set,
+                            cleanup,
+                            refinement,
+                            passes,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A Part 1 code-block's length fields, a segment at a time (B.10.7); `first` the value and
+/// width of the first field where HTMIX's test has read part of it.
+fn part1_lengths(
+    block: &mut Block,
+    n: u32,
+    cb_style: u8,
+    bits: &mut Bits<'_>,
+    mut first: Option<(u32, u32)>,
+) -> Result<Contribution> {
+    let mut lens = Vec::new();
+    let mut left = n;
+    while left > 0 {
+        let open = block.segs.last().is_some_and(|g| g.passes < g.max_passes);
+        if !open {
+            let m = max_passes(cb_style, block.segs.last());
+            block.segs.push(Seg {
+                max_passes: m,
+                passes: 0,
+                len: 0,
+            });
+        }
+        let g = block.segs.last_mut().expect("a segment");
+        let take = left.min(u32::from(g.max_passes - g.passes));
+        let nbits = block.lblock + floor_log2(take);
+        if nbits > 32 {
+            return corrupt("a codeword length field wider than 32 bits");
+        }
+        let len = match first.take() {
+            None => bits.read(nbits) as usize,
+            Some((value, width)) => {
+                if width > nbits {
+                    return corrupt("an HTMIX Part 1 length field narrower than HT's");
+                }
+                ((u64::from(value) << (nbits - width)) | u64::from(bits.read(nbits - width)))
+                    as usize
+            }
+        };
+        g.passes += take as u16;
+        lens.push((len, take as u16, block.segs.len() - 1));
+        left -= take;
+    }
+    block.signalled += n;
+    Ok(Contribution::Part1(lens))
+}
+
+/// A code-block's first lengths in HTMIX (T.814 B.10.7.2): read as though its passes ended
+/// in an HT cleanup pass, they are HT where Lblock exceeds 3 and the field holds more than 1
+/// with its first bit clear; otherwise the field continues as a Part 1 block's. A zero field
+/// is placeholder passes where the rest of a Part 1 field would be zero too.
+fn mixed_lengths(
+    block: &mut Block,
+    n: u32,
+    cb_style: u8,
+    bits: &mut Bits<'_>,
+) -> Result<Contribution> {
+    let start = block.signalled;
+    let end = start + n;
+    let actual = start.max((end - 1) / 3 * 3);
+    if !actual.is_multiple_of(3) {
+        return corrupt("HT refinement passes before any cleanup pass");
+    }
+    let width = block.lblock + floor_log2(actual - start + 1);
+    if width > 32 {
+        return corrupt("an HT length field wider than 32 bits");
+    }
+    let value = bits.read(width);
+    if value != 0 {
+        if block.lblock > 3 && value > 1 && value >> (width - 1) == 0 {
+            block.ht_decided = true;
+            block.signalled = end;
+            return ht_cleanup(block, n, bits, start, value as usize);
+        }
+        if start != 0 {
+            return corrupt("Part 1 coding passes after HT placeholder passes");
+        }
+        block.part1 = true;
+        return part1_lengths(block, n, cb_style, bits, Some((value, width)));
+    }
+    let all = block.lblock + floor_log2(n);
+    if all > 32 {
+        return corrupt("a length field wider than 32 bits");
+    }
+    let rest = if all > width {
+        bits.read(all - width)
+    } else {
+        0
+    };
+    if rest != 0 {
+        if start != 0 {
+            return corrupt("Part 1 coding passes after HT placeholder passes");
+        }
+        block.part1 = true;
+        return part1_lengths(block, n, cb_style, bits, Some((rest, all)));
+    }
+    block.signalled = end;
+    Ok(Contribution::Ht {
+        cleanup: 0,
+        refinement: 0,
+        passes: 0,
+        set: (actual / 3) as u16,
+        continuing: false,
+    })
+}
+
+/// An HT code-block's length fields (ISO/IEC 15444-15 B.3, B.4).
+fn ht_lengths(block: &mut Block, n: u32, bits: &mut Bits<'_>) -> Result<Contribution> {
+    let start = block.signalled;
+    let end = start + n;
+    block.signalled = end;
+    let final_set_start = (end - 1) / 3 * 3;
+    let actual = start.max(final_set_start);
+    let placeholder = actual - start;
+    if !actual.is_multiple_of(3) {
+        // Refinement passes added to the set already begun.
+        if end > (start / 3 + 1) * 3 {
+            return corrupt("HT refinement passes past their set");
+        }
+        let len = bits.read(block.lblock + u32::from(n > 1)) as usize;
+        return Ok(Contribution::Ht {
+            cleanup: 0,
+            refinement: len,
+            passes: if len == 0 { 0 } else { n as u8 },
+            set: (start / 3) as u16,
+            continuing: true,
+        });
+    }
+    let cleanup_bits = block.lblock + floor_log2(placeholder + 1);
+    if cleanup_bits > 32 {
+        return corrupt("an HT length field wider than 32 bits");
+    }
+    let cleanup = bits.read(cleanup_bits) as usize;
+    if cleanup == 0 {
+        if !block.ht_nonempty {
+            // Placeholder passes alone: one zero field as wide as all the passes need.
+            let all = block.lblock + floor_log2(n);
+            if all > cleanup_bits && bits.read(all - cleanup_bits) != 0 {
+                return corrupt("an HT placeholder segment with a length");
+            }
+        }
+        return Ok(Contribution::Ht {
+            cleanup: 0,
+            refinement: 0,
+            passes: 0,
+            set: (actual / 3) as u16,
+            continuing: false,
+        });
+    }
+    ht_cleanup(block, n, bits, start, cleanup)
+}
+
+/// The rest of an HT contribution once its cleanup segment's length is read: the refinement
+/// segment's length where SigProp or MagRef passes follow.
+fn ht_cleanup(
+    block: &mut Block,
+    n: u32,
+    bits: &mut Bits<'_>,
+    start: u32,
+    cleanup: usize,
+) -> Result<Contribution> {
+    let end = start + n;
+    let actual = start.max((end - 1) / 3 * 3);
+    let coding = end - actual;
+    if !(2..65535).contains(&cleanup) {
+        return corrupt("an HT cleanup segment outside 2 to 65,534 bytes");
+    }
+    block.ht_nonempty = true;
+    let refinement = if coding > 1 {
+        bits.read(block.lblock + u32::from(coding > 2)) as usize
+    } else {
+        0
+    };
+    if refinement >= 2047 {
+        return corrupt("an HT refinement segment of 2,047 bytes or more");
+    }
+    Ok(Contribution::Ht {
+        cleanup,
+        refinement,
+        passes: if refinement == 0 { 1 } else { coding as u8 },
+        set: (actual / 3) as u16,
+        continuing: false,
+    })
+}
+
+/// A tile-component's samples at the resolution asked.
+pub(crate) enum Samples {
+    Int(Vec<i32>),
+    Float(Vec<f32>),
+}
+
+/// Decode tile `t`: each component in `wanted` at resolution `levels - reduce`.
+#[allow(clippy::too_many_arguments)]
+fn decode_tile(
+    cs: &Codestream<'_>,
+    t: u32,
+    wanted: &[bool],
+    reduce: u32,
+    layers: u16,
+    threads: usize,
+    max_samples: Option<u64>,
+    stop: &Stop<'_>,
+) -> Result<Vec<Option<(TileComp, Samples)>>> {
+    if !cs.tile_parts.iter().any(|p| p.tile == t) {
+        // A tile the codestream leaves out: its samples stay zero, as OpenJPEG leaves them.
+        return Ok((0..cs.header.components.len()).map(|_| None).collect());
+    }
+    let params = markers::tile_params(cs, t)?;
+    let rect = cs.header.tile_rect(t);
+    let mut comps = (0..cs.header.components.len())
+        .map(|c| {
+            make_comp(
+                cs.header.components[c],
+                &params.styles[c],
+                &params.quants[c],
+                rect,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    for (c, comp) in comps.iter().enumerate() {
+        if wanted[c] && reduce >= comp.res.len() as u32 {
+            return Err(Error::Request(format!(
+                "a reduction of {reduce} where component {c} has {} resolution levels",
+                comp.res.len()
+            )));
+        }
+    }
+    let grids: Vec<CompGrid> = comps
+        .iter_mut()
+        .map(|c| {
+            std::mem::replace(
+                &mut c.grid,
+                CompGrid {
+                    dx: 1,
+                    dy: 1,
+                    res: Vec::new(),
+                },
+            )
+        })
+        .collect();
+    let sequence = packets::order(
+        &grids,
+        rect,
+        params.global.layers,
+        params.global.order,
+        &params.poc,
+    );
+    for (comp, grid) in comps.iter_mut().zip(grids) {
+        comp.grid = grid;
+    }
+    let mut streams = Streams {
+        data: &params.data,
+        at: 0,
+        headers: params.headers.as_deref(),
+        hat: 0,
+    };
+    let limit = layers.min(params.global.layers);
+    for id in sequence {
+        let c = usize::from(id.comp);
+        let comp = &mut comps[c];
+        let top = comp.res.len() as u32 - 1;
+        let keep = wanted[c] && id.layer < limit && u32::from(id.res) + reduce <= top;
+        if streams.at >= streams.data.len() && streams.headers.is_none() {
+            break; // A tile whose last packets are absent decodes from those present.
+        }
+        read_packet(
+            comp,
+            id,
+            params.styles[c].cb_style,
+            params.global.sop,
+            params.global.eph,
+            &mut streams,
+            keep,
+        )?;
+    }
+
+    // The code-blocks, then each component's reconstruction.
+    let mut out: Vec<Option<(TileComp, Samples)>> = Vec::with_capacity(comps.len());
+    for (c, comp) in comps.into_iter().enumerate() {
+        if !wanted[c] {
+            out.push(None);
+            continue;
+        }
+        stop.check()?;
+        let style = &params.styles[c];
+        let top = comp.res.len() - 1 - reduce as usize;
+        let w = (comp.res[top].x1 - comp.res[top].x0) as usize;
+        let h = (comp.res[top].y1 - comp.res[top].y0) as usize;
+        if max_samples.is_some_and(|m| (w * h) as u64 > m) {
+            return Err(Error::Limit(format!("a {w} by {h} tile-component")));
+        }
+        let roi = params.roi[c];
+        let ht = style.cb_style & 0x40 != 0;
+        let mut jobs = Vec::new();
+        for (r, res) in comp.res.iter().enumerate().take(top + 1) {
+            let (offx, offy) = if r == 0 {
+                (0, 0)
+            } else {
+                let prev = &comp.res[r - 1];
+                ((prev.x1 - prev.x0) as usize, (prev.y1 - prev.y0) as usize)
+            };
+            for band in &res.bands {
+                let (ox, oy) = (
+                    if band.kind & 1 != 0 { offx } else { 0 },
+                    if band.kind & 2 != 0 { offy } else { 0 },
+                );
+                for prc in &band.precincts {
+                    for block in &prc.blocks {
+                        if block.data.is_empty() {
+                            continue;
+                        }
+                        jobs.push((
+                            BlockInput {
+                                block,
+                                band,
+                                cb_style: style.cb_style,
+                                ht: ht && !block.part1,
+                                roi,
+                            },
+                            ox + (block.x0 - band.x0) as usize,
+                            oy + (block.y0 - band.y0) as usize,
+                        ));
+                    }
+                }
+            }
+        }
+        let decoded = blocks::decode_all(&jobs, threads, stop)?;
+        let samples = if style.reversible {
+            let mut plane = crate::zeroed::<i32>(w * h, "a tile-component")?;
+            for ((job, x, y), values) in jobs.iter().zip(&decoded) {
+                let bw = (job.block.x1 - job.block.x0) as usize;
+                for (row, chunk) in values.chunks_exact(bw).enumerate() {
+                    let at = (y + row) * w + x;
+                    for (d, &v) in plane[at..at + bw].iter_mut().zip(chunk) {
+                        *d = v / 2;
+                    }
+                }
+            }
+            if let Some(k) = &style.kernel {
+                dwt::inverse_general(&mut plane, w, &comp.res[..=top], |x, cas| {
+                    dwt::atk_line_i32(x, cas, k)
+                });
+            } else if style.decomposition.is_empty() {
+                dwt::inverse_53(&mut plane, w, &comp.res[..=top]);
+            } else {
+                dwt::inverse_general(&mut plane, w, &comp.res[..=top], dwt::line_53_slice);
+            }
+            Samples::Int(plane)
+        } else {
+            let mut plane = crate::zeroed::<f32>(w * h, "a tile-component")?;
+            for ((job, x, y), values) in jobs.iter().zip(&decoded) {
+                let bw = (job.block.x1 - job.block.x0) as usize;
+                let half = job.band.half_step;
+                for (row, chunk) in values.chunks_exact(bw).enumerate() {
+                    let at = (y + row) * w + x;
+                    for (d, &v) in plane[at..at + bw].iter_mut().zip(chunk) {
+                        *d = v as f32 * half;
+                    }
+                }
+            }
+            if let Some(k) = &style.kernel {
+                dwt::inverse_general(&mut plane, w, &comp.res[..=top], |x, cas| {
+                    dwt::atk_line_f32(x, cas, k)
+                });
+            } else if style.decomposition.is_empty() {
+                dwt::inverse_97(&mut plane, w, &comp.res[..=top]);
+            } else {
+                dwt::inverse_general(&mut plane, w, &comp.res[..=top], dwt::line_97_slice);
+            }
+            Samples::Float(plane)
+        };
+        out.push(Some((comp, samples)));
+    }
+
+    // Part 2's array-based transform, collection by collection in the order MCO gives: each
+    // output the matrix row's sum over the inputs in single precision, as OpenJPEG takes it.
+    if params.global.array_mct {
+        let Some(collections) = &cs.main.array_mct else {
+            return corrupt("a tile asks for an array-based transform with no MCO");
+        };
+        for k in collections {
+            let mut inputs: Vec<Vec<f32>> = Vec::with_capacity(k.inputs.len());
+            for &c in &k.inputs {
+                match out.get(c).and_then(|o| o.as_ref()) {
+                    Some((_, Samples::Float(v))) => inputs.push(v.clone()),
+                    Some((_, Samples::Int(_))) => {
+                        return unsupported("an array-based transform over reversible components");
+                    }
+                    None => return Err(Error::Request("a transform's input not decoded".into())),
+                }
+            }
+            let len = inputs.first().map_or(0, Vec::len);
+            if inputs.iter().any(|v| v.len() != len) {
+                return unsupported("an array-based transform over components of other sizes");
+            }
+            for (j, &c) in k.outputs.iter().enumerate() {
+                let Some((_, Samples::Float(dst))) = out.get_mut(c).and_then(|o| o.as_mut()) else {
+                    return unsupported("an array-based transform's output not decoded alike");
+                };
+                if dst.len() != len {
+                    return unsupported("an array-based transform over components of other sizes");
+                }
+                match &k.matrix {
+                    Some(m) => {
+                        let row = &m[j * inputs.len()..(j + 1) * inputs.len()];
+                        for (i, d) in dst.iter_mut().enumerate() {
+                            let mut acc = 0.0_f32;
+                            for (w, v) in row.iter().zip(&inputs) {
+                                acc += w * v[i];
+                            }
+                            *d = acc;
+                        }
+                    }
+                    None => dst.copy_from_slice(&inputs[j]),
+                }
+            }
+        }
+    }
+
+    // The colour transform, over the first three components where all are decoded alike.
+    if params.global.mct {
+        let size = |o: &Option<(TileComp, Samples)>| {
+            o.as_ref().map(|(tc, s)| {
+                let top = tc.res.len() - 1 - reduce as usize;
+                let r = &tc.res[top];
+                (r.x1 - r.x0, r.y1 - r.y0, matches!(s, Samples::Int(_)))
+            })
+        };
+        let (a, b, c) = (size(&out[0]), size(&out[1]), size(&out[2]));
+        if a.is_some() && a == b && b == c {
+            let [x, y, z] = &mut out[..3] else {
+                unreachable!()
+            };
+            let (x, y, z) = (
+                &mut x.as_mut().expect("decoded").1,
+                &mut y.as_mut().expect("decoded").1,
+                &mut z.as_mut().expect("decoded").1,
+            );
+            match (x, y, z) {
+                (Samples::Int(c0), Samples::Int(c1), Samples::Int(c2)) => {
+                    for ((y, u), v) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()) {
+                        let g = y.wrapping_sub((u.wrapping_add(*v)) >> 2);
+                        let r = v.wrapping_add(g);
+                        let b = u.wrapping_add(g);
+                        (*y, *u, *v) = (r, g, b);
+                    }
+                }
+                (Samples::Float(c0), Samples::Float(c1), Samples::Float(c2)) => {
+                    for ((y, u), v) in c0.iter_mut().zip(c1.iter_mut()).zip(c2.iter_mut()) {
+                        let r = *y + (*v * 1.402_f32);
+                        let g = *y - (*u * 0.34413_f32) - (*v * 0.71414_f32);
+                        let b = *y + (*u * 1.772_f32);
+                        (*y, *u, *v) = (r, g, b);
+                    }
+                }
+                _ => return unsupported("a colour transform over components coded differently"),
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Decode `params` of `cs`.
+pub(crate) fn decode(
+    cs: &Codestream<'_>,
+    params: &DecodeParams,
+    stop: &Stop<'_>,
+) -> Result<Vec<Plane>> {
+    let h = &cs.header;
+    let n = h.components.len();
+    let order: Vec<usize> = match &params.components {
+        Some(v) => v.clone(),
+        None => (0..n).collect(),
+    };
+    if order.is_empty() {
+        return Err(Error::Request("no component asked for".into()));
+    }
+    if let Some(&c) = order.iter().find(|&&c| c >= n) {
+        return Err(Error::Request(format!("component {c} of {n}")));
+    }
+    for c in &order {
+        if h.components[*c].precision > 31 {
+            return unsupported(format!("component {c} of more than 31 bits"));
+        }
+    }
+    let mut wanted = vec![false; n];
+    for &c in &order {
+        wanted[c] = true;
+    }
+    if cs.main.global.array_mct || cs.main.array_mct.is_some() {
+        // Part 2's transform may take any component to make another.
+        wanted.iter_mut().for_each(|w| *w = true);
+    }
+    // The offsets Part 2's transform states stand for the components' level shifts.
+    let mut level: Vec<Option<i64>> = vec![None; n];
+    for k in cs.main.array_mct.iter().flatten() {
+        if let Some(o) = &k.offsets {
+            for (&c, &v) in k.outputs.iter().zip(o) {
+                level[c] = Some(v as i32 as i64);
+            }
+        }
+    }
+    if cs.main.global.mct && order.iter().any(|&c| c < 3) {
+        // The colour transform needs all three.
+        wanted[..3].iter_mut().for_each(|w| *w = true);
+    }
+    let (ax0, ay0, ax1, ay1) = params.area.unwrap_or((h.x0, h.y0, h.x1, h.y1));
+    let (ax0, ay0) = (ax0.max(h.x0), ay0.max(h.y0));
+    let (ax1, ay1) = (ax1.min(h.x1), ay1.min(h.y1));
+    if ax0 >= ax1 || ay0 >= ay1 {
+        return Err(Error::Request("the area holds none of the image".into()));
+    }
+    if params.reduce > 32 {
+        return Err(Error::Request(format!("a reduction of {}", params.reduce)));
+    }
+    // Each component's reduction across and down: its finest levels' splits.
+    let reduced = |c: usize| -> (u32, u32) {
+        let style = cs.main.coc[c].as_ref().unwrap_or(&cs.main.style);
+        splits(&style.decomposition, u32::from(style.levels), params.reduce)
+    };
+    let scale = |a: u32, d: u32, by: u32| -> u32 {
+        ceil_pow2(ceil_div(u64::from(a), u64::from(d)), by) as u32
+    };
+    let mut planes = Vec::with_capacity(order.len());
+    let mut total = 0_u64;
+    for &c in &order {
+        let comp = h.components[c];
+        let (rx, ry) = reduced(c);
+        let (x0, y0) = (scale(ax0, comp.dx, rx), scale(ay0, comp.dy, ry));
+        let (x1, y1) = (scale(ax1, comp.dx, rx), scale(ay1, comp.dy, ry));
+        let samples = u64::from(x1 - x0) * u64::from(y1 - y0);
+        total += samples;
+        if params.max_samples.is_some_and(|m| total > m) {
+            return Err(Error::Limit(format!(
+                "{total} samples, past the {} allowed",
+                params.max_samples.unwrap_or(0)
+            )));
+        }
+        planes.push(Plane {
+            component: c,
+            width: x1 - x0,
+            height: y1 - y0,
+            x0,
+            y0,
+            precision: comp.precision,
+            signed: comp.signed,
+            data: crate::zeroed(samples as usize, "a delivered plane")?,
+        });
+    }
+    // The tiles the area meets.
+    let p0 = (ax0 - h.tx0) / h.tw;
+    let q0 = (ay0 - h.ty0) / h.th;
+    let p1 = (ax1 - 1 - h.tx0) / h.tw;
+    let q1 = (ay1 - 1 - h.ty0) / h.th;
+    let layers = params.layers.unwrap_or(u16::MAX);
+    for q in q0..=q1 {
+        for p in p0..=p1 {
+            stop.check()?;
+            let t = q * h.tiles_across + p;
+            let comps = decode_tile(
+                cs,
+                t,
+                &wanted,
+                params.reduce,
+                layers,
+                params.threads.max(1),
+                params.max_samples,
+                stop,
+            )?;
+            for plane in &mut planes {
+                let c = plane.component;
+                let Some((tc, samples)) = &comps[c] else {
+                    continue;
+                };
+                let top = &tc.res[tc.res.len() - 1 - params.reduce as usize];
+                let tw = (top.x1 - top.x0) as usize;
+                let comp = h.components[c];
+                let shift = level[c].unwrap_or(if comp.signed {
+                    0
+                } else {
+                    1_i64 << (comp.precision - 1)
+                });
+                let (lo, hi) = if comp.signed {
+                    (
+                        -(1_i64 << (comp.precision - 1)),
+                        (1_i64 << (comp.precision - 1)) - 1,
+                    )
+                } else {
+                    (0, (1_i64 << comp.precision) - 1)
+                };
+                let xs = top.x0.max(plane.x0);
+                let xe = top.x1.min(plane.x0 + plane.width);
+                let ys = top.y0.max(plane.y0);
+                let ye = top.y1.min(plane.y0 + plane.height);
+                if xs >= xe || ys >= ye {
+                    continue;
+                }
+                for y in ys..ye {
+                    let src = (y - top.y0) as usize * tw + (xs - top.x0) as usize;
+                    let dst =
+                        (y - plane.y0) as usize * plane.width as usize + (xs - plane.x0) as usize;
+                    let n = (xe - xs) as usize;
+                    let out = &mut plane.data[dst..dst + n];
+                    // Up to 24 bits a sample, the bounds less the shift are exact in f32 and
+                    // i32, so the clamp is made before the shift, over lanes.
+                    let narrow = comp.precision <= 24;
+                    match samples {
+                        Samples::Int(v) if narrow => {
+                            let (l, h, k) =
+                                ((lo - shift) as i32, (hi - shift) as i32, shift as i32);
+                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
+                                *o = s.clamp(l, h) + k;
+                            }
+                        }
+                        Samples::Int(v) => {
+                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
+                                *o = (i64::from(s) + shift).clamp(lo, hi) as i32;
+                            }
+                        }
+                        Samples::Float(v) if comp.precision <= 22 => {
+                            // Clamped to the bounds, then rounded to the nearest, ties to even,
+                            // by adding 1.5 · 2^23, whose sum's low bits are then the integer:
+                            // the same as rounding first for whole-number bounds, and over lanes.
+                            let (l, h, k) =
+                                ((lo - shift) as f32, (hi - shift) as f32, shift as i32);
+                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
+                                *o = rounded_within(s, l, h) + k;
+                            }
+                        }
+                        Samples::Float(v) if narrow => {
+                            let (l, h, k) =
+                                ((lo - shift) as f32, (hi - shift) as f32, shift as i32);
+                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
+                                // NaN as zero, as the cast below makes it.
+                                let s = if s.is_nan() { 0.0 } else { s };
+                                // round_even's arithmetic without its branches, so the loop
+                                // runs over lanes: a sign kept apart, and -0 is 0 as an i32.
+                                const BIG: f32 = 8_388_608.0;
+                                let a = s.abs();
+                                let r = if a < BIG { (a + BIG) - BIG } else { a };
+                                *o = (r.copysign(s).max(l).min(h) as i32) + k;
+                            }
+                        }
+                        Samples::Float(v) => {
+                            for (o, &s) in out.iter_mut().zip(&v[src..src + n]) {
+                                *o = if s > i32::MAX as f32 {
+                                    hi as i32
+                                } else if s < i32::MIN as f32 {
+                                    lo as i32
+                                } else {
+                                    (i64::from(round_even(s) as i32) + shift).clamp(lo, hi) as i32
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Part 2's non-linear point transform, last of all.
+    for plane in &mut planes {
+        apply_nlt(cs.main.nlt[plane.component], plane);
+    }
+    Ok(planes)
+}
+
+/// Part 2's non-linear point transform of one delivered plane (Annex K).
+fn apply_nlt(nlt: markers::Nlt, plane: &mut Plane) {
+    match nlt {
+        markers::Nlt::None => {}
+        markers::Nlt::BinaryComplement => {
+            // Amendment 3's binary complement: each negative `z` of a `b`-bit signed
+            // component becomes min(-2^(b-1) - z - 1, -1). It leaves unsigned components be.
+            if !plane.signed {
+                return;
+            }
+            let low = -(1_i64 << (plane.precision - 1));
+            for v in &mut plane.data {
+                if *v < 0 {
+                    *v = (low - i64::from(*v) - 1).min(-1) as i32;
+                }
+            }
+        }
+    }
+}

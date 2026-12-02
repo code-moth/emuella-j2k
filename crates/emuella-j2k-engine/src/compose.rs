@@ -1,0 +1,1306 @@
+// SPDX-License-Identifier: Apache-2.0
+//! JPX compositing (ISO/IEC 15444-2, Annex M): a file's compositing layers, each made of one
+//! or more codestreams' channels (the compositing layer header box of Annex M, with its colour
+//! group, opacity and codestream registration boxes), and the composition box (M.11.10) that
+//! places, crops and scales them on a render area, frame by frame.
+//!
+//! What the text leaves to the reader is settled here as follows, and documented on the items:
+//! - a layer's size where it registers several codestreams is the intersection of the regions
+//!   they cover on the registration grid, rounded outwards to whole layer samples;
+//! - each layer sample takes the codestream sample whose cell holds the sample's grid point
+//!   (nearest), and a subsampled component's sample is repeated over its cells;
+//! - scaling to an instruction's WIDTH and HEIGHT is nearest-neighbour by default, bilinear on
+//!   request ([`Scaling`]);
+//! - the render area starts transparent black; layers go "over" it in instruction order;
+//! - the instructions take compositing layers in order, except where an earlier instruction's
+//!   NEXT-USE names the instruction that uses its layer again.
+
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+
+use crate::jp2::{Jp2Info, apply_jp2, boxes, header_box, next_box};
+use crate::jpx::{Jpx, jpx};
+use crate::{DecodeParams, Error, Plane, Result, zeroed};
+
+/// The most instructions a composition is unrolled into (its instruction sets each repeated):
+/// past it the timeline is cut short and [`JpxScene::truncated`] says so.
+pub const MAX_STEPS: usize = 1 << 16;
+
+/// One codestream of a compositing layer, as its codestream registration box (`creg`, Annex M)
+/// places it: its samples lie `xr` (and `yr`) registration grid points apart, the first `xo`
+/// (and `yo`) points from the layer's origin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Registration {
+    /// The codestream's number in the file.
+    pub codestream: u16,
+    pub xr: u8,
+    pub yr: u8,
+    pub xo: u8,
+    pub yo: u8,
+}
+
+/// How a compositing layer is made transparent: its opacity box (`opct`, Annex M).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opacity {
+    /// OTyp 0: the last channel is opacity, the colour channels not multiplied by it.
+    Last,
+    /// OTyp 1: the last channel is opacity and the colour channels are premultiplied by it.
+    LastPremultiplied,
+    /// OTyp 2: a chroma key, one value a colour channel; samples matching it in every colour
+    /// channel are transparent, all others opaque.
+    ChromaKey(Vec<i64>),
+}
+
+/// A compositing layer (`jplh`): the codestreams its channels come from, in order, and what its
+/// header says of colour and opacity, over the JP2 header's where it says nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JpxLayer<'a> {
+    /// Its codestreams; without a `creg` box, the codestream of the layer's own number.
+    pub codestreams: Vec<Registration>,
+    /// The registration grid's size (XS, YS): grid points a layer sample; (1, 1) without `creg`.
+    pub grid: (u16, u16),
+    /// Whether the layer has a codestream registration box.
+    pub registered: bool,
+    /// Its colour specification boxes' contents (`colr`, from its colour group or else the JP2
+    /// header), in order: alternatives, the first the reader can use taken.
+    pub colours: Vec<&'a [u8]>,
+    /// Its channel definitions (`cdef`): (channel, type, association).
+    pub channel_definitions: Vec<(u16, u16, u16)>,
+    pub opacity: Option<Opacity>,
+    /// Its capture and display resolutions (`res ` box's `resc` and `resd`): vertical then
+    /// horizontal, each as (numerator, denominator, exponent), in samples a metre.
+    pub capture_resolution: Option<[(u16, u16, i8); 2]>,
+    pub display_resolution: Option<[(u16, u16, i8); 2]>,
+}
+
+/// The colour a layer is given in, as this renderer takes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerColour {
+    /// An enumerated colour space (Table M.25).
+    Enumerated(u32),
+    /// An ICC profile (`colr` method 2 or 3).
+    Icc,
+    /// No colour specification, or only vendor ones.
+    Unknown,
+}
+
+impl JpxLayer<'_> {
+    /// The colour the renderer uses: the first enumerated space it converts (sRGB, greyscale,
+    /// sYCC) among the alternatives, else the first alternative.
+    pub fn colour(&self) -> LayerColour {
+        let of = |c: &[u8]| match c.first() {
+            Some(1) if c.len() >= 7 => {
+                LayerColour::Enumerated(u32::from_be_bytes([c[3], c[4], c[5], c[6]]))
+            }
+            Some(2 | 3) => LayerColour::Icc,
+            _ => LayerColour::Unknown,
+        };
+        self.colours
+            .iter()
+            .map(|c| of(c))
+            .find(|c| matches!(c, LayerColour::Enumerated(16..=18)))
+            .or_else(|| self.colours.first().map(|c| of(c)))
+            .unwrap_or(LayerColour::Unknown)
+    }
+
+    /// The ICC profile of its first `colr` box that has one.
+    pub fn icc_profile(&self) -> Option<&[u8]> {
+        self.colours
+            .iter()
+            .find(|c| matches!(c.first(), Some(2 | 3)))
+            .and_then(|c| c.get(3..))
+    }
+}
+
+/// One instruction (M.11.10.2): each field present where its instruction set's type says so.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Instruction {
+    /// XO, YO: where the layer's top left goes on the render area (ITYP bit 0); else (0, 0).
+    pub offset: Option<(u32, u32)>,
+    /// WIDTH, HEIGHT: the size it is scaled to (ITYP bit 1); else the cropped size.
+    pub size: Option<(u32, u32)>,
+    /// LIFE, PERSIST and NEXT-USE (ITYP bit 2): without them the instruction belongs to the
+    /// frame the next completes, and persists.
+    pub life: Option<Life>,
+    /// XC, YC, WC, HC: the part of the layer used (ITYP bit 5); else all of it.
+    pub crop: Option<(u32, u32, u32, u32)>,
+}
+
+/// An instruction's timing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Life {
+    /// Ticks from this instruction's completion to the next's (LIFE's low 31 bits): 0 composes
+    /// this instruction into the same frame as the next; [`Life::FOREVER`] shows its frame
+    /// without end (its duration `None`), and nothing after it.
+    pub ticks: u32,
+    /// Whether what it draws stays in the background after its frame (LIFE's bit 31).
+    pub persist: bool,
+    /// Instructions until its layer is used again (NEXT-USE); 0 not again.
+    pub next_use: u32,
+}
+
+impl Life {
+    /// LIFE 0x7FFFFFFF (its persistence bit aside): an infinite life.
+    pub const FOREVER: u32 = 0x7fff_ffff;
+}
+
+/// An instruction set (`inst`, M.11.10.2).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InstructionSet {
+    /// REPT: times the set is repeated after its first time; [`InstructionSet::FOREVER`]
+    /// without end.
+    pub repeat: u16,
+    /// TICK: milliseconds a tick.
+    pub tick: u32,
+    /// Its instructions, each with the same fields present.
+    pub instructions: Vec<Instruction>,
+}
+
+impl InstructionSet {
+    /// REPT 65535: the set repeated without end.
+    pub const FOREVER: u16 = u16::MAX;
+}
+
+/// A composition box (`comp`, M.11.10): its options (`copt`) and instruction sets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Composition {
+    /// The render area.
+    pub width: u32,
+    pub height: u32,
+    /// LOOP: times the whole sequence is shown; 255 without end.
+    pub loops: u8,
+    pub sets: Vec<InstructionSet>,
+}
+
+impl Composition {
+    /// LOOP 255: the whole sequence shown over and over without end.
+    pub const LOOP_FOREVER: u8 = 255;
+
+    /// Whether the whole sequence loops without end.
+    pub fn loops_forever(&self) -> bool {
+        self.loops == Self::LOOP_FOREVER
+    }
+}
+
+/// One instruction as it is carried out: the layer it draws, and where in the sets it came
+/// from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Step {
+    pub layer: usize,
+    pub set: usize,
+    pub instruction: usize,
+    /// Whether it stays in the background after its frame.
+    pub persist: bool,
+}
+
+/// A frame shown: the steps composed for it after the background earlier frames left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JpxFrame {
+    /// Its steps, as a range of [`JpxScene::steps`].
+    pub steps: std::ops::Range<usize>,
+    /// Milliseconds it is shown; `None` without end (the last frame of a still composition).
+    pub duration_ms: Option<u64>,
+}
+
+/// A JPX file read for rendering: its codestreams, compositing layers, composition and the
+/// frames it unrolls into.
+#[derive(Debug, Clone)]
+pub struct JpxScene<'a> {
+    pub file: Jpx<'a>,
+    pub layers: Vec<JpxLayer<'a>>,
+    /// The composition box; without one the first layer alone is shown (Annex M).
+    pub composition: Option<Composition>,
+    pub steps: Vec<Step>,
+    pub frames: Vec<JpxFrame>,
+    /// Whether the instructions unrolled past [`MAX_STEPS`] and were cut there.
+    pub truncated: bool,
+    /// Where an instruction set repeated without end ([`InstructionSet::FOREVER`]) settles
+    /// into a cycle: the frames, as a range of [`JpxScene::frames`], that repeat forever after
+    /// the last of them. One turn is kept. Apart from this, and from
+    /// [`Composition::loops_forever`], the frames are shown once.
+    pub endless: Option<std::ops::Range<usize>>,
+}
+
+/// How a layer is scaled to an instruction's size.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Scaling {
+    /// Each target sample takes the source sample under its centre.
+    #[default]
+    Nearest,
+    /// Each target sample's centre interpolated between the four nearest source samples'
+    /// centres, edges repeated, in premultiplied values.
+    Bilinear,
+}
+
+/// Converts a layer's colour to sRGB where the renderer cannot: an ICC profile, or an
+/// enumerated space other than sRGB, greyscale and sYCC. The hook for a colour management
+/// engine.
+pub trait ColourConvert: Sync {
+    /// `colour` holds the layer's colour channels, each a sample a pixel in 0 to 1. Replace them
+    /// with three (sRGB, 0 to 1) or one (greyscale) and return true, or return false to decline.
+    fn to_srgb(&self, layer: &JpxLayer<'_>, colour: &mut Vec<Vec<f32>>) -> Result<bool>;
+}
+
+/// How to render.
+#[derive(Clone, Copy, Default)]
+pub struct RenderOptions<'a> {
+    /// Threads each codestream is decoded on.
+    pub threads: usize,
+    /// The most samples any one decode, layer or the render area may hold; `None` no limit.
+    pub max_samples: Option<u64>,
+    /// The most samples compositing may write over every instruction a frame needs; `None` no
+    /// limit.
+    pub max_work: Option<u64>,
+    pub scaling: Scaling,
+    /// Colour conversion for spaces the renderer does not convert itself.
+    pub colour: Option<&'a dyn ColourConvert>,
+}
+
+impl std::fmt::Debug for RenderOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RenderOptions")
+            .field("threads", &self.threads)
+            .field("max_samples", &self.max_samples)
+            .field("max_work", &self.max_work)
+            .field("scaling", &self.scaling)
+            .field("colour", &self.colour.is_some())
+            .finish()
+    }
+}
+
+/// A rendered frame: grey and alpha, or red, green, blue and alpha, with straight (not
+/// premultiplied) alpha, every plane of one precision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendered {
+    pub width: u32,
+    pub height: u32,
+    /// Whether the colour is one grey plane (every layer drawn greyscale).
+    pub grey: bool,
+    /// The colour planes, then alpha, at the widest precision of the layers drawn (at most 16).
+    pub planes: Vec<Plane>,
+    /// How long the frame is shown; `None` without end.
+    pub duration_ms: Option<u64>,
+}
+
+impl Rendered {
+    /// Whether every sample is opaque, so the alpha plane can be left out.
+    pub fn opaque(&self) -> bool {
+        let a = self.planes.last().expect("an alpha plane");
+        let max = (1_i64 << a.precision) - 1;
+        a.data.iter().all(|&v| i64::from(v) == max)
+    }
+}
+
+fn corrupt<T>(what: impl Into<String>) -> Result<T> {
+    Err(Error::Corrupt(what.into()))
+}
+
+fn be32(b: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes(b[at..at + 4].try_into().expect("four bytes"))
+}
+
+fn be16(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+/// A codestream registration box (Annex M): XS, YS, then CDN, XR, YR, XO, YO a codestream.
+fn registration(body: &[u8]) -> Result<((u16, u16), Vec<Registration>)> {
+    if body.len() < 4 || !(body.len() - 4).is_multiple_of(6) || body.len() == 4 {
+        return corrupt("a codestream registration box of the wrong length");
+    }
+    let grid = (be16(body, 0), be16(body, 2));
+    if grid.0 == 0 || grid.1 == 0 {
+        return corrupt("a registration grid of size 0");
+    }
+    let list: Vec<Registration> = body[4..]
+        .chunks_exact(6)
+        .map(|c| Registration {
+            codestream: be16(c, 0),
+            xr: c[2],
+            yr: c[3],
+            xo: c[4],
+            yo: c[5],
+        })
+        .collect();
+    if list.iter().any(|r| r.xr == 0 || r.yr == 0) {
+        return corrupt("a codestream registered with sampling 0");
+    }
+    Ok((grid, list))
+}
+
+/// A resolution box's `resc` or `resd` (Part 1 I.5.3.7): VR_N, VR_D, HR_N, HR_D, VR_E, HR_E.
+fn resolution(body: &[u8]) -> Option<[(u16, u16, i8); 2]> {
+    (body.len() >= 10).then(|| {
+        [
+            (be16(body, 0), be16(body, 2), body[8] as i8),
+            (be16(body, 4), be16(body, 6), body[9] as i8),
+        ]
+    })
+}
+
+/// The bits and sign of each channel a codestream gives a layer: its components', or through
+/// its palette where its component mapping says so.
+fn channel_formats(file: &Jpx<'_>, codestream: usize) -> Result<Vec<(u32, bool)>> {
+    let cs = file
+        .codestreams
+        .get(codestream)
+        .ok_or_else(|| Error::Corrupt(format!("a layer names codestream {codestream}")))?;
+    let header = crate::parse(&cs.bytes)?.header;
+    let comps: Vec<(u32, bool)> = header
+        .components
+        .iter()
+        .map(|c| (c.precision, c.signed))
+        .collect();
+    match &cs.info.palette {
+        Some(p) if !cs.info.component_mapping.is_empty() => cs
+            .info
+            .component_mapping
+            .iter()
+            .map(|&(c, kind, col)| match kind {
+                1 => p
+                    .columns
+                    .get(usize::from(col))
+                    .map(|&(b, s)| (u32::from(b), s))
+                    .ok_or_else(|| Error::Corrupt("cmap names a missing palette column".into())),
+                _ => comps
+                    .get(usize::from(c))
+                    .copied()
+                    .ok_or_else(|| Error::Corrupt("cmap names a missing component".into())),
+            })
+            .collect(),
+        _ => Ok(comps),
+    }
+}
+
+/// The opacity box (Annex M); chroma key values sized by their channels' bits.
+fn opacity(body: &[u8], formats: impl FnOnce() -> Result<Vec<(u32, bool)>>) -> Result<Opacity> {
+    match body.first() {
+        Some(0) => Ok(Opacity::Last),
+        Some(1) => Ok(Opacity::LastPremultiplied),
+        Some(2) => {
+            let Some(&n) = body.get(1) else {
+                return corrupt("an opacity box cut short");
+            };
+            let formats = formats()?;
+            if usize::from(n) > formats.len() || n == 0 {
+                return corrupt(format!(
+                    "a chroma key of {n} channels for a layer of {}",
+                    formats.len()
+                ));
+            }
+            let mut at = 2;
+            let mut keys = Vec::with_capacity(usize::from(n));
+            for &(bits, signed) in &formats[..usize::from(n)] {
+                let size = bits.div_ceil(8) as usize;
+                let Some(raw) = body.get(at..at + size) else {
+                    return corrupt("a chroma key cut short");
+                };
+                at += size;
+                let mut v = raw.iter().fold(0_i64, |a, &b| (a << 8) | i64::from(b));
+                v &= (1_i64 << bits) - 1;
+                if signed && v >> (bits - 1) & 1 == 1 {
+                    v -= 1_i64 << bits;
+                }
+                keys.push(v);
+            }
+            Ok(Opacity::ChromaKey(keys))
+        }
+        Some(t) => Err(Error::Unsupported(format!("opacity type {t}"))),
+        None => corrupt("an empty opacity box"),
+    }
+}
+
+/// The instruction set box (M.11.10.2): ITYP, REPT, TICK, then the instructions.
+fn instruction_set(body: &[u8]) -> Result<InstructionSet> {
+    if body.len() < 8 {
+        return corrupt("an instruction set box cut short");
+    }
+    let kind = be16(body, 0);
+    if kind & !(1 | 2 | 4 | 32) != 0 {
+        return Err(Error::Unsupported(format!("instruction type {kind:#06x}")));
+    }
+    let has = |bit: u16| kind & bit != 0;
+    let size = 8 * (usize::from(has(1)) + usize::from(has(2)) + usize::from(has(4)))
+        + 16 * usize::from(has(32));
+    let rest = &body[8..];
+    let mut set = InstructionSet {
+        repeat: be16(body, 2),
+        tick: be32(body, 4),
+        instructions: Vec::new(),
+    };
+    if size == 0 {
+        return Ok(set);
+    }
+    if !rest.len().is_multiple_of(size) {
+        return corrupt("an instruction set with an instruction cut short");
+    }
+    for c in rest.chunks_exact(size) {
+        let mut at = 0;
+        let mut field = || {
+            at += 4;
+            be32(c, at - 4)
+        };
+        let mut i = Instruction::default();
+        if has(1) {
+            i.offset = Some((field(), field()));
+        }
+        if has(2) {
+            i.size = Some((field(), field()));
+        }
+        if has(4) {
+            let life = field();
+            i.life = Some(Life {
+                ticks: life & 0x7fff_ffff,
+                persist: life >> 31 == 1,
+                next_use: field(),
+            });
+        }
+        if has(32) {
+            i.crop = Some((field(), field(), field(), field()));
+        }
+        set.instructions.push(i);
+    }
+    Ok(set)
+}
+
+/// The composition box (M.11.10).
+fn composition(body: &[u8]) -> Result<Composition> {
+    let mut out = None;
+    let mut sets = Vec::new();
+    for (kind, b) in boxes(body)? {
+        match &kind {
+            b"copt" if out.is_none() => {
+                if b.len() < 9 {
+                    return corrupt("a composition options box cut short");
+                }
+                out = Some(Composition {
+                    height: be32(b, 0),
+                    width: be32(b, 4),
+                    loops: b[8],
+                    sets: Vec::new(),
+                });
+            }
+            b"inst" => sets.push(instruction_set(b)?),
+            _ => {}
+        }
+    }
+    let Some(mut out) = out else {
+        return corrupt("a composition box without its options");
+    };
+    if out.width == 0 || out.height == 0 {
+        return corrupt("a render area of size 0");
+    }
+    out.sets = sets;
+    Ok(out)
+}
+
+/// A composition unrolled: the instructions carried out and the frames they make.
+pub(crate) struct Timeline {
+    pub(crate) steps: Vec<Step>,
+    pub(crate) frames: Vec<JpxFrame>,
+    pub(crate) truncated: bool,
+    pub(crate) endless: Option<std::ops::Range<usize>>,
+}
+
+/// The instructions carried out in order and the frames they make: the sets in order, each
+/// repeated REPT times (without end for [`InstructionSet::FOREVER`]); each instruction draws
+/// the next layer not yet drawn, or the one an earlier instruction's NEXT-USE gave it. It
+/// stops where the layers run out, after an instruction of infinite life, where an endlessly
+/// repeated set settles into a cycle of whole frames (one turn of it kept), or at
+/// [`MAX_STEPS`].
+pub(crate) fn unroll(c: &Composition, layers: usize) -> Timeline {
+    let (mut steps, mut frames) = (Vec::new(), Vec::new());
+    let mut reuse: BTreeMap<usize, usize> = BTreeMap::new();
+    let (mut fresh, mut start, mut truncated, mut endless) = (0, 0, false, None);
+    // The layers still to be reused, by instructions from now on.
+    let pending = |reuse: &BTreeMap<usize, usize>, k: usize| -> Vec<(usize, usize)> {
+        reuse.iter().map(|(&at, &l)| (at - k, l)).collect()
+    };
+    'sets: for (si, set) in c.sets.iter().enumerate() {
+        if set.instructions.is_empty() {
+            continue;
+        }
+        let forever = set.repeat == InstructionSet::FOREVER;
+        let mut turn = 0_u32;
+        while forever || turn <= u32::from(set.repeat) {
+            turn += 1;
+            let (fresh_before, frames_before) = (fresh, frames.len());
+            // Looked for only while few layers wait to be reused, which keeps the search cheap.
+            let before = (forever && reuse.len() <= 1024).then(|| pending(&reuse, steps.len()));
+            for (ii, ins) in set.instructions.iter().enumerate() {
+                let k = steps.len();
+                if k >= MAX_STEPS {
+                    truncated = true;
+                    break 'sets;
+                }
+                let layer = match reuse.remove(&k) {
+                    Some(l) => l,
+                    None if fresh < layers => {
+                        fresh += 1;
+                        fresh - 1
+                    }
+                    None => break 'sets,
+                };
+                let life = ins.life;
+                if let Some(l) = life
+                    && l.next_use > 0
+                {
+                    reuse.insert(k + l.next_use as usize, layer);
+                }
+                steps.push(Step {
+                    layer,
+                    set: si,
+                    instruction: ii,
+                    persist: life.is_none_or(|l| l.persist),
+                });
+                if let Some(l) = life
+                    && l.ticks > 0
+                {
+                    let forever = l.ticks == Life::FOREVER;
+                    frames.push(JpxFrame {
+                        steps: start..k + 1,
+                        duration_ms: (!forever).then(|| u64::from(l.ticks) * u64::from(set.tick)),
+                    });
+                    start = k + 1;
+                    if forever {
+                        // The frame never ends: nothing after it is shown.
+                        break 'sets;
+                    }
+                }
+            }
+            // A turn that took no new layer, ended on a frame's end and left the same layers
+            // to reuse is the next turn too, and every one after it.
+            if let Some(before) = before
+                && fresh == fresh_before
+                && start == steps.len()
+                && frames.len() > frames_before
+                && pending(&reuse, steps.len()) == before
+            {
+                endless = Some(frames_before..frames.len());
+                break 'sets;
+            }
+        }
+    }
+    if start < steps.len() {
+        frames.push(JpxFrame {
+            steps: start..steps.len(),
+            duration_ms: None,
+        });
+    }
+    Timeline {
+        steps,
+        frames,
+        truncated,
+        endless,
+    }
+}
+
+/// A JPX file (or a JP2 or JPH one, read as JPX is) read for rendering: its compositing
+/// layers (one a `jplh` box, or one of codestream 0 where it has none), its composition and
+/// the frames that unrolls into; without a composition, one frame of the first layer.
+pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
+    let file = jpx(input)?;
+    let (_, _, len) = next_box(input)?;
+    let mut rest = &input[len..];
+    let (mut jp2h, mut jplh, mut comp) = (None, Vec::new(), None);
+    while !rest.is_empty() {
+        let Ok((kind, body, len)) = next_box(rest) else {
+            break;
+        };
+        match &kind {
+            b"jp2h" if jp2h.is_none() => jp2h = Some(body),
+            b"jplh" => jplh.push(body),
+            b"comp" if comp.is_none() => comp = Some(body),
+            _ => {}
+        }
+        rest = &rest[len..];
+    }
+    let base: Vec<([u8; 4], &[u8])> = match jp2h {
+        Some(b) => boxes(b)?,
+        None => Vec::new(),
+    };
+    let base_colours: Vec<&[u8]> = base
+        .iter()
+        .filter(|(k, _)| k == b"colr")
+        .map(|(_, b)| *b)
+        .collect();
+    let mut base_defs = Jp2Info::default();
+    for (k, b) in base.iter().filter(|(k, _)| k == b"cdef") {
+        header_box(&mut base_defs, k, b)?;
+    }
+    let headers: Vec<Option<&[u8]>> = if jplh.is_empty() {
+        vec![None]
+    } else {
+        jplh.into_iter().map(Some).collect()
+    };
+    let mut layers = Vec::with_capacity(headers.len());
+    for (n, header) in headers.into_iter().enumerate() {
+        let mut layer = JpxLayer {
+            codestreams: vec![Registration {
+                codestream: u16::try_from(n).unwrap_or(u16::MAX),
+                xr: 1,
+                yr: 1,
+                xo: 0,
+                yo: 0,
+            }],
+            grid: (1, 1),
+            registered: false,
+            colours: Vec::new(),
+            channel_definitions: Vec::new(),
+            opacity: None,
+            capture_resolution: None,
+            display_resolution: None,
+        };
+        let mut defs = Jp2Info::default();
+        let mut opct = None;
+        for (kind, body) in boxes(header.unwrap_or_default())? {
+            match &kind {
+                b"cgrp" => {
+                    for (k, b) in boxes(body)? {
+                        if &k == b"colr" {
+                            layer.colours.push(b);
+                        }
+                    }
+                }
+                b"opct" if opct.is_none() => opct = Some(body),
+                b"cdef" => header_box(&mut defs, &kind, body)?,
+                b"creg" if !layer.registered => {
+                    (layer.grid, layer.codestreams) = registration(body)?;
+                    layer.registered = true;
+                }
+                b"res " => {
+                    for (k, b) in boxes(body)? {
+                        match &k {
+                            b"resc" => layer.capture_resolution = resolution(b),
+                            b"resd" => layer.display_resolution = resolution(b),
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if layer.colours.is_empty() {
+            layer.colours.clone_from(&base_colours);
+        }
+        layer.channel_definitions = if defs.channel_definitions.is_empty() {
+            base_defs.channel_definitions.clone()
+        } else {
+            defs.channel_definitions
+        };
+        if let Some(body) = opct {
+            let streams = layer.codestreams.clone();
+            let file = &file;
+            layer.opacity = Some(opacity(body, || {
+                let mut all = Vec::new();
+                for r in &streams {
+                    all.extend(channel_formats(file, usize::from(r.codestream))?);
+                }
+                Ok(all)
+            })?);
+        }
+        layers.push(layer);
+    }
+    let composition = comp.map(composition).transpose()?;
+    let t = match &composition {
+        Some(c) => unroll(c, layers.len()),
+        None => Timeline {
+            steps: vec![Step {
+                layer: 0,
+                set: 0,
+                instruction: 0,
+                persist: true,
+            }],
+            frames: vec![JpxFrame {
+                steps: 0..1,
+                duration_ms: None,
+            }],
+            truncated: false,
+            endless: None,
+        },
+    };
+    Ok(JpxScene {
+        file,
+        layers,
+        composition,
+        steps: t.steps,
+        frames: t.frames,
+        truncated: t.truncated,
+        endless: t.endless,
+    })
+}
+
+/// Frame `frame` of a JPX file's composition (the first layer alone where it has none).
+pub fn jpx_render(input: &[u8], frame: usize, options: &RenderOptions<'_>) -> Result<Rendered> {
+    jpx_scene(input)?.render(frame, options)
+}
+
+/// One channel of a layer: a decoded plane and how layer samples find theirs.
+struct Source {
+    plane: Plane,
+    /// The codestream's image origin and size on its reference grid.
+    origin: (u32, u32),
+    size: (u32, u32),
+    /// The component's subsampling.
+    sampling: (u32, u32),
+    registration: Registration,
+}
+
+impl Source {
+    /// Each layer column's (or row's) index into the plane.
+    fn indices(&self, n: u32, grid: u16, across: bool) -> Vec<usize> {
+        let r = &self.registration;
+        let (step, off, origin, size, d, p0, plen) = if across {
+            (
+                r.xr,
+                r.xo,
+                self.origin.0,
+                self.size.0,
+                self.sampling.0,
+                self.plane.x0,
+                self.plane.width,
+            )
+        } else {
+            (
+                r.yr,
+                r.yo,
+                self.origin.1,
+                self.size.1,
+                self.sampling.1,
+                self.plane.y0,
+                self.plane.height,
+            )
+        };
+        (0..u64::from(n))
+            .map(|x| {
+                // The layer sample's grid point, the codestream sample whose cell holds it,
+                // that sample's reference grid position, then the component's sample there.
+                let g = x * u64::from(grid);
+                let c = (g.saturating_sub(u64::from(off)) / u64::from(step))
+                    .min(u64::from(size.max(1) - 1));
+                let at = (u64::from(origin) + c) / u64::from(d.max(1));
+                at.saturating_sub(u64::from(p0))
+                    .min(u64::from(plen.max(1) - 1)) as usize
+            })
+            .collect()
+    }
+}
+
+/// A layer ready to draw: its colour channels (one or three) and alpha, premultiplied, each
+/// in 0 to 1.
+struct LayerImage {
+    width: u32,
+    height: u32,
+    colour: Vec<Vec<f32>>,
+    alpha: Option<Vec<f32>>,
+    precision: u32,
+}
+
+fn check(what: &str, n: u64, limit: Option<u64>) -> Result<()> {
+    match limit {
+        Some(m) if n > m => Err(Error::Limit(format!(
+            "{what}: {n} samples, past the {m} allowed"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+impl<'a> JpxScene<'a> {
+    /// The render area: the composition's, or the first layer's.
+    pub fn size(&self) -> Result<(u32, u32)> {
+        match &self.composition {
+            Some(c) => Ok((c.width, c.height)),
+            None => self.layer_size(0),
+        }
+    }
+
+    /// A layer's size: with registered codestreams, the intersection of their regions on the
+    /// registration grid, rounded outwards to whole layer samples.
+    pub fn layer_size(&self, layer: usize) -> Result<(u32, u32)> {
+        let l = self
+            .layers
+            .get(layer)
+            .ok_or_else(|| Error::Request(format!("layer {layer} of {}", self.layers.len())))?;
+        let (mut w, mut h) = (u64::MAX, u64::MAX);
+        for r in &l.codestreams {
+            let cs = self
+                .file
+                .codestreams
+                .get(usize::from(r.codestream))
+                .ok_or_else(|| {
+                    Error::Corrupt(format!(
+                        "layer {layer} names codestream {}, of {}",
+                        r.codestream,
+                        self.file.codestreams.len()
+                    ))
+                })?;
+            let hd = crate::parse(&cs.bytes)?.header;
+            let (cw, ch) = (u64::from(hd.x1 - hd.x0), u64::from(hd.y1 - hd.y0));
+            w = w.min(u64::from(r.xo) + cw * u64::from(r.xr));
+            h = h.min(u64::from(r.yo) + ch * u64::from(r.yr));
+        }
+        let w = w.div_ceil(u64::from(l.grid.0));
+        let h = h.div_ceil(u64::from(l.grid.1));
+        match (u32::try_from(w), u32::try_from(h)) {
+            (Ok(w), Ok(h)) if w > 0 && h > 0 => Ok((w, h)),
+            _ => corrupt(format!("layer {layer} of size {w}x{h}")),
+        }
+    }
+
+    /// Whether the renderer takes a layer as greyscale.
+    fn grey(&self, layer: usize) -> bool {
+        self.layers[layer].colour() == LayerColour::Enumerated(17)
+    }
+
+    /// Decode a layer and bring it to sRGB (or grey), premultiplied.
+    fn layer_image(&self, n: usize, o: &RenderOptions<'_>, work: &mut u64) -> Result<LayerImage> {
+        let layer = &self.layers[n];
+        let (w, h) = self.layer_size(n)?;
+        let params = DecodeParams {
+            threads: o.threads,
+            max_samples: o.max_samples,
+            ..DecodeParams::default()
+        };
+        let mut channels: Vec<Source> = Vec::new();
+        for r in &layer.codestreams {
+            let cs = &self.file.codestreams[usize::from(r.codestream)];
+            let stream = crate::parse(&cs.bytes)?;
+            let hd = &stream.header;
+            let planes = crate::decode(&stream, &params)?;
+            let palette_only = Jp2Info {
+                palette: cs.info.palette.clone(),
+                component_mapping: cs.info.component_mapping.clone(),
+                ..Jp2Info::default()
+            };
+            for plane in apply_jp2(planes, &palette_only)? {
+                if plane.data.is_empty()
+                    || plane.data.len() as u64 != u64::from(plane.width) * u64::from(plane.height)
+                {
+                    return corrupt(format!(
+                        "layer {n}: codestream {} gives a channel of no samples",
+                        r.codestream
+                    ));
+                }
+                let c = &hd.components[plane.component];
+                channels.push(Source {
+                    origin: (hd.x0, hd.y0),
+                    size: (hd.x1 - hd.x0, hd.y1 - hd.y0),
+                    sampling: (c.dx, c.dy),
+                    registration: *r,
+                    plane,
+                });
+            }
+        }
+        let colour = layer.colour();
+        let mut nc = match colour {
+            LayerColour::Enumerated(16 | 18) => 3,
+            LayerColour::Enumerated(17) => 1,
+            _ => 0,
+        };
+        // The colour channels and the opacity channel, by the opacity box, else the channel
+        // definitions, else the first channels in order.
+        let defs = &layer.channel_definitions;
+        let (colour_at, alpha_at, premultiplied): (Vec<usize>, Option<usize>, bool) =
+            match &layer.opacity {
+                Some(Opacity::Last | Opacity::LastPremultiplied) => {
+                    let last = channels.len().checked_sub(1);
+                    if nc == 0 {
+                        nc = last.unwrap_or(0).min(3);
+                    }
+                    if last.is_none_or(|l| l < nc) {
+                        return corrupt(format!(
+                            "layer {n}: an opacity channel past {nc} colour channels, of {}",
+                            channels.len()
+                        ));
+                    }
+                    (
+                        (0..nc).collect(),
+                        last,
+                        layer.opacity == Some(Opacity::LastPremultiplied),
+                    )
+                }
+                _ if !defs.is_empty() => {
+                    if nc == 0 {
+                        nc = defs.iter().filter(|d| d.1 == 0).count().min(3);
+                    }
+                    let mut at = Vec::with_capacity(nc);
+                    for i in 1..=nc as u16 {
+                        match defs.iter().find(|d| d.1 == 0 && d.2 == i) {
+                            Some(d) => at.push(usize::from(d.0)),
+                            None => {
+                                return corrupt(format!("layer {n}: no channel is colour {i}"));
+                            }
+                        }
+                    }
+                    let opacity: Vec<_> = defs.iter().filter(|d| matches!(d.1, 1 | 2)).collect();
+                    if opacity.iter().any(|d| d.2 != 0) {
+                        return Err(Error::Unsupported(format!(
+                            "layer {n}: opacity for single colour channels"
+                        )));
+                    }
+                    let alpha = opacity.first();
+                    (
+                        at,
+                        alpha.map(|d| usize::from(d.0)),
+                        alpha.is_some_and(|d| d.1 == 2),
+                    )
+                }
+                _ => {
+                    if nc == 0 {
+                        nc = channels.len().min(3);
+                    }
+                    ((0..nc).collect(), None, false)
+                }
+            };
+        if let Some(&c) = colour_at
+            .iter()
+            .chain(&alpha_at)
+            .find(|&&c| c >= channels.len())
+        {
+            return corrupt(format!(
+                "layer {n}: channel {c} of {} decoded",
+                channels.len()
+            ));
+        }
+        let key = match &layer.opacity {
+            Some(Opacity::ChromaKey(k)) => {
+                if k.len() != colour_at.len() {
+                    return corrupt(format!(
+                        "layer {n}: a chroma key of {} values for {} colour channels",
+                        k.len(),
+                        colour_at.len()
+                    ));
+                }
+                Some(k)
+            }
+            _ => None,
+        };
+        let samples = u64::from(w) * u64::from(h);
+        let planes = (nc + 1) as u64;
+        check("a layer", samples * planes, o.max_samples)?;
+        *work = work.saturating_add(samples * planes);
+        check("compositing", *work, o.max_work)?;
+        let total = usize::try_from(samples)
+            .map_err(|_| Error::Limit("a layer larger than memory".into()))?;
+
+        // Each wanted channel sampled onto the layer's grid, in 0 to 1.
+        let normal = |s: &Source| {
+            let p = s.plane.precision.clamp(1, 38);
+            let max = ((1_u64 << p) - 1) as f64;
+            let shift = if s.plane.signed {
+                (1_u64 << (p - 1)) as f64
+            } else {
+                0.0
+            };
+            (max, shift)
+        };
+        let sample = |c: usize| -> Result<Vec<f32>> {
+            let s = &channels[c];
+            let (max, shift) = normal(s);
+            let cols = s.indices(w, layer.grid.0, true);
+            let rows = s.indices(h, layer.grid.1, false);
+            let mut out = zeroed::<f32>(total, "a layer")?;
+            let pw = s.plane.width as usize;
+            for (j, &r) in rows.iter().enumerate() {
+                let line = &s.plane.data[r * pw..];
+                for (i, &c) in cols.iter().enumerate() {
+                    out[j * w as usize + i] =
+                        ((f64::from(line[c]) + shift) / max).clamp(0.0, 1.0) as f32;
+                }
+            }
+            Ok(out)
+        };
+        let mut colour_planes = colour_at
+            .iter()
+            .map(|&c| sample(c))
+            .collect::<Result<Vec<_>>>()?;
+        let mut alpha = alpha_at.map(sample).transpose()?;
+        if let Some(key) = key {
+            // Matched on the samples as decoded, before any conversion.
+            let mut a = zeroed::<f32>(total, "a layer")?;
+            let maps: Vec<(Vec<usize>, Vec<usize>)> = colour_at
+                .iter()
+                .map(|&c| {
+                    let s = &channels[c];
+                    (
+                        s.indices(w, layer.grid.0, true),
+                        s.indices(h, layer.grid.1, false),
+                    )
+                })
+                .collect();
+            for j in 0..h as usize {
+                for i in 0..w as usize {
+                    let hit = colour_at.iter().zip(&maps).zip(key).all(|((&c, m), &k)| {
+                        let s = &channels[c];
+                        i64::from(s.plane.data[m.1[j] * s.plane.width as usize + m.0[i]]) == k
+                    });
+                    a[j * w as usize + i] = if hit { 0.0 } else { 1.0 };
+                }
+            }
+            alpha = Some(a);
+        }
+        let precision = colour_at
+            .iter()
+            .map(|&c| channels[c].plane.precision)
+            .max()
+            .unwrap_or(8)
+            .clamp(1, 16);
+        drop(channels);
+
+        // To sRGB (or grey).
+        match colour {
+            LayerColour::Enumerated(16 | 17) => {}
+            LayerColour::Enumerated(18) => sycc(&mut colour_planes, precision),
+            _ => {
+                let converted = match o.colour {
+                    Some(hook) => hook.to_srgb(layer, &mut colour_planes)?,
+                    None => false,
+                };
+                if !converted {
+                    return Err(Error::Unsupported(format!(
+                        "layer {n}: colour {}",
+                        match colour {
+                            LayerColour::Enumerated(s) => format!(
+                                "space {s} ({})",
+                                crate::color_space_name(s).unwrap_or("unknown")
+                            ),
+                            LayerColour::Icc => "by an ICC profile, with no colour hook".into(),
+                            LayerColour::Unknown => "unspecified".into(),
+                        }
+                    )));
+                }
+                if !matches!(colour_planes.len(), 1 | 3)
+                    || colour_planes.iter().any(|p| p.len() != total)
+                {
+                    return Err(Error::Request(
+                        "the colour hook gave other than one or three planes".into(),
+                    ));
+                }
+            }
+        }
+        if let Some(a) = &alpha
+            && !premultiplied
+        {
+            for p in &mut colour_planes {
+                for (v, &a) in p.iter_mut().zip(a) {
+                    *v *= a;
+                }
+            }
+        }
+        Ok(LayerImage {
+            width: w,
+            height: h,
+            colour: colour_planes,
+            alpha,
+            precision,
+        })
+    }
+
+    /// Frame `frame`: the render area cleared to transparent black, every persisting step of
+    /// the frames before it drawn, then every step of its own, each layer cropped, scaled and
+    /// placed by its instruction and composited over what is there (the "over" rule: result =
+    /// layer + area × (1 − layer opacity), in premultiplied values).
+    pub fn render(&self, frame: usize, o: &RenderOptions<'_>) -> Result<Rendered> {
+        let f = self
+            .frames
+            .get(frame)
+            .ok_or_else(|| Error::Request(format!("frame {frame} of {}", self.frames.len())))?;
+        let (width, height) = self.size()?;
+        let mut todo: Vec<&Step> = self.frames[..frame]
+            .iter()
+            .flat_map(|g| &self.steps[g.steps.clone()])
+            .filter(|s| s.persist)
+            .collect();
+        todo.extend(&self.steps[f.steps.clone()]);
+        let grey = todo.iter().all(|s| self.grey(s.layer));
+        let nc = if grey { 1 } else { 3 };
+        let area = u64::from(width) * u64::from(height);
+        check(
+            "the render area",
+            area.saturating_mul(nc as u64 + 1),
+            o.max_samples,
+        )?;
+        let total = usize::try_from(area)
+            .map_err(|_| Error::Limit("a render area larger than memory".into()))?;
+        let mut canvas: Vec<Vec<f32>> = (0..=nc)
+            .map(|_| zeroed::<f32>(total, "the render area"))
+            .collect::<Result<_>>()?;
+        let mut work = 0_u64;
+        let mut precision = 1;
+        // Layers decoded once, kept while they fit in the sample budget.
+        let budget = o.max_samples.unwrap_or(1 << 24);
+        let mut cache: HashMap<usize, Rc<LayerImage>> = HashMap::new();
+        let mut cached = 0_u64;
+        for step in todo {
+            let image = match cache.get(&step.layer) {
+                Some(i) => Rc::clone(i),
+                None => {
+                    let i = Rc::new(self.layer_image(step.layer, o, &mut work)?);
+                    let n = u64::from(i.width)
+                        .saturating_mul(u64::from(i.height))
+                        .saturating_mul(i.colour.len() as u64 + 1);
+                    if cached + n > budget {
+                        cache.clear();
+                        cached = 0;
+                    }
+                    if n <= budget {
+                        cache.insert(step.layer, Rc::clone(&i));
+                        cached += n;
+                    }
+                    i
+                }
+            };
+            precision = precision.max(image.precision);
+            let ins = self
+                .composition
+                .as_ref()
+                .map_or(Instruction::default(), |c| {
+                    c.sets[step.set].instructions[step.instruction]
+                });
+            draw(&mut canvas, (width, height), &image, &ins, o, &mut work)?;
+        }
+        // Back to straight alpha at the precision of the widest layer drawn.
+        let max = ((1_u32 << precision) - 1) as f32;
+        let (colour, alpha) = canvas.split_at_mut(nc);
+        let alpha = &alpha[0];
+        let planes = colour
+            .iter()
+            .map(|p| {
+                p.iter()
+                    .zip(alpha)
+                    .map(|(&v, &a)| {
+                        if a > 0.0 {
+                            ((v / a).clamp(0.0, 1.0) * max).round() as i32
+                        } else {
+                            0
+                        }
+                    })
+                    .collect::<Vec<i32>>()
+            })
+            .chain(std::iter::once(
+                alpha
+                    .iter()
+                    .map(|&a| (a.clamp(0.0, 1.0) * max).round() as i32)
+                    .collect(),
+            ))
+            .enumerate()
+            .map(|(component, data)| Plane {
+                component,
+                width,
+                height,
+                x0: 0,
+                y0: 0,
+                precision,
+                signed: false,
+                data,
+            })
+            .collect();
+        Ok(Rendered {
+            width,
+            height,
+            grey,
+            planes,
+            duration_ms: f.duration_ms,
+        })
+    }
+}
+
+/// sYCC to sRGB (IEC 61966-2-1 Amendment 1), each channel in 0 to 1, chroma about its middle
+/// code value.
+fn sycc(planes: &mut [Vec<f32>], precision: u32) {
+    let max = ((1_u64 << precision) - 1) as f32;
+    let half = (1_u64 << (precision - 1)) as f32 / max;
+    let [y, cb, cr] = planes else { return };
+    for ((y, cb), cr) in y.iter_mut().zip(cb.iter_mut()).zip(cr.iter_mut()) {
+        let (l, b, r) = (*y, *cb - half, *cr - half);
+        *y = (l + 1.402 * r).clamp(0.0, 1.0);
+        *cb = (l - 0.344_136 * b - 0.714_136 * r).clamp(0.0, 1.0);
+        *cr = (l + 1.772 * b).clamp(0.0, 1.0);
+    }
+}
+
+/// One instruction: the layer's crop (clipped to the layer) scaled to its size and placed at
+/// its offset, composited over the render area where they meet.
+fn draw(
+    canvas: &mut [Vec<f32>],
+    (cw, ch): (u32, u32),
+    image: &LayerImage,
+    ins: &Instruction,
+    o: &RenderOptions<'_>,
+    work: &mut u64,
+) -> Result<()> {
+    let (lw, lh) = (u64::from(image.width), u64::from(image.height));
+    let (xc, yc, wc, hc) = ins.crop.map_or((0, 0, lw, lh), |(x, y, w, h)| {
+        let (x, y) = (u64::from(x).min(lw), u64::from(y).min(lh));
+        (x, y, u64::from(w).min(lw - x), u64::from(h).min(lh - y))
+    });
+    let (tw, th) = ins
+        .size
+        .map_or((wc, hc), |(w, h)| (u64::from(w), u64::from(h)));
+    let (xo, yo) = ins
+        .offset
+        .map_or((0, 0), |(x, y)| (u64::from(x), u64::from(y)));
+    if wc == 0 || hc == 0 || tw == 0 || th == 0 {
+        return Ok(());
+    }
+    let (x1, y1) = ((xo + tw).min(u64::from(cw)), (yo + th).min(u64::from(ch)));
+    if xo >= x1 || yo >= y1 {
+        return Ok(());
+    }
+    let nc = canvas.len() - 1;
+    *work = work.saturating_add((x1 - xo) * (y1 - yo) * (nc as u64 + 1));
+    check("compositing", *work, o.max_work)?;
+    let lw = lw as usize;
+    // A source channel (colour c, or alpha where c is nc), at a layer index.
+    let get = |c: usize, k: usize| -> f32 {
+        if c == nc {
+            image.alpha.as_ref().map_or(1.0, |a| a[k])
+        } else {
+            // Grey drawn on a colour area: its one channel for each.
+            image.colour[c.min(image.colour.len() - 1)][k]
+        }
+    };
+    let mut px = vec![0.0_f32; nc + 1];
+    for y in yo..y1 {
+        let v = y - yo;
+        for x in xo..x1 {
+            let u = x - xo;
+            match o.scaling {
+                Scaling::Nearest => {
+                    let sx = (xc + (2 * u + 1) * wc / (2 * tw)) as usize;
+                    let sy = (yc + (2 * v + 1) * hc / (2 * th)) as usize;
+                    let k = sy * lw + sx;
+                    for (c, p) in px.iter_mut().enumerate() {
+                        *p = get(c, k);
+                    }
+                }
+                Scaling::Bilinear => {
+                    let at = |t: u64, scaled: u64, src: u64, start: u64| {
+                        let f = ((t as f64 + 0.5) * src as f64 / scaled as f64 - 0.5)
+                            .clamp(0.0, (src - 1) as f64);
+                        let i = f.floor() as u64;
+                        let i1 = (i + 1).min(src - 1);
+                        (
+                            (start + i) as usize,
+                            (start + i1) as usize,
+                            (f - i as f64) as f32,
+                        )
+                    };
+                    let (sx0, sx1, fx) = at(u, tw, wc, xc);
+                    let (sy0, sy1, fy) = at(v, th, hc, yc);
+                    for (c, p) in px.iter_mut().enumerate() {
+                        let top = get(c, sy0 * lw + sx0) * (1.0 - fx) + get(c, sy0 * lw + sx1) * fx;
+                        let bot = get(c, sy1 * lw + sx0) * (1.0 - fx) + get(c, sy1 * lw + sx1) * fx;
+                        *p = top * (1.0 - fy) + bot * fy;
+                    }
+                }
+            }
+            let a = px[nc];
+            let at = (y * u64::from(cw) + x) as usize;
+            for (c, plane) in canvas.iter_mut().enumerate() {
+                plane[at] = px[c] + plane[at] * (1.0 - a);
+            }
+        }
+    }
+    Ok(())
+}

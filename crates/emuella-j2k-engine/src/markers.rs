@@ -1,0 +1,1224 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Marker segments (ISO/IEC 15444-1 Annex A): the main header, where each tile-part lies, and
+//! each tile's own coding parameters.
+
+use crate::{Codestream, Error, Result, Source, corrupt, read_at, unsupported};
+
+const SOC: u16 = 0xff4f;
+const CAP: u16 = 0xff50;
+const SIZ: u16 = 0xff51;
+const COD: u16 = 0xff52;
+const COC: u16 = 0xff53;
+const TLM: u16 = 0xff55;
+const PLM: u16 = 0xff57;
+const PLT: u16 = 0xff58;
+const QCD: u16 = 0xff5c;
+const QCC: u16 = 0xff5d;
+const RGN: u16 = 0xff5e;
+const POC: u16 = 0xff5f;
+const PPM: u16 = 0xff60;
+const PPT: u16 = 0xff61;
+const CRG: u16 = 0xff63;
+const COM: u16 = 0xff64;
+// Part 2's multiple component transform (ISO/IEC 15444-2, A.3.7 to A.3.9) and component bit
+// depths (A.3.6).
+const MCT: u16 = 0xff74;
+const MCC: u16 = 0xff75;
+const MCO: u16 = 0xff77;
+const CBD: u16 = 0xff78;
+// Part 2's arbitrary decompositions (A.3.3) and wavelet kernels (A.3.5).
+const DFS: u16 = 0xff72;
+const ATK: u16 = 0xff79;
+// Part 2's non-linear point transform (A.3.10 and Annex K, with Amendment 3's binary
+// complement).
+const NLT: u16 = 0xff76;
+// Part 2's marker segments the engine knows by code and refuses, named for the message: the
+// variable DC offset (Annex B), visual masking (Annex E), the arbitrary decomposition style
+// (Annex F) and precinct-dependent quantization. QPD's and QPC's codes are from memory, to be
+// checked against T.801 (only the message depends on them: any other code is refused too).
+const DCO: u16 = 0xff70;
+const VMS: u16 = 0xff71;
+const ADS: u16 = 0xff73;
+const QPD: u16 = 0xff5a;
+const QPC: u16 = 0xff5b;
+const SOT: u16 = 0xff90;
+const SOD: u16 = 0xff93;
+const EOC: u16 = 0xffd9;
+
+/// The Part 2 feature a marker the engine refuses stands for, where it is one.
+fn part2_refused(marker: u16) -> Option<&'static str> {
+    Some(match marker {
+        DCO => "Part 2's variable DC offset (DCO)",
+        VMS => "Part 2's visual masking (VMS)",
+        ADS => "Part 2's arbitrary decomposition style (ADS)",
+        QPD | QPC => "Part 2's precinct-dependent quantization (QPD or QPC)",
+        _ => return None,
+    })
+}
+
+/// The refusal of a marker segment the engine does not read, by its Part 2 feature where it
+/// is one.
+fn refuse_marker<T>(marker: u16, place: &str) -> Result<T> {
+    match part2_refused(marker) {
+        Some(feature) => unsupported(format!("{feature}, marker {marker:04X} in {place}")),
+        None => unsupported(format!("marker {marker:04X} in {place}")),
+    }
+}
+
+/// A region of interest's style, Srgn: 0 the implicit (max-shift) style of Part 1; Part 2's
+/// rectangles and ellipses (Annex L) are refused.
+fn check_srgn(srgn: u8) -> Result<()> {
+    match srgn {
+        0 => Ok(()),
+        1 | 2 => unsupported(format!(
+            "Part 2's region of interest of arbitrary shape (Srgn {srgn}, a {})",
+            if srgn == 1 { "rectangle" } else { "ellipse" }
+        )),
+        _ => unsupported(format!("a region of interest of style {srgn}")),
+    }
+}
+
+/// Part 2's non-linear point transform (NLT) of one component, applied to its samples last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Nlt {
+    /// Tnlt 0: none.
+    None,
+    /// Tnlt 3 (Amendment 3): two's complement read as sign and magnitude. Each negative
+    /// sample `z` of a `b`-bit signed component becomes `min(-2^(b-1) - z - 1, -1)`.
+    BinaryComplement,
+}
+
+/// One component as SIZ states it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Component {
+    /// Bits a sample, 1 to 38.
+    pub precision: u32,
+    /// Whether samples are signed.
+    pub signed: bool,
+    /// Horizontal and vertical subsampling on the reference grid.
+    pub dx: u32,
+    pub dy: u32,
+}
+
+/// The image and tile geometry and the components (SIZ).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Header {
+    /// The image area on the reference grid, `x0 <= x < x1`, `y0 <= y < y1`.
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+    /// The tile grid's origin and tile size.
+    pub tx0: u32,
+    pub ty0: u32,
+    pub tw: u32,
+    pub th: u32,
+    /// Tiles across and down.
+    pub tiles_across: u32,
+    pub tiles_down: u32,
+    /// The components.
+    pub components: Vec<Component>,
+}
+
+impl Header {
+    /// The number of tiles.
+    pub fn tile_count(&self) -> u32 {
+        self.tiles_across * self.tiles_down
+    }
+
+    /// Tile `t`'s area on the reference grid, `(x0, y0, x1, y1)`.
+    pub fn tile_rect(&self, t: u32) -> (u32, u32, u32, u32) {
+        let (p, q) = (t % self.tiles_across, t / self.tiles_across);
+        let x0 = (self.tx0 + p * self.tw).max(self.x0);
+        let y0 = (self.ty0 + q * self.th).max(self.y0);
+        let x1 = (self.tx0 as u64 + (p as u64 + 1) * self.tw as u64).min(self.x1 as u64) as u32;
+        let y1 = (self.ty0 as u64 + (q as u64 + 1) * self.th as u64).min(self.y1 as u64) as u32;
+        (x0, y0, x1, y1)
+    }
+}
+
+/// What COD states for every component: packet order, layers, colour transform, markers.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Global {
+    pub sop: bool,
+    pub eph: bool,
+    pub order: u8,
+    pub layers: u16,
+    pub mct: bool,
+    /// Part 2's array-based transform, by the main header's MCO.
+    pub array_mct: bool,
+}
+
+/// One collection of an array-based multiple component transform stage: its input and output
+/// components, its decorrelation matrix (outputs by inputs, row by row) and its offsets.
+#[derive(Debug, Clone)]
+pub(crate) struct Collection {
+    pub inputs: Vec<usize>,
+    pub outputs: Vec<usize>,
+    pub matrix: Option<Vec<f32>>,
+    pub offsets: Option<Vec<f32>>,
+}
+
+/// What COD or COC states for one component.
+#[derive(Debug, Clone)]
+pub(crate) struct Style {
+    pub levels: u8,
+    /// Code-block width and height exponents.
+    pub cbw: u8,
+    pub cbh: u8,
+    pub cb_style: u8,
+    pub reversible: bool,
+    /// Precinct width and height exponents, resolution 0 first.
+    pub precincts: Vec<(u8, u8)>,
+    /// Part 2's decomposition of each level, the first (finest) first: 1 both ways, 2
+    /// horizontally alone, 3 vertically alone. Empty where every level is both ways.
+    pub decomposition: Vec<u8>,
+    /// Part 2's wavelet kernel, where ATK gives it in place of the 5-3 or the 9-7.
+    pub kernel: Option<Kernel>,
+}
+
+/// A wavelet kernel ATK gives: whole-sample symmetric lifting steps over symmetric extension,
+/// each step's coefficients for the neighbour pairs nearest out, reversible with a rounding
+/// offset and shift, or irreversible with a scaling factor.
+#[derive(Debug, Clone)]
+pub(crate) struct Kernel {
+    pub index: u8,
+    pub reversible: bool,
+    /// The first reconstruction step updates the odd samples where set.
+    pub odd_first: bool,
+    pub k: f32,
+    /// Each lifting step in reconstruction order: (coefficients, offset B, shift E).
+    pub steps: Vec<(Vec<f32>, i32, u32)>,
+}
+
+/// What QCD or QCC states for one component: the guard bits and each subband's exponent and
+/// mantissa, LL first.
+#[derive(Debug, Clone)]
+pub(crate) struct Quant {
+    pub style: u8,
+    pub guard: u8,
+    pub steps: Vec<(u8, u16)>,
+}
+
+impl Quant {
+    /// Subband `band`'s exponent and mantissa (band 0 the LL band, then three to a level).
+    pub fn step(&self, band: usize) -> Result<(u8, u16)> {
+        if self.style == 1 {
+            let (e, m) = self.steps[0];
+            let level = band.saturating_sub(1) / 3;
+            return Ok((e.saturating_sub(level as u8), m));
+        }
+        self.steps
+            .get(band)
+            .copied()
+            .ok_or_else(|| Error::Corrupt(format!("QCD or QCC states no step for subband {band}")))
+    }
+}
+
+/// A progression order change (POC).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Poc {
+    pub rs: u8,
+    pub cs: u16,
+    pub lye: u16,
+    pub re: u8,
+    pub ce: u16,
+    pub order: u8,
+}
+
+/// The main header's coding parameters.
+#[derive(Debug, Clone)]
+pub(crate) struct MainParams {
+    pub global: Global,
+    pub style: Style,
+    pub coc: Vec<Option<Style>>,
+    pub qcd: Quant,
+    pub qcc: Vec<Option<Quant>>,
+    pub roi: Vec<u8>,
+    pub poc: Vec<Poc>,
+    /// PPM's packed packet headers, one run for each tile-part in codestream order.
+    pub ppm: Option<Vec<Vec<u8>>>,
+    /// Part 2's array-based transform: its collections in decoding order, by MCO.
+    pub array_mct: Option<Vec<Collection>>,
+    /// Part 2's decompositions and kernels.
+    pub tables: Tables,
+    /// Part 2's non-linear point transform of each component.
+    pub nlt: Vec<Nlt>,
+}
+
+/// Where one tile-part lies.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TilePartPlace {
+    pub tile: u32,
+    /// From its SOT marker to its last byte.
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// A tile's coding parameters and its bytes, from its tile-parts in order.
+pub(crate) struct TileParams {
+    pub global: Global,
+    pub styles: Vec<Style>,
+    pub quants: Vec<Quant>,
+    pub roi: Vec<u8>,
+    pub poc: Vec<Poc>,
+    /// Packed packet headers (PPM or PPT), where the codestream has them.
+    pub headers: Option<Vec<u8>>,
+    /// The packet data, every tile-part's after its SOD marker.
+    pub data: Vec<u8>,
+}
+
+fn be16(b: &[u8], at: usize) -> Result<u16> {
+    b.get(at..at + 2)
+        .map(|s| u16::from_be_bytes([s[0], s[1]]))
+        .ok_or_else(|| Error::Corrupt("a marker segment is shorter than its fields".into()))
+}
+
+fn be32(b: &[u8], at: usize) -> Result<u32> {
+    b.get(at..at + 4)
+        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| Error::Corrupt("a marker segment is shorter than its fields".into()))
+}
+
+fn byte(b: &[u8], at: usize) -> Result<u8> {
+    b.get(at)
+        .copied()
+        .ok_or_else(|| Error::Corrupt("a marker segment is shorter than its fields".into()))
+}
+
+/// A component index: one byte, or two where there are more than 256 components.
+fn component_index(seg: &[u8], at: usize, count: usize) -> Result<(usize, usize)> {
+    if count > 256 {
+        Ok((usize::from(be16(seg, at)?), at + 2))
+    } else {
+        Ok((usize::from(byte(seg, at)?), at + 1))
+    }
+}
+
+fn parse_siz(seg: &[u8]) -> Result<Header> {
+    let x1 = be32(seg, 2)?;
+    let y1 = be32(seg, 6)?;
+    let x0 = be32(seg, 10)?;
+    let y0 = be32(seg, 14)?;
+    let tw = be32(seg, 18)?;
+    let th = be32(seg, 22)?;
+    let tx0 = be32(seg, 26)?;
+    let ty0 = be32(seg, 30)?;
+    let count = usize::from(be16(seg, 34)?);
+    if x0 >= x1 || y0 >= y1 {
+        return corrupt("SIZ states an empty image");
+    }
+    if tw == 0 || th == 0 || tx0 > x0 || ty0 > y0 {
+        return corrupt("SIZ's tile grid does not cover the image");
+    }
+    if u64::from(tx0) + u64::from(tw) <= u64::from(x0)
+        || u64::from(ty0) + u64::from(th) <= u64::from(y0)
+    {
+        return corrupt("SIZ's first tile lies outside the image");
+    }
+    if count == 0 || count > 16384 {
+        return corrupt("SIZ states no components or more than 16,384");
+    }
+    let mut components = Vec::with_capacity(count);
+    for c in 0..count {
+        let at = 36 + 3 * c;
+        let s = byte(seg, at)?;
+        let dx = u32::from(byte(seg, at + 1)?);
+        let dy = u32::from(byte(seg, at + 2)?);
+        let precision = u32::from(s & 0x7f) + 1;
+        if precision > 38 || dx == 0 || dy == 0 {
+            return corrupt(format!(
+                "SIZ's component {c} has precision {precision} or no sampling"
+            ));
+        }
+        components.push(Component {
+            precision,
+            signed: s & 0x80 != 0,
+            dx,
+            dy,
+        });
+    }
+    let tiles_across = (u64::from(x1 - tx0)).div_ceil(u64::from(tw));
+    let tiles_down = (u64::from(y1 - ty0)).div_ceil(u64::from(th));
+    if tiles_across * tiles_down > 65535 {
+        return corrupt("SIZ states more than 65,535 tiles");
+    }
+    Ok(Header {
+        x0,
+        y0,
+        x1,
+        y1,
+        tx0,
+        ty0,
+        tw,
+        th,
+        tiles_across: tiles_across as u32,
+        tiles_down: tiles_down as u32,
+        components,
+    })
+}
+
+/// SPcod or SPcoc from `at`, with precincts where `scod & 1`.
+/// Part 2's tables a coding style may name: each DFS's levels and each ATK's kernel.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Tables {
+    pub dfs: Vec<(u16, Vec<u8>)>,
+    pub atk: Vec<Kernel>,
+}
+
+fn parse_style(seg: &[u8], at: usize, scod: u8, tables: &Tables) -> Result<Style> {
+    let levels_byte = byte(seg, at)?;
+    let cbw = byte(seg, at + 1)?;
+    let cbh = byte(seg, at + 2)?;
+    let cb_style = byte(seg, at + 3)?;
+    let transform = byte(seg, at + 4)?;
+    let (levels, decomposition) = if levels_byte & 0x80 != 0 {
+        let index = u16::from(levels_byte & 0x0f);
+        let types = tables
+            .dfs
+            .iter()
+            .find(|d| d.0 == index)
+            .map(|d| d.1.clone())
+            .ok_or_else(|| {
+                Error::Corrupt(format!("a coding style names DFS {index}, not given"))
+            })?;
+        (types.len() as u8, types)
+    } else {
+        (levels_byte, Vec::new())
+    };
+    if levels > 32 {
+        return corrupt(format!("{levels} decomposition levels, more than 32"));
+    }
+    if cbw > 8 || cbh > 8 || cbw + cbh > 8 {
+        return corrupt("a code-block larger than the standard allows");
+    }
+    let kernel = if transform > 1 {
+        Some(
+            tables
+                .atk
+                .iter()
+                .find(|k| k.index == transform)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Corrupt(format!("a coding style names ATK {transform}, not given"))
+                })?,
+        )
+    } else {
+        None
+    };
+    let mut precincts = Vec::with_capacity(usize::from(levels) + 1);
+    for r in 0..=usize::from(levels) {
+        if scod & 1 != 0 {
+            let p = byte(seg, at + 5 + r)?;
+            let (ppx, ppy) = (p & 15, p >> 4);
+            if r > 0 && (ppx == 0 || ppy == 0) {
+                return corrupt("a precinct of size 1 above the lowest resolution");
+            }
+            precincts.push((ppx, ppy));
+        } else {
+            precincts.push((15, 15));
+        }
+    }
+    if cb_style & 0xc0 == 0x80 {
+        return corrupt("code-block style 0x80 without HT (a reserved value)");
+    }
+    Ok(Style {
+        levels,
+        cbw: cbw + 2,
+        cbh: cbh + 2,
+        cb_style,
+        reversible: kernel.as_ref().map_or(transform == 1, |k| k.reversible),
+        precincts,
+        decomposition,
+        kernel,
+    })
+}
+
+/// A DFS marker segment: its index and each level's decomposition, two bits a level.
+fn parse_dfs(seg: &[u8]) -> Result<(u16, Vec<u8>)> {
+    let index = be16(seg, 0)?;
+    let count = usize::from(byte(seg, 2)?);
+    if count == 0 || count > 32 {
+        return corrupt(format!("DFS states {count} levels"));
+    }
+    let mut types = Vec::with_capacity(count);
+    for d in 0..count {
+        let t = (byte(seg, 3 + d / 4)? >> (6 - 2 * (d % 4))) & 3;
+        if t == 0 {
+            return unsupported("a DFS level with no decomposition");
+        }
+        types.push(t);
+    }
+    Ok((index, types))
+}
+
+/// An ATK marker segment: a whole-sample symmetric kernel over symmetric extension.
+fn parse_atk(seg: &[u8]) -> Result<Kernel> {
+    let satk = be16(seg, 0)?;
+    let index = (satk & 0xff) as u8;
+    let ctype = (satk >> 8) & 7;
+    let whole_sample = satk & 0x0800 != 0;
+    let reversible = satk & 0x1000 != 0;
+    let odd_first = satk & 0x2000 != 0;
+    let symmetric = satk & 0x4000 != 0;
+    if index < 2 {
+        return corrupt(format!("ATK index {index}"));
+    }
+    if !whole_sample || !symmetric {
+        return unsupported(
+            "an ATK kernel other than whole-sample symmetric (an arbitrary filter)",
+        );
+    }
+    if reversible && ctype > 1 {
+        return corrupt("a reversible ATK kernel with fractional coefficients");
+    }
+    let mut at = 2;
+    let coefficient = |at: &mut usize| -> Result<f32> {
+        let v = match ctype {
+            0 => f32::from(byte(seg, *at)? as i8),
+            1 => f32::from(be16(seg, *at)? as i16),
+            2 => f32::from_bits(be32(seg, *at)?),
+            3 => {
+                f64::from_bits((u64::from(be32(seg, *at)?) << 32) | u64::from(be32(seg, *at + 4)?))
+                    as f32
+            }
+            _ => return unsupported("ATK coefficients of 128 bits"),
+        };
+        *at += [1, 2, 4, 8][usize::from(ctype)];
+        Ok(v)
+    };
+    let k = if reversible {
+        1.0
+    } else {
+        coefficient(&mut at)?
+    };
+    let n = byte(seg, at)?;
+    at += 1;
+    let mut steps = Vec::with_capacity(usize::from(n));
+    for _ in 0..n {
+        let (e, b) = if reversible {
+            let e = u32::from(byte(seg, at)?);
+            let b = i32::from(be16(seg, at + 1)? as i16);
+            at += 3;
+            (e, b)
+        } else {
+            (0, 0)
+        };
+        let lc = byte(seg, at)?;
+        at += 1;
+        if lc == 0 {
+            return corrupt("an ATK lifting step with no coefficient");
+        }
+        let a = (0..lc)
+            .map(|_| coefficient(&mut at))
+            .collect::<Result<Vec<_>>>()?;
+        if e > 31 {
+            return corrupt("an ATK step's shift past 31");
+        }
+        steps.push((a, b, e));
+    }
+    if at != seg.len() {
+        return corrupt("an ATK marker segment of another length than its kernel");
+    }
+    Ok(Kernel {
+        index,
+        reversible,
+        odd_first,
+        k,
+        steps,
+    })
+}
+
+/// Scoc, of which Part 1 defines the precinct bit alone.
+fn check_scoc(scoc: u8) -> Result<u8> {
+    if scoc & 0xfe != 0 {
+        return unsupported(format!(
+            "coding style Scoc {scoc:#04x} (a Part 2 or reserved bit)"
+        ));
+    }
+    Ok(scoc)
+}
+
+/// An NLT marker segment (A.3.10): Cnlt (a component, or 65535 for all), BDnlt (a bit depth
+/// and sign as Ssiz states them) and Tnlt with its parameters. The gamma (1) and table (2)
+/// styles are refused: their formulas (Annex K) are not at hand to check.
+fn parse_nlt(seg: &[u8]) -> Result<(u16, u8, Nlt)> {
+    let cnlt = be16(seg, 0)?;
+    let bd = byte(seg, 2)?;
+    let tnlt = byte(seg, 3)?;
+    if (16384..65535).contains(&cnlt) {
+        return corrupt(format!("NLT names component {cnlt}, a reserved value"));
+    }
+    if (bd & 0x7f) > 37 {
+        return corrupt("an NLT bit depth past 38");
+    }
+    let kind = match tnlt {
+        0 => Nlt::None,
+        3 => Nlt::BinaryComplement,
+        1 => return unsupported("Part 2's gamma-style non-linear point transform (NLT)"),
+        2 => return unsupported("Part 2's lookup-table non-linear point transform (NLT)"),
+        _ => return corrupt(format!("NLT type {tnlt}, a reserved value")),
+    };
+    if seg.len() != 4 {
+        return corrupt("an NLT marker segment of another length than its type");
+    }
+    Ok((cnlt, bd, kind))
+}
+
+/// Each component's non-linear point transform: its own NLT, else the one for every
+/// component (Cnlt 65535), else none. Each must state the component's bit depth and sign
+/// (CBD's, where there is one, else SIZ's), which the two styles read keep.
+fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<Nlt>> {
+    let mut out = vec![None; components.len()];
+    let mut all = None;
+    for &(c, bd, kind) in segs {
+        if c == 65535 {
+            if all.replace((bd, kind)).is_some() {
+                return corrupt("two NLT marker segments for every component");
+            }
+        } else {
+            let slot = out
+                .get_mut(usize::from(c))
+                .ok_or_else(|| Error::Corrupt(format!("NLT names component {c}, not given")))?;
+            if slot.replace((bd, kind)).is_some() {
+                return corrupt(format!("two NLT marker segments for component {c}"));
+            }
+        }
+    }
+    components
+        .iter()
+        .zip(out)
+        .map(|(comp, own)| {
+            let Some((bd, kind)) = own.or(all) else {
+                return Ok(Nlt::None);
+            };
+            if u32::from(bd & 0x7f) + 1 != comp.precision || (bd & 0x80 != 0) != comp.signed {
+                return unsupported("an NLT whose bit depth or sign differs from its component's");
+            }
+            Ok(kind)
+        })
+        .collect()
+}
+
+fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
+    let scod = byte(seg, 0)?;
+    if scod & 0xf8 != 0 {
+        // Part 1 reserves these bits; Part 2 gives some of them meaning (code-block anchor
+        // points and single sample overlap, Annex I), which the engine does not read.
+        return unsupported(format!(
+            "coding style Scod {scod:#04x} (Part 2's code-block anchor points or single \
+             sample overlap, or a reserved bit)"
+        ));
+    }
+    let order = byte(seg, 1)?;
+    let layers = be16(seg, 2)?;
+    let mct = byte(seg, 4)?;
+    if order > 4 {
+        return corrupt(format!("progression order {order}"));
+    }
+    if layers == 0 {
+        return corrupt("COD states no quality layers");
+    }
+    if mct > 2 {
+        return corrupt(format!("multiple component transform {mct}"));
+    }
+    Ok((
+        Global {
+            sop: scod & 2 != 0,
+            eph: scod & 4 != 0,
+            order,
+            layers,
+            mct: mct == 1,
+            array_mct: mct == 2,
+        },
+        parse_style(seg, 5, scod, tables)?,
+    ))
+}
+
+fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
+    let sq = byte(seg, at)?;
+    let style = sq & 31;
+    let guard = sq >> 5;
+    let body = &seg[at + 1..];
+    let steps = match style {
+        0 => body.iter().map(|&b| (b >> 3, 0)).collect(),
+        1 | 2 => {
+            if body.len() < 2 {
+                return corrupt("QCD or QCC states no step");
+            }
+            body.chunks_exact(2)
+                .map(|c| {
+                    let v = u16::from_be_bytes([c[0], c[1]]);
+                    ((v >> 11) as u8, v & 0x7ff)
+                })
+                .collect()
+        }
+        // Part 2's variable scalar quantization (a dead-zone offset, Annex C) and trellis
+        // coded quantization (Annex D), as T.801 numbers its styles (to be checked against the
+        // current edition: 3 to 10 in the committee draft).
+        3..=10 => {
+            return unsupported(format!(
+                "Part 2's variable scalar or trellis coded quantization (quantization style \
+                 {style})"
+            ));
+        }
+        _ => return corrupt(format!("quantization style {style}")),
+    };
+    if style != 1 && Vec::<(u8, u16)>::is_empty(&steps) {
+        return corrupt("QCD or QCC states no step");
+    }
+    Ok(Quant {
+        style,
+        guard,
+        steps,
+    })
+}
+
+fn parse_poc(seg: &[u8], count: usize) -> Result<Vec<Poc>> {
+    let wide = count > 256;
+    let entry = if wide { 9 } else { 7 };
+    let mut out = Vec::new();
+    for e in seg.chunks_exact(entry) {
+        let (cs, at) = if wide {
+            (u16::from_be_bytes([e[1], e[2]]), 3)
+        } else {
+            (u16::from(e[1]), 2)
+        };
+        let lye = u16::from_be_bytes([e[at], e[at + 1]]);
+        let re = e[at + 2];
+        let mut ce = if wide {
+            u16::from_be_bytes([e[at + 3], e[at + 4]])
+        } else {
+            u16::from(e[at + 3])
+        };
+        if ce == 0 {
+            ce = 256;
+        }
+        let order = e[entry - 1];
+        if order > 4 {
+            return corrupt(format!("progression order {order} in POC"));
+        }
+        out.push(Poc {
+            rs: e[0],
+            cs,
+            lye,
+            re,
+            ce,
+            order,
+        });
+    }
+    if out.is_empty() {
+        return corrupt("POC states no progression");
+    }
+    Ok(out)
+}
+
+/// An MCT marker segment: its index, its array type (0 dependency, 1 decorrelation, 2
+/// offset) and its elements as single precision. One segment to an array.
+fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f32>)> {
+    if be16(seg, 0)? != 0 {
+        return unsupported("an MCT array over several marker segments");
+    }
+    let imct = be16(seg, 2)?;
+    if be16(seg, 4)? != 0 {
+        return unsupported("an MCT array over several marker segments");
+    }
+    let (index, kind, element) = (
+        (imct & 0xff) as u8,
+        ((imct >> 8) & 3) as u8,
+        (imct >> 10) & 3,
+    );
+    let data = &seg[6..];
+    let values = match element {
+        0 => data
+            .chunks_exact(2)
+            .map(|b| f32::from(i16::from_be_bytes([b[0], b[1]])))
+            .collect(),
+        1 => data
+            .chunks_exact(4)
+            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32)
+            .collect(),
+        2 => data
+            .chunks_exact(4)
+            .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+            .collect(),
+        _ => data
+            .chunks_exact(8)
+            .map(|b| f64::from_be_bytes(b.try_into().expect("eight bytes")) as f32)
+            .collect(),
+    };
+    Ok((index, kind, values))
+}
+
+/// An MCC marker segment: its index and its collections, each (kind, inputs, outputs, matrix
+/// index, offset index, reversible).
+#[allow(clippy::type_complexity)]
+fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<(u8, Vec<usize>, Vec<usize>, u8, u8, bool)>)> {
+    if be16(seg, 0)? != 0 || be16(seg, 3)? != 0 {
+        return unsupported("an MCC stage over several marker segments");
+    }
+    let index = byte(seg, 2)?;
+    let count = be16(seg, 5)?;
+    let mut at = 7;
+    let mut out = Vec::new();
+    let list = |at: &mut usize| -> Result<Vec<usize>> {
+        let n = be16(seg, *at)?;
+        *at += 2;
+        let wide = n & 0x8000 != 0;
+        (0..n & 0x7fff)
+            .map(|_| {
+                let v = if wide {
+                    usize::from(be16(seg, *at)?)
+                } else {
+                    usize::from(byte(seg, *at)?)
+                };
+                *at += if wide { 2 } else { 1 };
+                Ok(v)
+            })
+            .collect()
+    };
+    for _ in 0..count {
+        let kind = byte(seg, at)?;
+        at += 1;
+        let inputs = list(&mut at)?;
+        let outputs = list(&mut at)?;
+        let t = (u32::from(byte(seg, at)?) << 16)
+            | (u32::from(byte(seg, at + 1)?) << 8)
+            | u32::from(byte(seg, at + 2)?);
+        at += 3;
+        out.push((
+            kind,
+            inputs,
+            outputs,
+            (t & 0xff) as u8,
+            ((t >> 8) & 0xff) as u8,
+            (t >> 16) & 1 != 0,
+        ));
+    }
+    Ok((index, out))
+}
+
+/// Read the main header and walk the tile-parts.
+pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
+    let total = source.len();
+    let head = read_at(&*source, 0, 2)?;
+    if u16::from_be_bytes([head[0], head[1]]) != SOC {
+        return corrupt("the codestream does not begin with SOC");
+    }
+    let mut at = 2_u64;
+    let mut header = None;
+    let mut cod = None;
+    let mut qcd = None;
+    let mut coc = Vec::new();
+    let mut qcc = Vec::new();
+    let mut roi = Vec::new();
+    let mut poc = Vec::new();
+    let mut ppm: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut arrays: Vec<(u8, u8, Vec<f32>)> = Vec::new();
+    let mut tables = Tables::default();
+    let mut cod_seg: Option<Vec<u8>> = None;
+    let mut coc_segs: Vec<Vec<u8>> = Vec::new();
+    #[allow(clippy::type_complexity)]
+    let mut stages: Vec<(u8, Vec<(u8, Vec<usize>, Vec<usize>, u8, u8, bool)>)> = Vec::new();
+    let mut stage_order: Option<Vec<u8>> = None;
+    let mut depths: Option<Vec<u8>> = None;
+    let mut nlt_segs: Vec<(u16, u8, Nlt)> = Vec::new();
+    loop {
+        let m = read_at(&*source, at, 4)?;
+        let marker = u16::from_be_bytes([m[0], m[1]]);
+        if marker == SOT {
+            break;
+        }
+        if marker >> 8 != 0xff {
+            return corrupt(format!("no marker at byte {at} of the main header"));
+        }
+        if (0xff30..=0xff3f).contains(&marker) {
+            // Reserved markers with no parameters (A.1.3), skipped.
+            at += 2;
+            continue;
+        }
+        let len = u64::from(u16::from_be_bytes([m[2], m[3]]));
+        if len < 2 {
+            return corrupt("a marker segment shorter than its length field");
+        }
+        let seg = read_at(&*source, at + 4, (len - 2) as usize)?;
+        let count = header.as_ref().map_or(0, |h: &Header| h.components.len());
+        match marker {
+            SIZ => {
+                let h = parse_siz(&seg)?;
+                coc = vec![None; h.components.len()];
+                qcc = vec![None; h.components.len()];
+                roi = vec![0; h.components.len()];
+                header = Some(h);
+            }
+            _ if header.is_none() => return corrupt("SIZ does not follow SOC"),
+            // Parsed once the header's DFS and ATK segments are known.
+            COD => cod_seg = Some(seg),
+            COC => coc_segs.push(seg),
+            DFS => tables.dfs.push(parse_dfs(&seg)?),
+            ATK => tables.atk.push(parse_atk(&seg)?),
+            QCD => qcd = Some(parse_quant(&seg, 0)?),
+            QCC => {
+                let (c, next) = component_index(&seg, 0, count)?;
+                let q = parse_quant(&seg, next)?;
+                *qcc.get_mut(c)
+                    .ok_or_else(|| Error::Corrupt("QCC names no component".into()))? = Some(q);
+            }
+            RGN => {
+                let (c, next) = component_index(&seg, 0, count)?;
+                check_srgn(byte(&seg, next)?)?;
+                *roi.get_mut(c)
+                    .ok_or_else(|| Error::Corrupt("RGN names no component".into()))? =
+                    byte(&seg, next + 1)?;
+            }
+            POC => poc = parse_poc(&seg, count)?,
+            PPM => ppm.push((byte(&seg, 0)?, seg[1..].to_vec())),
+            MCT => arrays.push(parse_mct(&seg)?),
+            MCC => stages.push(parse_mcc(&seg)?),
+            MCO => {
+                let n = usize::from(byte(&seg, 0)?);
+                stage_order = Some(
+                    (0..n)
+                        .map(|k| byte(&seg, 1 + k))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+            }
+            CBD => {
+                let n = be16(&seg, 0)?;
+                let one = n & 0x8000 != 0;
+                let n = usize::from(n & 0x7fff);
+                let bytes = if one { 1 } else { n };
+                depths = Some(
+                    (0..bytes)
+                        .map(|k| byte(&seg, 2 + k))
+                        .collect::<Result<Vec<_>>>()?,
+                );
+                if one {
+                    depths = depths.map(|d| vec![d[0]; n]);
+                }
+            }
+            CAP | TLM | PLM | CRG | COM => {}
+            NLT => nlt_segs.push(parse_nlt(&seg)?),
+            _ => return refuse_marker(marker, "the main header"),
+        }
+        at += 2 + len;
+    }
+    let mut header = header.ok_or_else(|| Error::Corrupt("no SIZ".into()))?;
+    if let Some(seg) = cod_seg {
+        cod = Some(parse_cod(&seg, &tables)?);
+    }
+    for seg in coc_segs {
+        let count = header.components.len();
+        let (c, next) = component_index(&seg, 0, count)?;
+        let scoc = check_scoc(byte(&seg, next)?)?;
+        let s = parse_style(&seg, next + 1, scoc, &tables)?;
+        *coc.get_mut(c)
+            .ok_or_else(|| Error::Corrupt("COC names no component".into()))? = Some(s);
+    }
+    let (global, style) = cod.ok_or_else(|| Error::Corrupt("the main header has no COD".into()))?;
+    // The component bit depths CBD states are the output's, after the transform.
+    if let Some(d) = depths {
+        if d.len() != header.components.len() {
+            return corrupt("CBD states another number of components than SIZ");
+        }
+        for (c, b) in header.components.iter_mut().zip(d) {
+            c.precision = u32::from(b & 0x7f) + 1;
+            c.signed = b & 0x80 != 0;
+        }
+    }
+    let nlt = resolve_nlt(&nlt_segs, &header.components)?;
+    let array_mct = match stage_order {
+        None => None,
+        Some(order) => {
+            let n = header.components.len();
+            let array = |i: u8, kind: u8| -> Result<Option<Vec<f32>>> {
+                if i == 0 {
+                    return Ok(None);
+                }
+                arrays
+                    .iter()
+                    .find(|a| a.0 == i && a.1 == kind)
+                    .map(|a| Some(a.2.clone()))
+                    .ok_or_else(|| {
+                        Error::Corrupt(format!("MCC names MCT array {i}, which is not given"))
+                    })
+            };
+            let mut out = Vec::new();
+            for i in order {
+                let (_, collections) = stages.iter().find(|s| s.0 == i).ok_or_else(|| {
+                    Error::Corrupt(format!("MCO names MCC stage {i}, which is not given"))
+                })?;
+                for (kind, inputs, outputs, m, o, reversible) in collections {
+                    if *kind != 1 {
+                        return unsupported(format!(
+                            "a multiple component transform of kind {kind} (dependency or wavelet)"
+                        ));
+                    }
+                    if *reversible {
+                        return unsupported(
+                            "a reversible array-based multiple component transform",
+                        );
+                    }
+                    if inputs.iter().chain(outputs).any(|&c| c >= n) {
+                        return corrupt("MCC names a component SIZ does not state");
+                    }
+                    let matrix = array(*m, 1)?;
+                    if matrix
+                        .as_ref()
+                        .is_some_and(|m| m.len() != inputs.len() * outputs.len())
+                        || (matrix.is_none() && inputs.len() != outputs.len())
+                    {
+                        return corrupt("an MCT matrix of another size than its components");
+                    }
+                    let offsets = array(*o, 2)?;
+                    if offsets.as_ref().is_some_and(|v| v.len() < outputs.len()) {
+                        return corrupt("MCT offsets fewer than the outputs");
+                    }
+                    out.push(Collection {
+                        inputs: inputs.clone(),
+                        outputs: outputs.clone(),
+                        matrix,
+                        offsets,
+                    });
+                }
+            }
+            Some(out)
+        }
+    };
+    if global.array_mct && array_mct.is_none() {
+        return corrupt("COD asks for an array-based transform with no MCO");
+    }
+    let main_end = at;
+    let qcd = qcd.ok_or_else(|| Error::Corrupt("the main header has no QCD".into()))?;
+    if global.mct && header.components.len() < 3 {
+        return corrupt("COD asks for a colour transform with fewer than three components");
+    }
+
+    // The tile-parts, by their SOT markers alone.
+    let mut tile_parts = Vec::new();
+    while at + 2 <= total {
+        let m = read_at(&*source, at, 2)?;
+        let marker = u16::from_be_bytes([m[0], m[1]]);
+        if marker == EOC {
+            break;
+        }
+        if marker != SOT {
+            return corrupt(format!(
+                "no SOT at byte {at}, where a tile-part should begin"
+            ));
+        }
+        let s = read_at(&*source, at, 12)?;
+        let tile = u32::from(u16::from_be_bytes([s[4], s[5]]));
+        let psot = u64::from(u32::from_be_bytes([s[6], s[7], s[8], s[9]]));
+        if tile >= header.tile_count() {
+            return corrupt(format!("tile {tile} beyond the tile grid"));
+        }
+        let len = if psot == 0 {
+            // The last tile-part runs to EOC, or to the end.
+            let end = if total >= at + 14 && read_at(&*source, total - 2, 2)? == [0xff, 0xd9] {
+                total - 2
+            } else {
+                total
+            };
+            end - at
+        } else {
+            psot
+        };
+        if len < 14 {
+            return corrupt(format!("tile-part at byte {at} is shorter than its header"));
+        }
+        // A tile-part longer than what is left is read as the last, to the end, as OpenJPEG
+        // reads it; packets past the end are then absent.
+        let (len, last) = if at + len > total {
+            (total - at, true)
+        } else {
+            (len, false)
+        };
+        tile_parts.push(TilePartPlace {
+            tile,
+            offset: at,
+            len,
+        });
+        at += len;
+        if psot == 0 || last {
+            break;
+        }
+    }
+
+    // PPM's runs: its segments in Zppm order, then one run (Nppm and its bytes) for each
+    // tile-part in codestream order.
+    let ppm = if ppm.is_empty() {
+        None
+    } else {
+        ppm.sort_by_key(|(z, _)| *z);
+        let all: Vec<u8> = ppm.into_iter().flat_map(|(_, b)| b).collect();
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < all.len() {
+            let n = be32(&all, i)? as usize;
+            let run = all
+                .get(i + 4..i + 4 + n)
+                .ok_or_else(|| Error::Corrupt("PPM's packed headers are cut short".into()))?;
+            runs.push(run.to_vec());
+            i += 4 + n;
+        }
+        if runs.len() < tile_parts.len() {
+            return corrupt("PPM holds fewer runs than there are tile-parts");
+        }
+        Some(runs)
+    };
+
+    Ok(Codestream {
+        header,
+        main: MainParams {
+            global,
+            style,
+            coc,
+            qcd,
+            qcc,
+            roi,
+            poc,
+            ppm,
+            array_mct,
+            tables,
+            nlt,
+        },
+        tile_parts,
+        main_end,
+        source,
+    })
+}
+
+/// Tile `tile`'s parameters and bytes, from its tile-parts.
+pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> {
+    let main = &cs.main;
+    let count = cs.header.components.len();
+    let mut global = main.global;
+    let mut tile_cod: Option<Style> = None;
+    let mut tile_coc: Vec<Option<Style>> = vec![None; count];
+    let mut tile_qcd: Option<Quant> = None;
+    let mut tile_qcc: Vec<Option<Quant>> = vec![None; count];
+    let mut roi = main.roi.clone();
+    let mut poc: Option<Vec<Poc>> = None;
+    let mut ppt: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut packed_ppm: Option<Vec<u8>> = None;
+    let mut data = Vec::new();
+    let mut parts = 0;
+    for (index, place) in cs.tile_parts.iter().enumerate() {
+        if place.tile != tile {
+            continue;
+        }
+        let bytes = read_at(&*cs.source, place.offset, place.len as usize)?;
+        let first = parts == 0;
+        parts += 1;
+        let mut at = 12;
+        loop {
+            let marker = be16(&bytes, at)?;
+            if marker == SOD {
+                at += 2;
+                break;
+            }
+            if (0xff30..=0xff3f).contains(&marker) {
+                at += 2;
+                continue;
+            }
+            let len = usize::from(be16(&bytes, at + 2)?);
+            if len < 2 {
+                return corrupt("a marker segment shorter than its length field");
+            }
+            let seg = bytes.get(at + 4..at + 2 + len).ok_or_else(|| {
+                Error::Corrupt("a tile-part header runs past its tile-part".into())
+            })?;
+            match marker {
+                COD | COC | QCD | QCC | RGN if !first => {
+                    return corrupt("coding parameters in a tile's later tile-part");
+                }
+                COD => {
+                    let (g, s) = parse_cod(seg, &main.tables)?;
+                    global = g;
+                    tile_cod = Some(s);
+                    // A tile's COD outranks the main header's COC.
+                }
+                COC => {
+                    let (c, next) = component_index(seg, 0, count)?;
+                    let scoc = check_scoc(byte(seg, next)?)?;
+                    let s = parse_style(seg, next + 1, scoc, &main.tables)?;
+                    *tile_coc
+                        .get_mut(c)
+                        .ok_or_else(|| Error::Corrupt("COC names no component".into()))? = Some(s);
+                }
+                QCD => tile_qcd = Some(parse_quant(seg, 0)?),
+                QCC => {
+                    let (c, next) = component_index(seg, 0, count)?;
+                    let q = parse_quant(seg, next)?;
+                    *tile_qcc
+                        .get_mut(c)
+                        .ok_or_else(|| Error::Corrupt("QCC names no component".into()))? = Some(q);
+                }
+                RGN => {
+                    let (c, next) = component_index(seg, 0, count)?;
+                    check_srgn(byte(seg, next)?)?;
+                    *roi.get_mut(c)
+                        .ok_or_else(|| Error::Corrupt("RGN names no component".into()))? =
+                        byte(seg, next + 1)?;
+                }
+                POC => poc
+                    .get_or_insert_with(Vec::new)
+                    .extend(parse_poc(seg, count)?),
+                PPT => ppt.push((byte(seg, 0)?, seg[1..].to_vec())),
+                PLT | COM => {}
+                NLT => return unsupported("Part 2's NLT in a tile-part header"),
+                _ => return refuse_marker(marker, "a tile-part header"),
+            }
+            at += 2 + len;
+        }
+        if let Some(runs) = &main.ppm {
+            packed_ppm
+                .get_or_insert_with(Vec::new)
+                .extend_from_slice(&runs[index]);
+        }
+        data.extend_from_slice(&bytes[at..]);
+    }
+    if parts == 0 {
+        return Err(Error::Request(format!("tile {tile} has no tile-part")));
+    }
+    if global.mct && count < 3 {
+        return corrupt("COD asks for a colour transform with fewer than three components");
+    }
+    let styles = (0..count)
+        .map(|c| {
+            tile_coc[c]
+                .clone()
+                .or_else(|| tile_cod.clone())
+                .or_else(|| main.coc[c].clone())
+                .unwrap_or_else(|| main.style.clone())
+        })
+        .collect();
+    let quants = (0..count)
+        .map(|c| {
+            tile_qcc[c]
+                .clone()
+                .or_else(|| tile_qcd.clone())
+                .or_else(|| main.qcc[c].clone())
+                .unwrap_or_else(|| main.qcd.clone())
+        })
+        .collect();
+    let headers = if !ppt.is_empty() {
+        if packed_ppm.is_some() {
+            return corrupt("both PPM and PPT");
+        }
+        ppt.sort_by_key(|(z, _)| *z);
+        Some(ppt.into_iter().flat_map(|(_, b)| b).collect())
+    } else {
+        packed_ppm
+    };
+    Ok(TileParams {
+        global,
+        styles,
+        quants,
+        roi,
+        poc: poc.unwrap_or_else(|| main.poc.clone()),
+        headers,
+        data,
+    })
+}

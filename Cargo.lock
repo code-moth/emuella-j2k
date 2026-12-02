@@ -276,6 +276,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "emuella-j2k-engine"
+version = "0.1.0"
+dependencies = [
+ "emuella-j2k-ht",
+ "emuella-j2k-tier1",
+]
+
+[[package]]
 name = "emuella-j2k-ht"
 version = "0.1.0"
 dependencies = [
