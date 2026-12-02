@@ -1023,17 +1023,18 @@ pub fn recommended_decode_backend(
 
 /// Return the measured irreversible production backend recommendation.
 ///
-/// Operational 9/7 products show the dense packed state winning through 2.5
-/// coefficients per coded byte. Reversible dispatch retains its narrower
-/// corpus-qualified threshold because sparse reversible qualification samples do not share
-/// that win consistently.
+/// The dense packed state wins on 9/7 blocks up to 32 coefficients per coded
+/// byte, as on reversible ones: measured by `decode_timing` on 2048 x 2048 9/7
+/// codestreams OpenJPEG wrote at full rate and at 10:1, 40:1 and 100:1, it was
+/// faster than the checked backend or level at every rate (10:1 by a quarter),
+/// where the earlier threshold of 2.5 sent most 9/7 blocks to the checked one.
 #[doc(hidden)]
 pub fn recommended_irreversible_decode_backend(
     segment_len: usize,
     spec: CodeBlockDecodeSpec,
 ) -> Tier1DecodeBackend {
     if usize::from(spec.dimensions.width()) <= 64
-        && spec.dimensions.coefficient_count().saturating_mul(2) <= segment_len.saturating_mul(5)
+        && spec.dimensions.coefficient_count() <= segment_len.saturating_mul(32)
     {
         Tier1DecodeBackend::PackedDense
     } else {

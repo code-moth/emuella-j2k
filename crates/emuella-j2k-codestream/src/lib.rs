@@ -1106,6 +1106,7 @@ struct HtCodestreamPart15SideInputFillProgress {
     remaining: ht::HtVlcLinePairCleanupSideInputCounts,
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 impl<'a> HtCodestreamCodeBlockInput<'a> {
     fn decode_request(self) -> ht::HtCodeBlockDecodeRequest<'a> {
         if self.coding_passes > 1 {
@@ -31693,6 +31694,7 @@ enum ExplicitPrecinctPermission {
     HtRoiWindow,
     HtReducedRoi,
     HtHighComponent,
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
     HtTileWindow,
 }
 
@@ -31726,6 +31728,7 @@ struct PacketOrganisationConfig {
     validator_granted_effective_maxshift: Option<BoundedTileMaxshift>,
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 impl PacketOrganisationConfig {
     const DEFAULT: Self = Self::for_component_profile(ComponentPacketProfile::Default);
     const HT_TILE_WINDOW: Self = Self {
@@ -44129,6 +44132,7 @@ fn htj2k_reduced_component_output_geometry(
     Ok((retained_resolution, output_width, output_height, plane_len))
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 fn checked_pow2_u32(exponent: u8) -> Result<u32> {
     1_u32
         .checked_shl(u32::from(exponent))
@@ -44719,7 +44723,9 @@ fn reconstruct_irreversible_component_planes(
         } else {
             contribution.coding_segments.as_slice()
         };
-        tier1::decode_irreversible_code_block_segments_with_scratch(
+        // The measured backend for the block, as the reversible planes and the other
+        // irreversible routes take it.
+        tier1::decode_irreversible_code_block_segments_with_adaptive_scratch_outcome(
             segment,
             coding_segments,
             decode_spec,
@@ -47411,7 +47417,26 @@ mod parallel_decode_tests {
 
     #[test]
     fn parallel_decode_plan_requires_multiple_workers_for_dispatch() {
-        let input = &[];
+        // Four 256 x 256 tiles: past both the tile count and the coefficients a tile must
+        // hold before tiles are decoded in parallel.
+        let (width, height) = (512_u32, 512_u32);
+        let samples = (0..width * height)
+            .map(|i| ((i % width) * 3 + (i / width) * 5) as u8)
+            .collect::<Vec<_>>();
+        let encoded = encode_grayscale_u8_two_decomp_multitile(
+            GrayscaleU8Encode {
+                width,
+                height,
+                samples: &samples,
+                stride_bytes: width as usize,
+            },
+            TileSize {
+                width: 256,
+                height: 256,
+            },
+        )
+        .unwrap();
+        let input = encoded.as_slice();
 
         for (worker_count, expected_axis) in [
             (1, DecodeParallelAxis::Scalar),
@@ -50826,7 +50851,9 @@ fn forced_full_synthesis_backends_are_exact_reusable_and_memory_bounded() {
         capacities
     );
 
-    let irreversible_input = &[];
+    // A single-component 9-7 codestream from an independent encoder (OpenJPEG), written by
+    // `tests/data/make_fixtures.py`.
+    let irreversible_input = include_bytes!("../tests/data/irreversible_gray8.j2k");
     let irreversible = prepare_part1_component_decode(
         irreversible_input,
         Part1ComponentDecodeRequest {
@@ -51745,6 +51772,7 @@ fn classify_htj2k_lossless_profile_markers(
     classify_htj2k_profile_markers(codestream, false, false)
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 fn classify_htj2k_reduced_component_profile_markers(
     codestream: &Codestream,
 ) -> core::result::Result<(), Htj2kLosslessProfileDiagnostic> {
@@ -52791,6 +52819,7 @@ fn ht_decode_input_from_codestream<'a>(
     Some(ht_decode_input(input, candidate, active_dimensions))
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 fn ht_code_block_input_from_decode_input<'a>(
     decode_input: HtCodestreamDecodeInput<'a>,
 ) -> Result<Option<HtCodestreamCodeBlockInput<'a>>> {
@@ -52903,6 +52932,7 @@ fn ht_reversible_code_block_transfer_for_contribution(
     })
 }
 
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 fn ht_cleanup_pass_segment_layout_error(_error: ht::HtLayoutError) -> CodestreamError {
     unsupported(
         None,

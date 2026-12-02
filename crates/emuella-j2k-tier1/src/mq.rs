@@ -144,6 +144,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline(always)]
     pub(super) fn read_bit(&mut self, context: &mut Context) -> u32 {
         let estimate = PROBABILITY_ESTIMATES[usize::from(context.state)];
         self.interval -= estimate.qe;
@@ -162,15 +163,18 @@ impl<'a> Decoder<'a> {
         decision
     }
 
+    #[inline(always)]
     pub(super) fn read_bit_value(&mut self, mut context: Context) -> (u32, Context) {
         let decision = self.read_bit(&mut context);
         (decision, context)
     }
 
+    #[inline(always)]
     pub(super) fn read_packed_bit(&mut self, context: &mut Context) -> u32 {
         self.read_bit(context)
     }
 
+    #[inline(always)]
     pub(super) fn read_packed_bit_value(&mut self, context: Context) -> (u32, Context) {
         self.read_bit_value(context)
     }
@@ -189,6 +193,7 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn exchange_on_mps_path(
         &mut self,
         context: &mut Context,
@@ -207,6 +212,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline(always)]
     fn exchange_on_lps_path(
         &mut self,
         context: &mut Context,
@@ -227,6 +233,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline(always)]
     fn renormalize(&mut self) {
         while self.interval & 0x8000 == 0 {
             if self.bits_available == 0 {
@@ -238,6 +245,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    #[inline(never)]
     fn byte_in(&mut self) {
         let current = self.byte_at(self.cursor);
         let next = self.byte_at(self.cursor.saturating_add(1));
