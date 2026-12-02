@@ -1,0 +1,65 @@
+# Changelog
+
+All notable changes to this repository. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/) (pre-1.0: minor versions may break APIs). Numbers in
+brackets are pull requests in the original development repository, which is not public.
+
+## [Unreleased]
+
+### Added
+- Documentation suite under `docs/`: overview, getting started, manuals (CLI, Rust, C, Python,
+  JavaScript, JPIP, encoding, colour, containers, limits and errors), reference (architecture,
+  standards, verification, performance, FAQ), release notes, and this changelog.
+
+## [0.1.0] — not yet tagged
+
+The first release. Detailed notes: [`docs/release-notes/0.1.0.md`](docs/release-notes/0.1.0.md).
+
+### Added
+- `emuella-j2k-engine`: a general decoder for every Part 1 and HTJ2K codestream, and an encoder,
+  replacing an earlier external decoder dependency [#3].
+- Encoder: quality layers by bits per pixel [#4] and by PSNR [#25]; HT blocks cut by depth in
+  layers with rates [#11]; POC [#24]; ROI by max-shift [#23], with the bypass style [#28]; PPM and
+  PPT [#26]; JP2/JPH ICC profile, resolutions, XML and UUID boxes [#27]; channel definitions and
+  alpha in JP2, JPH and JPX [#46].
+- HTMIX decoded and written [#7].
+- Part 2: DFS, ATK and array-based component transforms [#8]; NLT binary complement, and named
+  refusals of the other extensions [#47].
+- JP2 palettes and channel definitions applied (`apply_jp2`) [#12].
+- Motion JPEG 2000 reading [#31] and writing [#32]; tracks, fields, copied audio and edit lists
+  [#52], in the CLI, C, Python and wasm [#53].
+- JPX codestream reading [#33] and writing [#34]; compositing layers, registration, opacity,
+  composition and animation [#42].
+- ICC colour engine (`engine::icc`) [#40]; black-point compensation [#48]; the facade renders
+  ICC-coloured JP2 files through it [#51].
+- The facade renders palettes and sYCC with channel definitions through the engine [#39].
+- Conformance suite (T.803, OpenJPH HTJ2K set) and fetch script [#35].
+- `emuella-j2k` command-line tool [#36]; `serve` and `fetch` over JPIP [#50].
+- C API: `emuella-j2k-capi` with `emuella_j2k.h` [#37].
+- Python bindings (PyO3, maturin, abi3) [#38].
+- WebAssembly bindings and demo page [#43].
+- JPIP: `emuella-j2k-jpip` server and client [#49], brought into line with T.808 (12/2022) [#55].
+- Fuzz targets [#13], extended to newer encoder options [#29] and JPIP.
+- Release workflow: wheels, C library and CLI packages for Linux and Windows [#41, #44].
+- Reviewer checklist of unverified points [#54].
+
+### Changed
+- `general` on by default; the engine ahead of the routes for 9-7 codestreams [#6] and for whole
+  Part 1 images, reversible too [#17].
+- The engine on every core under the `parallel` feature [#16].
+- Faster decoding: the engine's own Part 1 block decoder and lifting over lanes [#5]; stripe-column
+  flags [#9]; Part 1 passes, 9-7 lanes, HT cleanup [#15]; significance pass from row masks [#18];
+  HT cleanup by whole quad rows [#20]. 9-7 decoding 16–37% faster on the routes [#1].
+- Faster encoding, better spread over threads [#10].
+- The earlier external decoder dependency followed its main branch [#2], then was removed [#3].
+
+### Fixed
+- 9-7 encodes of tiles whose origin is not a multiple of 2^levels: a lone odd sample is doubled
+  [#30].
+- Part 1 encoder truncation points far enough for the decoder [#22].
+- Out-of-memory on hostile codestreams: fallible allocation and capped precinct records [#13].
+- Upstream fixes `857055c`..`dfb2de5`, with the caller's decode limits kept [#14].
+- Tests and builds for `general`, `no_std` and missing fixtures [#1].
+
+[Unreleased]: https://github.com/code-moth/emuella-j2k/compare/dfb2de5...HEAD

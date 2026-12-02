@@ -1,0 +1,124 @@
+# Python guide
+
+The `emuella_j2k` package wraps the engine for Python with numpy arrays. One abi3 wheel serves
+CPython 3.10 and later. The GIL is released while the codec works, so threads decode in parallel.
+The full function reference is [`python/README.md`](../../python/README.md); this page is the
+task-oriented companion.
+
+## Installing
+
+From a release's wheel (Linux manylinux2014 or Windows):
+
+```sh
+pip install emuella_j2k-0.1.0-cp310-abi3-<platform>.whl
+```
+
+From source:
+
+```sh
+cd python
+pip install maturin numpy
+maturin develop --release      # into the active virtual environment
+```
+
+## Decoding
+
+```python
+import emuella_j2k as j2k
+
+img = j2k.decode("photo.jp2")                      # path, bytes, bytearray, memoryview or ndarray
+img.shape, img.dtype                               # (1944, 2592, 3) uint8
+
+thumb = j2k.decode("photo.jp2", reduce=3)          # 1/8 size
+crop  = j2k.decode("photo.jp2", area=(1000, 500, 1512, 1012))   # x0, y0, x1, y1
+fast  = j2k.decode("photo.jp2", reduce=2, layers=1)              # quick preview
+y_only = j2k.decode("video.j2k", components=[0])
+```
+
+The result's dtype is the smallest of uint8, uint16, int16 and int32 that holds every
+component. One component gives `(h, w)`, several `(h, w, c)`. **Components of different sizes**
+(4:2:0 chroma, say) come back as a list of 2-D arrays.
+
+A JP2 file's palette and channel definitions are applied (`apply_jp2=True`); sYCC and ICC
+colour are **not** converted by the Python binding. Use the command (`emuella-j2k decode`) or the
+Rust API where you need sRGB from an ICC-coloured file.
+
+### Safety on untrusted files
+
+```python
+try:
+    img = j2k.decode(data, max_samples=50_000_000, threads=2)
+except j2k.LimitError:
+    ...                 # too big for this service
+except j2k.UnsupportedError as e:
+    ...                 # valid JPEG 2000 using an unimplemented feature
+except j2k.CorruptError:
+    ...                 # broken data (TruncatedError is a CorruptError)
+```
+
+`RequestError` means the request did not fit the file (an area outside the image, a frame it
+lacks). All four derive from `J2kError`.
+
+### Inspecting
+
+```python
+meta = j2k.info("photo.jp2")
+meta["width"], meta["height"], meta["levels"], meta["layers"], meta["progression"]
+meta["ht"], meta["reversible"], meta["jp2"] and meta["jp2"]["color_space"]
+```
+
+## Encoding
+
+```python
+import math, numpy as np
+rgb = np.asarray(pil_image)                               # (h, w, 3) uint8
+
+j2k.encode(rgb)                                           # lossless Part 1 codestream
+j2k.encode(rgb, format="jp2")                             # lossless JP2
+j2k.encode(rgb, format="jph")                             # lossless HTJ2K (JPH)
+j2k.encode(rgb, format="jp2", lossless=False, rates=[0.25, 1, 4])        # 9-7, three layers
+j2k.encode(rgb, format="jp2", rates=[0.5, 2, math.inf])  # lossless, with lossy preview layers
+j2k.encode(rgb, format="jph", lossless=False, psnr=[38, 44])              # layers by PSNR
+j2k.encode(rgb, format="jp2", tiles=(512, 512), progression="RPCL", tlm=True)
+j2k.encode(rgba, format="jp2", alpha="premultiplied")
+j2k.encode(depth16, precision=12)                         # uint16 holding 12-bit data
+j2k.encode([y, cb, cr], subsampling=[(1, 1), (2, 2), (2, 2)], mct=False)  # 4:2:0
+```
+
+Arrays may be uint8, uint16, uint32, int8, int16 or int32. The output does not depend on
+`threads`.
+
+## Motion JPEG 2000 and JPX
+
+```python
+movie = j2k.mj2_frames(open("clip.mj2", "rb").read())
+movie["width"], movie["height"], len(movie["frames"]), movie["timescale"]
+frame10 = j2k.decode("clip.mj2", frame=10)                # interlaced frames come back woven
+
+frames = [j2k.encode(f, ht=True) for f in video_frames]
+data = j2k.mj2_write(frames, timescale=30000, frame_duration=1001)
+
+streams = j2k.jpx_codestreams(open("pages.jpx", "rb").read())
+page2 = j2k.decode("pages.jpx", codestream=1)
+data = j2k.jpx_write([j2k.encode(p) for p in pages], fragment_size=1 << 16)
+```
+
+`mj2_tracks` lists every track; `mj2_track_samples` reads a track's samples as stored;
+`mj2_write(..., audio=[...])` copies audio tracks from other ISO media files.
+
+## Working with Pillow and friends
+
+```python
+from PIL import Image
+Image.fromarray(j2k.decode("photo.jp2")).save("photo.png")
+data = j2k.encode(np.asarray(Image.open("photo.png")), format="jph")
+```
+
+The test suite uses Pillow's OpenJPEG plugin as a black-box reference: Pillow reads what this
+package writes, and this package reads what Pillow writes, sample for sample.
+
+## Tests
+
+```sh
+cd python && maturin develop --release && pytest
+```

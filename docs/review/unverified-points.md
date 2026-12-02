@@ -1,0 +1,121 @@
+# Points to check against the standards' texts
+
+Parts of this repository were written while the standards' texts could not be downloaded
+(ITU and ISO sites were blocked from the machine doing the work). Each point below was written
+from memory, from drafts or previews, or by matching another implementation's outputs as a
+black box. Each needs a person with the text to confirm or correct it. Where the code was
+unsure, it refuses an input (`Unsupported`) rather than guess, so most errors here would show
+as refusals or wrong metadata, not wrong pixels — except where noted.
+
+Mark each item ✓ (confirmed), ✗ (wrong: open an issue) or ? (not found in the text).
+
+## ITU-T T.803 | ISO/IEC 15444-4 (conformance) — `crates/emuella-j2k/tests/conformance.rs`
+
+- [ ] The PAE/MSE tolerances per codestream and per component, Tables C.1, C.4, C.6, C.7 and
+      G.1 (2024 edition), as transcribed into the test. Read through a web reader; checked
+      twice, never against the PDF.
+- [ ] Class 0 references compared as the top-left window of component 0 before the inverse
+      colour transform, at the reference's bit depth (the test's reading of what class 0 means).
+
+## ITU-T T.801 | ISO/IEC 15444-2 (Part 2) — engine `markers.rs`, `encode.rs`, `tile.rs`
+
+- [ ] **Rsiz capability bits** for arbitrary decomposition and arbitrary wavelet kernels: the
+      encoder writes 0x0080 and 0x0020; the 2000 committee draft puts decomposition at 0x0020
+      and kernels at 0x0040. (Table A.2.) **Could make files we write mis-declared.**
+- [ ] NLT marker segment layout (Lnlt, Cnlt, BDnlt, Tnlt), and Cnlt = 65535 meaning "all
+      components" (from the committee draft).
+- [ ] NLT type 3 (binary complement) formula `min(-2^(b-1) - z - 1, -1)` (from the Amd 3:2015
+      sample pages). **Affects samples.**
+- [ ] Quantization style numbers 3–10 (variable scalar, trellis-coded) used only to name
+      refusals.
+- [ ] QPD/QPC marker codes 0xFF5A/0xFF5B (from memory; only error messages depend on them).
+- [ ] COD/COC Scod bits 3–7 and Scoc bits 1–7 as SSO / code-block anchor flags (now refused
+      when set).
+- [ ] Not implemented for want of the text: DCO (Annex B), variable scalar and TCQ
+      quantization (C, D), visual masking (E), ADS (F), NLT gamma and table types (K), ROI
+      shapes (L), dependency and wavelet component transforms (J). Kakadu writes ADS and
+      dependency/wavelet MCT in practice, so these matter most.
+
+## T.801 Annex M (JPX) — engine `jpx.rs`, `compose.rs`
+
+- [ ] `opct` box: OTyp values 0/1/2, NCH and chroma-key value sizes. **Affects compositing.**
+- [ ] `creg` box: XS, YS, then per codestream CDN, XR, YR, XO, YO, and their sizes.
+      **Affects compositing.**
+- [ ] `inst` box: ITYP bits; LIFE's persistence flag as bit 31; LIFE 0x7FFFFFFF meaning
+      forever; REPT 65535 meaning repeat forever; NEXT-USE semantics. `copt` LOOP 255 =
+      forever.
+- [ ] Reader requirements standard feature numbers (Table M.14) — taken from Kakadu's public
+      API documentation: 8–11 opacity, 17–33 compositing/animation/scaling, 45–61 colour spaces.
+- [ ] Choices the text may settle: layer size as the codestreams' intersection rounded out,
+      nearest sampling for registration, transparent black canvas, instructions without
+      timing persisting in one frame, no frames without instructions.
+
+## ITU-T T.808 | ISO/IEC 15444-9 (JPIP) — `crates/emuella-j2k-jpip` — **checked against the text**
+
+Checked on 12 November 2026 against Rec. ITU-T T.808 (12/2022) | ISO/IEC 15444-9:2023,
+supplied by the user. Results:
+
+- [x] **Message header** (A.2.1, Table A.1): Bin-ID bit 7 extension, bits 6–5 `01`/`10`/`11`
+      (`00` prohibited), bit 4 last byte of bin, bits 3–0 the identifier's top bits;
+      in-class identifier of 7k−3 bits (A.2.3). Absent Class/CSn carry over from the previous
+      message, and are 0 before the first; ours states both in each response's first message,
+      which is valid under either reading. ✓
+- [x] **Class numbers** 0, 1, 2, 4, 5, 6, 8 with Aux exactly on the odd ones (A.2.2, Table A.2). ✓
+- [x] **EOR**: header 0x00, reason byte, VBAS body length (D.3); reasons 1–7 and 0xFF as we
+      have them (Table D.2); `len` counts message headers and bodies, not the EOR (C.6.1, D.3). ✓
+- [x] **Precinct identifier** `I = t + (c + s·num_components)·num_tiles`, with `s` counting
+      precincts from the lowest resolution up, raster order within each (A.3.2.1, Eq. A-1). ✓
+- [x] **Placeholder box** (A.3.6.3, Table A.3): LBox (never 1), `phld`, Flags, OrigID, OrigBH,
+      EquivID, EquivBH, CSID, NCS; truncation after the last used field allowed. Our Flags = 4
+      (`…01xx`: one incremental codestream, CSID) with OrigID/EquivID unused is valid. ✓
+- [x] **Header bin contents** (A.3.3, A.3.5, A.3.2.1 NOTE): the text's main header bin holds
+      every main-header marker segment but SOT/SOD/EOC; tile header bins every tile-part marker
+      segment but SOT (SOD optional, POC removable); with packed headers, PPM/PPT stay in the
+      header bins and precinct bins hold bodies only. **Ours differs**, but the NOTE to A.3.2.1
+      lets a server transcode the image transparently so as to avoid packed headers: our JPP
+      data-bins describe such a transcoded codestream (packet headers back with their packets,
+      SOP and the length/pointer markers TLM, PLM, PLT, which would be wrong for it, left out).
+      Valid if documented as such; COD's SOP flag only says SOP *may* be used, so leaving SOP
+      out is consistent. → Document in the crate README (follow-up PR).
+- [x] **`model`** (C.8.1): `Hm`, `H`, `P`, `T`, `M` with an id or `*`; `:n` bytes or `:Ln`
+      layers (precincts); `-` is subtractive: `-P23:10` removes all but the first 10 bytes
+      (ours ✓). **Differences to fix:** the codestream qualifier is its own item,
+      `[` ranges `]` with `a`, `a-b`, `a-` separated by `;` (ours reads only `[n]`, and writes
+      `[n]` glued to the next item); `*` is allowed in stateless requests only; a wildcard
+      with an amount (`-P*:L3`) must keep the amount (ours treats it as all or nothing).
+- [x] **`fsiz`** rounding (C.4.2, Table C.1): round-down default; round-up; closest by area,
+      ties to the larger — ours ✓. `roff`/`rsiz` scaling (C.4.1, Eq. C-2: offsets floored,
+      ends ceiled) — ours ✓. r is not limited by the number of DWT levels (ours stops at the
+      smallest resolution: minor).
+- [x] **Empty regions** (C.4.3, C.4.4): an `roff` past the frame or a zero `rsiz` is an empty
+      region: answer without precinct/tile/tile-header messages (main header and metadata
+      optional), not an error. **Ours answers 400: fix.**
+- [x] **Response fields** (D.2.5–7): `JPIP-fsiz`/`rsiz`/`roff` sent when the served value
+      differs from the request. ✓ (`JPIP-qid` must echo `qid` when given — check ours.)
+- [x] **`cclose`** (C.3.4): the server completes its response on a channel before closing it;
+      `*` with `cid` closes all of the session's channels. Check ours answers with a complete
+      response (EOR) rather than an empty body.
+- [ ] OpenJPEG's `opj_jpip_transcode` reads our JPT-streams but crashes on all our
+      JPP-streams: still unexplained (the transcoded-image header bins above are a candidate).
+
+## ITU-T T.802 | ISO/IEC 15444-3 (Motion JPEG 2000) and ISO/IEC 14496-12 — engine `mj2.rs`
+
+- [ ] `fiel` order values: 1 and 6 for top/bottom field stored first (T.802); QuickTime's 9
+      and 14 read as top/bottom first.
+- [ ] Sample entry height for two-field tracks: we write the frame's (fields summed); `ihdr`
+      gets the field codestream's size.
+- [ ] `ctts` version 0 read as signed offsets.
+
+## Black-point compensation (Adobe's BPC paper / ISO 18619) — engine `icc.rs`
+
+The scaling formula and the v4 perceptual reference black follow the published description;
+three detection rules were fitted to littleCMS's outputs (black box) and need review:
+
+- [ ] The measured black point is used as measured, except when it comes from `bkpt`.
+- [ ] The `bkpt` tag is used for relative colorimetric on v2 profiles.
+- [ ] A CMYK profile's darkest colour is taken as all inks at 100%, not ink-limited.
+
+## ICC (ICC.1:2010 / v4.4, ICC.1:2001-04) — engine `icc.rs`
+
+Written from the ICC specifications, which are public; listed here only for completeness:
+results agree with littleCMS within 1 code value on 28 profiles.
