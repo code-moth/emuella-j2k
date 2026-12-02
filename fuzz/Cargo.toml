@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0
+# The fuzz targets, a workspace of their own: `cargo +nightly fuzz run <target>` from here,
+# or, on stable without libFuzzer, `cargo run --release --no-default-features --example smoke`.
+[package]
+name = "emuella-j2k-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+default = ["libfuzzer"]
+libfuzzer = ["dep:libfuzzer-sys"]
+
+[dependencies]
+libfuzzer-sys = { version = "0.4", optional = true }
+emuella-j2k = { path = "../crates/emuella-j2k", features = ["general"] }
+emuella-j2k-engine = { path = "../crates/emuella-j2k-engine" }
+emuella-j2k-jpip = { path = "../crates/emuella-j2k-jpip" }
+
+[workspace]
+
+[[bin]]
+name = "engine_decode"
+path = "fuzz_targets/engine_decode.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "engine_options"
+path = "fuzz_targets/engine_options.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "encode_round_trip"
+path = "fuzz_targets/encode_round_trip.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "facade_decode"
+path = "fuzz_targets/facade_decode.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "icc_transform"
+path = "fuzz_targets/icc_transform.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "jpip_request"
+path = "fuzz_targets/jpip_request.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "jpip_stream"
+path = "fuzz_targets/jpip_stream.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]

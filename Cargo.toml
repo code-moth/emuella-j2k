@@ -18,7 +18,7 @@ members = [
   "crates/emuella-j2k-tool",
   "crates/emuella-j2k-transform",
 ]
-exclude = ["crates/emuella-j2k-codestream/fuzz", "python", "wasm"]
+exclude = ["crates/emuella-j2k-codestream/fuzz", "fuzz", "python", "wasm"]
 resolver = "3"
 
 [workspace.package]
