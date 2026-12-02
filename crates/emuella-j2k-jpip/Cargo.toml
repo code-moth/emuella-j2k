@@ -1,0 +1,18 @@
+[package]
+name = "emuella-j2k-jpip"
+description = "JPIP (ITU-T T.808 | ISO/IEC 15444-9) for emuella-j2k: a JPP-stream and JPT-stream server over HTTP, and a client that caches data-bins and rebuilds a decodable codestream."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+repository.workspace = true
+homepage.workspace = true
+keywords = ["jpeg2000", "jpip", "streaming", "htj2k"]
+categories = ["multimedia::images", "network-programming"]
+
+[dependencies]
+emuella-j2k-engine = { workspace = true }
+
+[lints]
+workspace = true

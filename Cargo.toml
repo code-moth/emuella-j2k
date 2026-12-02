@@ -10,6 +10,7 @@ members = [
   "crates/emuella-j2k-core",
   "crates/emuella-j2k-engine",
   "crates/emuella-j2k-ht",
+  "crates/emuella-j2k-jpip",
   "crates/emuella-j2k-python",
   "crates/emuella-j2k-test-support",
   "crates/emuella-j2k-tier1",
@@ -38,6 +39,7 @@ emuella-j2k-container = { version = "0.1.0", path = "crates/emuella-j2k-containe
 emuella-j2k-core = { version = "0.1.0", path = "crates/emuella-j2k-core", default-features = false }
 emuella-j2k-engine = { version = "0.1.0", path = "crates/emuella-j2k-engine", default-features = false }
 emuella-j2k-ht = { version = "0.1.0", path = "crates/emuella-j2k-ht", default-features = false }
+emuella-j2k-jpip = { version = "0.1.0", path = "crates/emuella-j2k-jpip", default-features = false }
 emuella-j2k-tier1 = { version = "0.1.0", path = "crates/emuella-j2k-tier1", default-features = false }
 emuella-j2k-transform = { version = "0.1.0", path = "crates/emuella-j2k-transform", default-features = false }
 numpy = "0.29.0"

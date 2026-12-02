@@ -293,6 +293,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "emuella-j2k-jpip"
+version = "0.1.0"
+dependencies = [
+ "emuella-j2k-engine",
+]
+
+[[package]]
 name = "emuella-j2k-python"
 version = "0.1.0"
 dependencies = [
