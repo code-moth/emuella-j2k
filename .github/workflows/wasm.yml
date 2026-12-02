@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+name: WebAssembly
+
+# By hand only, on PelionForge's own Linux runner, as ci.yml is: `gh workflow run wasm.yml
+# --ref <branch>`. Checks and tests `wasm/` on the host, builds it for wasm32-unknown-unknown,
+# runs wasm-bindgen, checks the module in Node.js where the runner has it, and keeps the demo
+# page with the module (`www/` with `pkg/`) as the artifact `emuella-j2k-wasm`. It is not part
+# of ci.yml: run it on a branch that changes `wasm/` or the engine's API.
+on:
+  workflow_dispatch:
+    inputs:
+      linux_runner:
+        required: true
+        type: string
+        description: The Linux runner's labels, as JSON
+        default: '["self-hosted", "Linux", "X64"]'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+
+jobs:
+  wasm:
+    name: wasm (Linux)
+    runs-on: ${{ fromJSON(inputs.linux_runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+        working-directory: wasm
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - name: Toolchain and the wasm32 target
+        # rust-toolchain.toml at the root picks the toolchain the target is added to.
+        run: |
+          rustup target add wasm32-unknown-unknown
+          rustc --version && cargo --version
+      - name: wasm-bindgen-cli of the pinned version
+        run: |
+          version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' Cargo.toml)
+          if [ "$(wasm-bindgen --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
+            cargo install wasm-bindgen-cli --version "$version" --locked
+          fi
+          wasm-bindgen --version
+      - name: Format
+        run: cargo fmt --check
+      - name: Lints
+        run: |
+          cargo clippy --release --all-targets -- -D warnings
+          cargo clippy --release --target wasm32-unknown-unknown -- -D warnings
+      - name: Tests (host)
+        run: cargo test --release
+      - name: Build
+        run: |
+          ./build.sh
+          TARGET=nodejs OUT_DIR=pkg-node ./build.sh
+          ls -l www/pkg
+      - name: Check the module in Node.js
+        run: |
+          if ! command -v node >/dev/null; then
+            echo "::warning::no Node.js on this runner: the module was built but not run"
+            exit 0
+          fi
+          node smoke.cjs ../crates/emuella-j2k-engine/tests/data/*.j2? \
+            ../crates/emuella-j2k-core/tests/data/general/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: emuella-j2k-wasm
+          path: |
+            wasm/www
+            wasm/README.md
+          retention-days: 30

@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Fuzzing
+
+# By hand only, on PelionForge's own Linux runner: each target under libFuzzer for `seconds`,
+# seeded from the test data, the corpus kept in the Actions cache. A finding is raised as an
+# annotation and kept as an artifact for a week.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        required: true
+        type: string
+        description: The runner's labels, as JSON
+        default: '["self-hosted", "Linux", "X64"]'
+      seconds:
+        required: true
+        type: string
+        description: Seconds a target
+        default: "600"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTUP_TOOLCHAIN: nightly
+
+jobs:
+  fuzz:
+    name: fuzz (Linux)
+    runs-on: ${{ fromJSON(inputs.runner) }}
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Nightly and cargo-fuzz
+        run: |
+          rustup toolchain list | grep -q '^nightly' || rustup toolchain install nightly --profile minimal
+          command -v cargo-fuzz >/dev/null || cargo +stable install cargo-fuzz --locked
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Fuzz each target
+        working-directory: fuzz
+        run: |
+          set +e
+          failed=0
+          for target in engine_decode engine_options encode_round_trip facade_decode icc_transform \
+              jpip_request jpip_stream; do
+            mkdir -p corpus/$target
+            if [ "$target" != encode_round_trip ] && [ "$target" != jpip_request ]; then
+              cp -n ../crates/emuella-j2k-engine/tests/data/*.j2? ../crates/emuella-j2k-core/tests/data/general/* corpus/$target/ 2>/dev/null
+            fi
+            echo "::group::$target"
+            cargo fuzz run "$target" corpus/$target -- -max_total_time=${{ inputs.seconds }} \
+              -max_len=262144 -rss_limit_mb=4096 -timeout=30 2>&1 | tail -40
+            status=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$status" != 0 ]; then
+              failed=1
+              for f in artifacts/$target/*; do
+                [ -f "$f" ] || continue
+                echo "::error title=$target::a finding, $(basename "$f"): $(base64 -w0 "$f" | head -c 3000)"
+              done
+            fi
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: fuzz/artifacts
+          retention-days: 7

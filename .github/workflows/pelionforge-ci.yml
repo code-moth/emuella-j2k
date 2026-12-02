@@ -1,0 +1,206 @@
+# SPDX-License-Identifier: Apache-2.0
+name: PelionForge CI
+
+# Run by hand only, on PelionForge's own runners: nothing runs on GitHub's
+# runners, on a push or on a schedule. Start it with `gh workflow run ci.yml --ref <branch>`
+# after opening the branch's pull request; the last job reports to it.
+#
+on:
+  workflow_dispatch:
+    inputs:
+      linux_runner:
+        required: true
+        type: string
+        description: The Linux runner's labels, as JSON
+        default: '["self-hosted", "Linux", "X64"]'
+      windows_runner:
+        required: true
+        type: string
+        description: The Windows runner's labels, as JSON
+        default: '["self-hosted", "Windows", "X64"]'
+
+permissions:
+  contents: read
+
+# A newer run on a branch cancels the older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+  RUSTDOCFLAGS: -D warnings
+
+jobs:
+  # Format, lints, the tests and the documents, without the general feature.
+  checks:
+    name: checks (Linux)
+    runs-on: ${{ fromJSON(inputs.linux_runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # A runner that keeps its work folder keeps target/ too, so only what changed builds.
+          clean: false
+      - name: Toolchain
+        run: rustc --version && cargo --version
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lints
+        run: |
+          cargo clippy --release --workspace --all-targets -- -D warnings
+          cargo clippy --release --workspace --all-targets --features emuella-j2k/parallel,emuella-j2k/simd -- -D warnings
+      - name: Every library crate without default features
+        # The workspace's feature policy: library crates compile with --no-default-features.
+        run: |
+          for crate in $(cargo metadata --no-deps --format-version 1 \
+              | python3 -c 'import json,sys; print(" ".join(p["name"] for p in json.load(sys.stdin)["packages"]))'); do
+            echo "::group::$crate"
+            cargo check -p "$crate" --no-default-features
+            echo "::endgroup::"
+          done
+      - name: Tests
+        run: cargo test --release --workspace --no-fail-fast
+      - name: Tests with the parallel and vector paths
+        run: cargo test --release --workspace --no-fail-fast --features emuella-j2k/parallel,emuella-j2k/simd
+      - name: Documents
+        run: cargo doc --workspace --no-deps
+
+  # The `general` feature: what the routes refuse decoded by the engine (`emuella-j2k-engine`).
+  general:
+    name: general feature (Linux)
+    runs-on: ${{ fromJSON(inputs.linux_runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - name: Lints
+        run: cargo clippy --release --workspace --all-targets --features emuella-j2k/general -- -D warnings
+      - name: Tests
+        run: cargo test --release --workspace --no-fail-fast --features emuella-j2k/general
+      # The fuzz targets on stable, without libFuzzer: random mutations of the test data for a
+      # short while each. The full runs are fuzz.yml's, by hand.
+      - name: Fuzz targets, briefly
+        working-directory: fuzz
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets --no-default-features -- -D warnings
+          cargo run --release --no-default-features --example smoke -- 20 \
+            ../crates/emuella-j2k-engine/tests/data ../crates/emuella-j2k-core/tests/data/general
+
+  windows:
+    name: tests (Windows)
+    runs-on: ${{ fromJSON(inputs.windows_runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - name: Lints
+        run: cargo clippy --release --workspace --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --release --workspace --no-fail-fast
+
+  # The Python bindings (python/, a workspace of their own): format, lints, and the tests of a
+  # wheel built by maturin, in a new virtual environment. release.yml builds the wheels to keep.
+  python:
+    name: python (Linux)
+    runs-on: ${{ fromJSON(inputs.linux_runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - id: has
+        name: Python bindings present
+        run: echo "python=$([ -f python/pyproject.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Format and lints
+        if: steps.has.outputs.python == 'true'
+        working-directory: python
+        run: |
+          cargo fmt --check
+          cargo clippy --release --all-targets -- -D warnings
+      - name: Wheel and tests
+        if: steps.has.outputs.python == 'true'
+        working-directory: python
+        run: |
+          rm -rf ../_ci-python && python3 -m venv ../_ci-python
+          py=../_ci-python/bin/python
+          "$py" -m pip install --quiet --upgrade pip "maturin>=1.9,<2"
+          "$py" -m maturin build --release --interpreter "$py" --out ../_ci-python/dist
+          # Pillow: the tests' black-box comparisons; without it the test module skips whole.
+          "$py" -m pip install --quiet ../_ci-python/dist/*.whl pytest pillow
+          "$py" -m pytest -p no:cacheprovider -rs
+
+  # Each job's result and the tail of each failing job's log, on the branch's open pull request
+  # and in the run's summary.
+  report:
+    name: report to the pull request
+    needs: [checks, general, windows, python]
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(inputs.linux_runner) }}
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      - uses: actions/github-script@v8
+        env:
+          TAIL_LINES: "60"
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const lines = Number(process.env.TAIL_LINES || 60);
+            const bad = j => ['failure', 'timed_out', 'cancelled'].includes(j.conclusion);
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun,
+              { owner, repo, run_id: context.runId, filter: 'latest', per_page: 100 });
+            // This job is still running, so it leaves itself out.
+            const done = jobs.filter(j => j.status === 'completed' && j.conclusion !== 'skipped');
+            const failed = done.filter(bad);
+            const sha = context.sha.slice(0, 7);
+            const url = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            let body = `**CI ${failed.length ? 'FAILED' : 'PASSED'}** for ${sha} ([run ${context.runId}](${url}))\n\n`;
+            body += done.map(j => `- ${j.name}: ${j.conclusion}${j.runner_name ? ` on ${j.runner_name}` : ''}`).join('\n');
+            for (const j of failed) {
+              let tail;
+              try {
+                const log = await github.rest.actions.downloadJobLogsForWorkflowRun({ owner, repo, job_id: j.id });
+                // Timestamps dropped, and the runner's clean-up after the job, so the tail ends at the failure.
+                const all = String(log.data).split(/\r?\n/)
+                  .map(l => l.replace(/^\d{4}-\d\d-\d\dT[\d:.]+Z ?/, ''));
+                const end = all.findIndex(l => /^Post job cleanup\./.test(l));
+                tail = (end < 0 ? all : all.slice(0, end)).filter(l => l.trim())
+                  .slice(-lines).join('\n');
+              } catch (e) {
+                tail = `(log not available: ${e.message})`;
+              }
+              body += `\n\n<details><summary>${j.name}: last ${lines} lines</summary>\n\n` +
+                '```\n' + tail.replaceAll('```', "'''") + '\n```\n</details>';
+            }
+            await core.summary.addRaw(body).write();
+            const branch = context.ref.replace('refs/heads/', '');
+            const { data: prs } = await github.rest.pulls.list({ owner, repo, state: 'open', head: `${owner}:${branch}` });
+            const number = prs[0]?.number;
+            if (!number) {
+              core.notice('No open pull request for this branch: the report is in the run summary alone.');
+              return;
+            }
+            try {
+              await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            } catch (e) {
+              core.warning(`Could not comment on pull request ${number}: ${e.message}`);
+            }

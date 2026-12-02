@@ -1,0 +1,326 @@
+# SPDX-License-Identifier: Apache-2.0
+name: PelionForge Release
+
+# The packages, built and tested on PelionForge's own runners as CI is (there is no macOS
+# runner, so no macOS packages): the Python wheels and sdist, the C library and the
+# emuella-j2k command, for Linux and Windows. Each run keeps them as the run's artifacts.
+# Run by hand only (pushing a tag starts nothing): `gh workflow run release.yml --ref <ref>`.
+# Run on a tag's ref, `--ref v<version>`, it also makes or refreshes that tag's draft GitHub
+# release, with SHA-256 checksums; nothing is published to PyPI or crates.io. See RELEASING.md.
+on:
+  workflow_dispatch:
+    inputs:
+      linux_runner:
+        required: true
+        type: string
+        description: The Linux runner's labels, as JSON
+        default: '["self-hosted", "Linux", "X64"]'
+      windows_runner:
+        required: true
+        type: string
+        description: The Windows runner's labels, as JSON
+        default: '["self-hosted", "Windows", "X64"]'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUSTFLAGS: -D warnings
+
+jobs:
+  # The tag, the workspace, the C API and the Python package agree on the version, or
+  # nothing is built.
+  version:
+    name: version
+    runs-on: ${{ fromJSON(inputs.linux_runner || '["self-hosted", "Linux", "X64"]') }}
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - id: check
+        name: The versions agree
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref || '' }}
+        run: |
+          version=$(python3 scripts/check-version.py "$TAG")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version${TAG:+, tag ${TAG#refs/tags/}}" >> "$GITHUB_STEP_SUMMARY"
+
+  # One abi3 wheel per OS for CPython 3.10 and later (and the sdist, from Linux), installed
+  # into a new virtual environment and tested there.
+  python:
+    name: python (${{ matrix.os }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: ${{ inputs.linux_runner || '["self-hosted", "Linux", "X64"]' }}
+          - os: Windows
+            runner: ${{ inputs.windows_runner || '["self-hosted", "Windows", "X64"]' }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - id: has
+        name: Python bindings present
+        run: |
+          if [ -f python/pyproject.toml ]; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No python/ on this ref: no wheels."
+            echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Python and maturin
+        if: steps.has.outputs.python == 'true'
+        run: |
+          # The runner's own Python, 3.10 or later; `py -3` is Windows' launcher, hence the
+          # unquoted $found.
+          for py in python3 python "py -3"; do
+            if $py -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null; then
+              found=$py; break
+            fi
+          done
+          if [ -z "$found" ]; then
+            echo "::error::No Python 3.10 or later on this runner (python3, python or py -3)."
+            exit 1
+          fi
+          rm -rf _release && mkdir _release
+          # shellcheck disable=SC2086
+          $found -m venv _release/build
+          vpy() { if [ -x "_release/$1/bin/python" ]; then echo "$PWD/_release/$1/bin/python"; else echo "$PWD/_release/$1/Scripts/python.exe"; fi; }
+          echo "BUILD_PY=$(vpy build)" >> "$GITHUB_ENV"
+          echo "HOST_PY=$found" >> "$GITHUB_ENV"
+          "$(vpy build)" -m pip install --quiet --upgrade pip "maturin>=1.9,<2"
+          # Linux: zig links the wheel against glibc 2.17, for manylinux2014, with no container.
+          if [ "$RUNNER_OS" = Linux ]; then
+            "$(vpy build)" -m pip install --quiet "ziglang>=0.13"
+            echo "$(dirname "$(vpy build)")" >> "$GITHUB_PATH"
+          fi
+          "$(vpy build)" -m maturin --version
+          rustc --version
+      - name: Wheel and sdist
+        if: steps.has.outputs.python == 'true'
+        working-directory: python
+        run: |
+          rm -rf dist
+          if [ "$RUNNER_OS" = Linux ]; then
+            # manylinux2014 (glibc 2.17): zig as the linker, and maturin refuses a wheel that
+            # links outside the policy.
+            "$BUILD_PY" -m maturin build --release --zig --compatibility manylinux2014 \
+              --interpreter "$BUILD_PY" --out dist
+          else
+            "$BUILD_PY" -m maturin build --release --interpreter "$BUILD_PY" --out dist
+          fi
+          if [ "$RUNNER_OS" = Linux ]; then
+            "$BUILD_PY" -m maturin sdist --out dist
+          fi
+          ls -l dist
+      - name: Tests of the installed wheel
+        if: steps.has.outputs.python == 'true'
+        working-directory: python
+        run: |
+          $HOST_PY -m venv ../_release/test
+          if [ -x ../_release/test/bin/python ]; then py=../_release/test/bin/python; else py=../_release/test/Scripts/python.exe; fi
+          "$py" -m pip install --quiet --upgrade pip
+          # Pillow: the tests' black-box comparisons; without it the test module skips whole.
+          "$py" -m pip install --quiet dist/*.whl pytest pillow
+          "$py" -c "import emuella_j2k as j, sys; print(j.__version__); sys.exit(j.__version__ != '$VERSION')"
+          "$py" -m pytest -p no:cacheprovider -rs
+      - name: The sdist builds
+        if: steps.has.outputs.python == 'true' && runner.os == 'Linux'
+        working-directory: python
+        run: |
+          "$BUILD_PY" -m pip wheel --quiet --no-deps --wheel-dir ../_release/from-sdist dist/*.tar.gz
+          ls ../_release/from-sdist
+      - uses: actions/upload-artifact@v4
+        if: steps.has.outputs.python == 'true'
+        with:
+          name: python-${{ matrix.os }}
+          path: python/dist/*
+          if-no-files-found: error
+
+  # The shared and static C libraries with the header, and the crate's tests (the C program
+  # among them).
+  capi:
+    name: C library (${{ matrix.os }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: ${{ inputs.linux_runner || '["self-hosted", "Linux", "X64"]' }}
+          - os: Windows
+            runner: ${{ inputs.windows_runner || '["self-hosted", "Windows", "X64"]' }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - name: Build
+        run: |
+          rustc --version
+          # Also prints the system libraries the static library needs, for the README.
+          cargo rustc --release -p emuella-j2k-capi-engine --lib -- --print native-static-libs 2>&1 | tee _capi-build.log
+          native=$(sed -n 's/.*native-static-libs: //p' _capi-build.log | tail -1)
+          echo "NATIVE_LIBS=$native" >> "$GITHUB_ENV"
+          rm -f _capi-build.log
+      - name: Tests
+        run: cargo test --release -p emuella-j2k-capi-engine --no-fail-fast
+      - name: Package
+        run: |
+          for py in python3 python "py -3"; do
+            if $py -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then found=$py; break; fi
+          done
+          [ -n "$found" ] || { echo "::error::No Python 3.8 or later on this runner."; exit 1; }
+          rm -rf _release/capi
+          $found scripts/package-release.py capi "$VERSION" _release/capi "$NATIVE_LIBS"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: capi-${{ matrix.os }}
+          path: _release/capi/*
+          if-no-files-found: error
+
+  # The emuella-j2k command, tested, then run on the test data as a user would.
+  cli:
+    name: CLI (${{ matrix.os }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: ${{ inputs.linux_runner || '["self-hosted", "Linux", "X64"]' }}
+          - os: Windows
+            runner: ${{ inputs.windows_runner || '["self-hosted", "Windows", "X64"]' }}
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          clean: false
+      - name: Build
+        run: cargo build --release -p emuella-j2k-tool
+      - name: Tests
+        run: cargo test --release -p emuella-j2k-tool --no-fail-fast
+      - name: Smoke run
+        run: |
+          exe=target/release/emuella-j2k
+          got=$($exe --version | tr -d '\r')
+          [ "$got" = "emuella-j2k $VERSION" ] || { echo "::error::--version says '$got', not 'emuella-j2k $VERSION'"; exit 1; }
+          data=crates/emuella-j2k-engine/tests/data
+          tmp=_release/smoke && rm -rf "$tmp" && mkdir -p "$tmp"
+          $exe info $data/ht_rgb.j2c
+          $exe decode $data/ht_rgb.j2c -o $tmp/rgb.png
+          $exe encode $tmp/rgb.png -o $tmp/rgb.jph
+          $exe info $tmp/rgb.jph
+          $exe decode $tmp/rgb.jph -o $tmp/again.png
+          cmp $tmp/rgb.png $tmp/again.png
+      - name: Package
+        run: |
+          for py in python3 python "py -3"; do
+            if $py -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then found=$py; break; fi
+          done
+          [ -n "$found" ] || { echo "::error::No Python 3.8 or later on this runner."; exit 1; }
+          rm -rf _release/cli
+          $found scripts/package-release.py cli "$VERSION" _release/cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.os }}
+          path: _release/cli/*
+          if-no-files-found: error
+
+  # Every package with its SHA-256, as one artifact and in the run's summary.
+  checksums:
+    name: checksums
+    needs: [version, python, capi, cli]
+    runs-on: ${{ fromJSON(inputs.linux_runner || '["self-hosted", "Linux", "X64"]') }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Clear
+        run: rm -rf packages
+      - uses: actions/download-artifact@v5
+        with:
+          path: packages
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: packages
+        run: |
+          sha256sum -- * > SHA256SUMS
+          { echo '### Packages, version ${{ needs.version.outputs.version }}'; echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages
+          path: packages/*
+          if-no-files-found: error
+
+  # Run on a tag's ref: a draft release of the tag with every package and SHA256SUMS. A maintainer
+  # reviews and publishes it by hand (RELEASING.md).
+  release:
+    name: draft release
+    needs: [version, checksums]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ fromJSON(inputs.linux_runner || '["self-hosted", "Linux", "X64"]') }}
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Clear
+        run: rm -rf packages
+      - uses: actions/download-artifact@v5
+        with:
+          name: packages
+          path: packages
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          command -v gh >/dev/null || { echo "::error::The runner has no gh (GitHub CLI)."; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # A re-run: the release exists (draft or not); its files are replaced.
+            gh release upload "$TAG" packages/* --clobber
+          else
+            gh release create "$TAG" packages/* --draft --verify-tag \
+              --title "emuella-j2k $VERSION" \
+              --notes "Python wheels (abi3, CPython 3.10+) and sdist, the C library and the emuella-j2k command for Linux and Windows. Checksums in SHA256SUMS. No macOS packages."
+          fi
