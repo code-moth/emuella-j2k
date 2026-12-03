@@ -489,6 +489,54 @@ fn lut16_to_xyz_interpolates() {
     }
 }
 
+/// A lut8 (`mft1`) with identity tables of 256 entries, its grid `g` points an input holding
+/// `f`'s values (0 to 255) at each point.
+fn lut8(inputs: usize, g: usize, f: impl Fn(&[f64]) -> [u8; 3]) -> Vec<u8> {
+    let mut b = b"mft1\0\0\0\0".to_vec();
+    b.extend([inputs as u8, 3, g as u8, 0]);
+    for k in 0..9 {
+        b.extend(s15(if k % 4 == 0 { 1.0 } else { 0.0 }));
+    }
+    for _ in 0..inputs {
+        b.extend(0..=255_u8);
+    }
+    for p in points(&vec![g; inputs]) {
+        b.extend(f(&p));
+    }
+    for _ in 0..3 {
+        b.extend(0..=255_u8);
+    }
+    b
+}
+
+/// RGB through a lut8 to CIELAB in its 8-bit encoding (L* 100 at 255, a* and b* 0 at 128).
+/// The grid holds an affine function whose values at a three-point grid are whole bytes, so
+/// interpolation must give it back exactly.
+#[test]
+fn rgb_lut8_to_lab() {
+    let bytes = |p: &[f64]| {
+        [
+            255.0 - 60.0 * p[0] - 40.0 * p[1] - 20.0 * p[2],
+            128.0 + 40.0 * p[1] - 30.0 * p[0],
+            128.0 + 50.0 * p[2] - 20.0 * p[0],
+        ]
+    };
+    let f = |p: &[f64]| bytes(p).map(|v| v.round() as u8);
+    let p = profile(b"scnr", b"RGB ", b"Lab ", &[(b"A2B0", lut8(3, 3, f))]);
+    assert_eq!(IccProfile::parse(&p).unwrap().channels(), 3);
+    let mut rng = Rng(8);
+    let input: Vec<f32> = (0..300).map(|_| rng.next() as f32).collect();
+    let out = run(&p, Intent::RelativeColorimetric, IccOutput::XyzD50, &input);
+    for (i, o) in input.chunks(3).zip(out.chunks(3)) {
+        let p: Vec<f64> = i.iter().map(|&v| f64::from(v)).collect();
+        let [l, a, b] = bytes(&p);
+        let want = lab_to_xyz(l / 255.0 * 100.0, a - 128.0, b - 128.0);
+        for c in 0..3 {
+            close(o[c], want[c], 2e-4, "lut8 RGB to XYZ");
+        }
+    }
+}
+
 /// CMYK through a lut16 to CIELAB in the legacy encoding.
 #[test]
 fn cmyk_lut16_to_lab() {

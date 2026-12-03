@@ -34,6 +34,7 @@ it from Rust, C, C++, Python, JavaScript (WebAssembly) or the `emuella-j2k` comm
 |---|---|
 | [Architecture](../reference/architecture.md) | The crates, the routes and the engine, how a decode is dispatched |
 | [Standards coverage](../reference/coverage.md) | Clause-level support for Parts 1, 2, 3, 9 and 15 |
+| [Format support](../reference/format-support.md) | Every format and feature, its limits, and what verifies it |
 | [Verification](../reference/verification.md) | Conformance results, black-box comparisons, fuzzing |
 | [Performance](../reference/performance.md) | Measured speeds and how to measure your own |
 | [FAQ and glossary](../reference/faq.md) | Short answers and the JPEG 2000 vocabulary used in these pages |

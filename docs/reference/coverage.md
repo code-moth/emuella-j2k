@@ -8,7 +8,7 @@ engine; "Encode" means `engine::encode`. Clause references are to the ITU-T edit
 | Feature | Decode | Encode |
 |---|---|---|
 | Image and tile geometry on the reference grid, any origins | ✓ | ✓ |
-| Components: any number, subsampling, signed or unsigned, 1–31 bits | ✓ (32–38 bits refused) | ✓ |
+| Components: any number, subsampling, signed or unsigned, 1–31 bits | ✓ 1–27 bits; 28–31 only where no subband needs more than 30 magnitude bit-planes (lossless coding at those depths is refused); 32–38 refused | ✓ 1–27 bits (28–31 refused) |
 | Reversible 5-3 and irreversible 9-7 wavelets, any levels | ✓ | ✓ |
 | RCT and ICT colour transforms | ✓ | ✓ |
 | Scalar quantization: none, derived, expounded; guard bits | ✓ | ✓ (none for 5-3, expounded for 9-7) |

@@ -1,0 +1,215 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Nightly
+
+# What the per-push CI leaves out, every night on GitHub's hosted runners (16:17 UTC), or by
+# hand:
+#   - the conformance suite against the public data (Part 4 classes 0 and 1 and JP2 files,
+#     OpenJPH's HTJ2K set), with the `general` feature it needs
+#   - the workspace's tests with `general`, which CI never builds
+#   - the Python bindings (python/) and the WebAssembly crate (wasm/) with its Node smoke test
+#   - the fuzz targets: saved regressions replayed, then each target under libFuzzer
+#   - interoperability with OpenJPEG, OpenJPH and FFmpeg (scripts/nightly/interop.py)
+# Each is its own job, so one failing hides none of the others.
+
+on:
+  schedule:
+    - cron: "17 16 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: Seconds of libFuzzer a target
+        required: true
+        default: "600"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  RUST_VERSION: "1.99.0"
+  OPENJPH_TAG: "0.33.0"
+
+jobs:
+  conformance:
+    name: Conformance data (Part 4, OpenJPH HTJ2K)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: actions/cache@v4
+        with:
+          path: conformance-data
+          key: conformance-data-${{ hashFiles('scripts/fetch-conformance-data.sh') }}
+      - name: Fetch the public conformance data
+        run: sh scripts/fetch-conformance-data.sh conformance-data
+      - name: Run the conformance suite with `general`
+        env:
+          EMUELLA_CONFORMANCE_DATA: ${{ github.workspace }}/conformance-data
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p emuella-j2k --features general --test conformance \
+            -- --nocapture --test-threads 1 2>&1 | tee conformance.log
+          # The suite skips a set whose data is missing and still passes: insist on all four.
+          if grep -q "skipping" conformance.log; then
+            echo "::error::conformance data missing: a set was skipped"; exit 1
+          fi
+          grep -E "within tolerance" conformance.log | tee totals.txt
+          test "$(wc -l < totals.txt)" -eq 4
+          { echo "## Conformance"; echo; sed 's/^/- /' totals.txt; } >> "$GITHUB_STEP_SUMMARY"
+
+  general:
+    name: Workspace tests with `general`
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - name: Test the workspace with the facade's general engine
+        # Some upstream contract tests fail with `general` by design of the fallback; those are
+        # listed in scripts/nightly/known-general-failures.txt, and only others fail the job.
+        run: |
+          cargo test --locked --release --no-fail-fast --workspace --features emuella-j2k/general \
+            > general.log 2>&1 || true
+          tail -n 40 general.log
+          python3 scripts/nightly/known_failures.py general.log \
+            scripts/nightly/known-general-failures.txt --summary "$GITHUB_STEP_SUMMARY"
+
+  python:
+    name: Python bindings (python/)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Build the wheel and run the tests against it
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          pip install maturin pytest pillow numpy
+          (cd python && maturin build --release --out "$RUNNER_TEMP/wheels")
+          pip install "$RUNNER_TEMP"/wheels/*.whl
+          cd "$RUNNER_TEMP" && python -m pytest -q -p no:cacheprovider "$GITHUB_WORKSPACE/python/tests"
+
+  wasm:
+    name: WebAssembly (wasm/)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+      - name: Host tests
+        working-directory: wasm
+        run: cargo test --locked --release
+      - name: Build for Node and run the smoke test
+        working-directory: wasm
+        run: |
+          version=$(sed -n 's/^wasm-bindgen = "=\(.*\)"/\1/p' Cargo.toml)
+          cargo install --locked wasm-bindgen-cli --version "$version"
+          TARGET=nodejs OUT_DIR=pkg-node sh build.sh
+          node smoke.cjs ../crates/emuella-j2k-engine/tests/data/*.j2k ../crates/emuella-j2k-engine/tests/data/*.j2c
+
+  fuzz:
+    name: Fuzz targets (fuzz/)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: fuzz
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - name: Replay the saved regressions (stable, no libFuzzer)
+        run: |
+          for dir in regressions/*/; do
+            target=$(basename "$dir")
+            cargo run --locked --release --no-default-features --example replay -- "$target" "$dir"*
+          done
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        # The repository's rust-toolchain.toml (1.99.0) builds it; the targets run on nightly.
+        run: cargo install --locked cargo-fuzz
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ github.run_id }}
+          restore-keys: fuzz-corpus-
+      - name: Each target under libFuzzer
+        env:
+          SECONDS_A_TARGET: ${{ inputs.fuzz_seconds || '600' }}
+        run: |
+          failed=0
+          for target in engine_decode engine_options encode_round_trip facade_decode icc_transform \
+              jpip_request jpip_stream; do
+            mkdir -p "corpus/$target"
+            case "$target" in
+              encode_round_trip|jpip_request) ;;
+              *) cp -n ../crates/emuella-j2k-engine/tests/data/*.j2? \
+                   ../crates/emuella-j2k-core/tests/data/general/* "corpus/$target/" 2>/dev/null || true ;;
+            esac
+            echo "::group::$target"
+            if ! cargo +nightly fuzz run "$target" "corpus/$target" -- \
+                -max_total_time="$SECONDS_A_TARGET" -max_len=262144 -rss_limit_mb=4096 -timeout=30; then
+              failed=1
+              echo "::error title=fuzz $target::a finding; see the fuzz-findings artifact"
+            fi
+            echo "::endgroup::"
+          done
+          exit $failed
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fuzz-findings
+          path: fuzz/artifacts
+          retention-days: 14
+
+  interop:
+    name: Interoperability (OpenJPEG, OpenJPH, FFmpeg)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - name: OpenJPEG and FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools ffmpeg
+      - uses: actions/cache@v4
+        id: openjph
+        with:
+          path: ${{ runner.temp }}/openjph/bin
+          key: openjph-${{ env.OPENJPH_TAG }}-${{ runner.os }}
+      - name: Build OpenJPH ${{ env.OPENJPH_TAG }}
+        if: steps.openjph.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$OPENJPH_TAG" https://github.com/aous72/OpenJPH "$RUNNER_TEMP/openjph/src"
+          cmake -S "$RUNNER_TEMP/openjph/src" -B "$RUNNER_TEMP/openjph/build" -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=OFF -DOJPH_BUILD_EXECUTABLES=ON -DOJPH_ENABLE_TIFF_SUPPORT=OFF
+          cmake --build "$RUNNER_TEMP/openjph/build" --parallel
+          mkdir -p "$RUNNER_TEMP/openjph/bin"
+          find "$RUNNER_TEMP/openjph/build" -type f \( -name ojph_compress -o -name ojph_expand \) \
+            -exec cp {} "$RUNNER_TEMP/openjph/bin/" \;
+      - name: Build the emuella-j2k command
+        run: cargo build --locked --release -p emuella-j2k-tool
+      - name: Cross-decoder checks
+        run: |
+          export PATH="$RUNNER_TEMP/openjph/bin:$PATH"
+          opj_decompress -h 2>&1 | head -3 || true
+          python3 scripts/nightly/interop.py --tool target/release/emuella-j2k-tool \
+            --json interop.json --summary "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: interop-results
+          path: interop.json
+          retention-days: 30
