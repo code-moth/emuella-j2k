@@ -66,7 +66,12 @@ jobs:
       - name: Tests
         run: cargo test --release --workspace --no-fail-fast
       - name: Tests with the parallel and vector paths
-        run: cargo test --release --workspace --no-fail-fast --features emuella-j2k/parallel,emuella-j2k/simd
+        # Upstream's lossless_diagnostics test asserts a single-worker build (no `parallel`);
+        # run workspace parallel+simd tests excluding emuella-j2k-test-support, plus the
+        # test-support suites upstream itself qualifies under `parallel`.
+        run: |
+          cargo test --release --workspace --exclude emuella-j2k-test-support --no-fail-fast --features emuella-j2k/parallel,emuella-j2k/simd
+          cargo test --release -p emuella-j2k-test-support --features emuella-j2k/parallel,emuella-j2k/simd --test native_planes --test jp2_presentation --test native_eight_components
       - name: Documents
         # Upstream's emuella-j2k-cli bin and emuella-j2k-python lib both output `emuella_j2k`,
         # colliding with the facade lib under `cargo doc --workspace`.
