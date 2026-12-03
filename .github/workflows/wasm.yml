@@ -32,7 +32,7 @@ jobs:
         shell: bash
         working-directory: wasm
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           clean: false
       - name: Toolchain and the wasm32 target
