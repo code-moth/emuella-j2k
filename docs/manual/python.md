@@ -142,7 +142,8 @@ options map to `encode` like this:
 | `xml`, `xmp` (newer Pillow) | `xml`, `xmp` |
 | `info["dpi"]` | `info()["jp2"]["capture_resolution"]` × 0.0254 |
 
-Pillow's `cinema_mode` and `plt`, and JP2 files labelled CMYK or YCbCr, have no equivalent yet.
+Pillow's `cinema_mode` and `plt`, and JP2 files labelled CMYK or YCbCr, have no equivalent yet;
+they are [planned](../planned.md).
 
 ## Tests
 

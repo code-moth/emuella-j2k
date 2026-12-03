@@ -15,6 +15,8 @@ brackets are pull requests in the original development repository, which is not 
   `icc_profile`, `xml`, `xmp`, `capture_resolution` and `display_resolution`; `info()` returns
   the ICC profile's bytes, the resolutions, and the XML and XMP boxes; `decode(to_srgb=True)`
   renders sYCC and ICC-profiled colours as sRGB. Each is checked against Pillow.
+- Documentation: `docs/planned.md` lists encoder features not yet implemented (digital-cinema
+  profiles, PLT markers, JP2 files labelled CMYK or sYCC).
 
 ## [0.1.0] — not yet tagged
 
