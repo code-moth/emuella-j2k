@@ -9,9 +9,9 @@ it from Rust, C, C++, Python, JavaScript (WebAssembly) or the `emuella-j2k` comm
 
 | If you want to… | Read |
 |---|---|
-| Know what the library does and does not do | [Overview: scope and limits](../../overview.md) |
+| Know what the library does and does not do | [Overview: scope and limits](../overview.md) |
 | Build it and run a first decode and encode | [Getting started](getting-started.md) |
-| See what is new in this release | [Release notes 0.1.0](../../release-notes/0.1.0.md) · [CHANGELOG](../../CHANGELOG.md) |
+| See what is new in this release | [Release notes 0.1.0](../release-notes/0.1.0.md) · [CHANGELOG](../../CHANGELOG.md) |
 
 ## Manuals
 
@@ -32,11 +32,11 @@ it from Rust, C, C++, Python, JavaScript (WebAssembly) or the `emuella-j2k` comm
 
 | Document | Contents |
 |---|---|
-| [Architecture](../../reference/architecture.md) | The crates, the routes and the engine, how a decode is dispatched |
-| [Standards coverage](../../reference/coverage.md) | Clause-level support for Parts 1, 2, 3, 9 and 15 |
-| [Verification](../../reference/verification.md) | Conformance results, black-box comparisons, fuzzing |
-| [Performance](../../reference/performance.md) | Measured speeds and how to measure your own |
-| [FAQ and glossary](../../reference/faq.md) | Short answers and the JPEG 2000 vocabulary used in these pages |
+| [Architecture](../reference/architecture.md) | The crates, the routes and the engine, how a decode is dispatched |
+| [Standards coverage](../reference/coverage.md) | Clause-level support for Parts 1, 2, 3, 9 and 15 |
+| [Verification](../reference/verification.md) | Conformance results, black-box comparisons, fuzzing |
+| [Performance](../reference/performance.md) | Measured speeds and how to measure your own |
+| [FAQ and glossary](../reference/faq.md) | Short answers and the JPEG 2000 vocabulary used in these pages |
 
 ## Other documents in the repository
 
@@ -44,7 +44,7 @@ it from Rust, C, C++, Python, JavaScript (WebAssembly) or the `emuella-j2k` comm
 - [`RELEASING.md`](../../RELEASING.md): how packages are built and a release is made.
 - [`PROVENANCE.md`](../../PROVENANCE.md), [`THIRD_PARTY.md`](../../THIRD_PARTY.md), `LICENSE`, `NOTICE`,
   `LICENSES/`: where the source came from and on what terms.
-- [`docs/review/unverified-points.md`](../../review/unverified-points.md): points written without the
+- [`docs/review/unverified-points.md`](../review/unverified-points.md): points written without the
   standards' texts, for a reviewer to confirm.
 - Per-component READMEs: [`crates/emuella-j2k-jpip`](../../crates/emuella-j2k-jpip/README.md),
   [`python/`](../../python/README.md), [`wasm/`](../../wasm/README.md).
