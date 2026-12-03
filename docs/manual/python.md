@@ -39,9 +39,16 @@ The result's dtype is the smallest of uint8, uint16, int16 and int32 that holds 
 component. One component gives `(h, w)`, several `(h, w, c)`. **Components of different sizes**
 (4:2:0 chroma, say) come back as a list of 2-D arrays.
 
-A JP2 file's palette and channel definitions are applied (`apply_jp2=True`); sYCC and ICC
-colour are **not** converted by the Python binding. Use the command (`emuella-j2k decode`) or the
-Rust API where you need sRGB from an ICC-coloured file.
+A JP2 file's palette and channel definitions are applied (`apply_jp2=True`); its colours are
+delivered as stored unless you ask for sRGB:
+
+```python
+rgb = j2k.decode("photo.jp2", to_srgb=True)   # ICC profile or sYCC converted; sRGB/grey as is
+```
+
+`to_srgb` converts through the file's ICC profile where it has one and from sYCC where it says
+so (as Pillow renders YCbCr). Subsampled sYCC and other enumerated spaces (CMYK, say) raise
+`UnsupportedError`; decode without it and convert yourself.
 
 ### Safety on untrusted files
 
@@ -65,6 +72,8 @@ lacks). All four derive from `J2kError`.
 meta = j2k.info("photo.jp2")
 meta["width"], meta["height"], meta["levels"], meta["layers"], meta["progression"]
 meta["ht"], meta["reversible"], meta["jp2"] and meta["jp2"]["color_space"]
+meta["origin"], meta["tile_origin"], meta["xml"], meta["xmp"]
+meta["jp2"]["icc_profile"], meta["jp2"]["capture_resolution"]   # bytes; pixels per metre
 ```
 
 ## Encoding
@@ -83,6 +92,10 @@ j2k.encode(rgb, format="jp2", tiles=(512, 512), progression="RPCL", tlm=True)
 j2k.encode(rgba, format="jp2", alpha="premultiplied")
 j2k.encode(depth16, precision=12)                         # uint16 holding 12-bit data
 j2k.encode([y, cb, cr], subsampling=[(1, 1), (2, 2), (2, 2)], mct=False)  # 4:2:0
+j2k.encode(rgb, origin=(16, 16), tiles=(256, 256), tile_origin=(0, 0))
+j2k.encode(rgb, precincts=(128, 128))                     # or a list, lowest resolution first
+j2k.encode(rgb, format="jp2", icc_profile=icc, xml="<meta/>", xmp=xmp_packet,
+           capture_resolution=(300 / 0.0254, 300 / 0.0254))  # 300 dpi, in pixels per metre
 ```
 
 Arrays may be uint8, uint16, uint32, int8, int16 or int32. The output does not depend on
@@ -115,7 +128,21 @@ data = j2k.encode(np.asarray(Image.open("photo.png")), format="jph")
 ```
 
 The test suite uses Pillow's OpenJPEG plugin as a black-box reference: Pillow reads what this
-package writes, and this package reads what Pillow writes, sample for sample.
+package writes, and this package reads what Pillow writes, sample for sample. Pillow's save
+options map to `encode` like this:
+
+| Pillow | emuella_j2k |
+|---|---|
+| `offset`, `tile_offset`, `tile_size` | `origin`, `tile_origin`, `tiles` |
+| `precinct_size`, `codeblock_size` | `precincts`, `codeblock` |
+| `num_resolutions` | `levels` + 1 |
+| `quality_mode="rates"` / `"dB"`, `quality_layers` | `rates` / `psnr` |
+| `irreversible`, `mct`, `progression`, `comment` | `lossless=False`, `mct`, `progression`, `comment` |
+| `no_jp2` | `format="j2k"` |
+| `xml`, `xmp` (newer Pillow) | `xml`, `xmp` |
+| `info["dpi"]` | `info()["jp2"]["capture_resolution"]` × 0.0254 |
+
+Pillow's `cinema_mode` and `plt`, and JP2 files labelled CMYK or YCbCr, have no equivalent yet.
 
 ## Tests
 
