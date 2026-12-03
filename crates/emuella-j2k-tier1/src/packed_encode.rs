@@ -48,6 +48,8 @@ pub(super) struct Scratch {
     signs: Vec<u8>,
     magnitudes: Vec<u32>,
     words: Vec<Word>,
+    /// Each word's first column and row.
+    origins: Vec<(u8, u8)>,
     #[cfg(test)]
     pub(super) trace: encode_trace::Trace,
 }
@@ -59,6 +61,7 @@ impl Scratch {
             + self.signs.capacity()
             + self.magnitudes.capacity() * core::mem::size_of::<u32>()
             + self.words.capacity() * core::mem::size_of::<Word>()
+            + self.origins.capacity() * core::mem::size_of::<(u8, u8)>()
     }
 
     pub(super) fn clear(&mut self) {
@@ -66,6 +69,7 @@ impl Scratch {
         self.signs.clear();
         self.magnitudes.clear();
         self.words.clear();
+        self.origins.clear();
     }
 
     fn prepare(
@@ -87,6 +91,11 @@ impl Scratch {
         let chunks = width.div_ceil(16);
         prepare_buffer(&mut self.words, height.div_ceil(4) * chunks);
         self.words.fill(Word::default());
+        prepare_buffer(&mut self.origins, height.div_ceil(4) * chunks);
+        for (word, origin) in self.origins.iter_mut().enumerate() {
+            // At most 64 by 64 samples: both fit a byte.
+            *origin = (((word % chunks) * 16) as u8, ((word / chunks) * 4) as u8);
+        }
         for stripe in 0..height.div_ceil(4) {
             let rows = (height - stripe * 4).min(4);
             // Repeat the valid row nibble over all sixteen columns.
@@ -118,8 +127,11 @@ impl Scratch {
                 signs: &self.signs,
                 magnitudes: &self.magnitudes,
                 words: &mut self.words,
+                origins: &self.origins,
                 chunks,
+                #[cfg(test)]
                 width,
+                #[cfg(test)]
                 height,
                 stride,
                 subband: spec.subband,
@@ -154,8 +166,11 @@ struct Context<'a> {
     signs: &'a [u8],
     magnitudes: &'a [u32],
     words: &'a mut [Word],
+    origins: &'a [(u8, u8)],
     chunks: usize,
+    #[cfg(test)]
     width: usize,
+    #[cfg(test)]
     height: usize,
     stride: usize,
     subband: Subband,
@@ -198,6 +213,7 @@ impl Context<'_> {
         )
     }
 
+    #[cfg(test)]
     fn word_position(&self, x: usize, y: usize) -> (usize, u64) {
         (
             (y / 4) * self.chunks + x / 16,
@@ -206,12 +222,8 @@ impl Context<'_> {
     }
 
     fn word_base(&self, word: usize) -> usize {
-        self.index((word % self.chunks) * 16, (word / self.chunks) * 4)
-    }
-
-    fn mark_neighbour(&mut self, x: usize, y: usize) {
-        let (word, mask) = self.word_position(x, y);
-        self.words[word].neighbours |= mask;
+        let (x0, y0) = self.origins[word];
+        self.index(usize::from(x0), usize::from(y0))
     }
 
     fn set_significant(&mut self, index: usize, word: usize, bit: usize) {
@@ -230,31 +242,55 @@ impl Context<'_> {
         self.states[below + 1] |= TOP_LEFT;
 
         self.words[word].significant |= 1_u64 << bit;
-        let x = (word % self.chunks) * 16 + bit / 4;
-        let y = (word / self.chunks) * 4 + bit % 4;
-        if x != 0 {
-            self.mark_neighbour(x - 1, y);
-            if y != 0 {
-                self.mark_neighbour(x - 1, y - 1);
+        self.mark_around(word, bit);
+    }
+
+    /// Mark the eight samples around `bit` of `word` as having a significant neighbour, those
+    /// in the block alone: its own word's bits by masks, and those of the words beside, above
+    /// and below where the neighbourhood reaches into them.
+    fn mark_around(&mut self, word: usize, bit: usize) {
+        let (column, row) = (bit / 4, bit % 4);
+        let (x0, y0) = self.origins[word];
+        let chunk = usize::from(x0) / 16;
+        // A column's nibble at the sample's column (`own`) and either side of it: the bits
+        // in this word, and those past its first or last column in the words beside.
+        let spread = |nibble: u64, own: u64| -> (u64, u64, u64) {
+            let mut here = own << (4 * column);
+            let (mut left, mut right) = (0, 0);
+            if column > 0 {
+                here |= nibble << (4 * (column - 1));
+            } else {
+                left = nibble << 60;
             }
-            if y + 1 < self.height {
-                self.mark_neighbour(x - 1, y + 1);
+            if column < 15 {
+                here |= nibble << (4 * (column + 1));
+            } else {
+                right = nibble;
             }
+            (left, here, right)
+        };
+        // The rows above to below the sample within its stripe; the sample itself is not its
+        // own neighbour.
+        let rows = ((0b111_u64 << row) >> 1) & 0xf;
+        self.mark_word(word, chunk, spread(rows, rows & !(1 << row)));
+        // The row above from the stripe above, the row below from the stripe below.
+        if row == 0 && y0 != 0 {
+            self.mark_word(word - self.chunks, chunk, spread(0x8, 0x8));
         }
-        if x + 1 < self.width {
-            self.mark_neighbour(x + 1, y);
-            if y != 0 {
-                self.mark_neighbour(x + 1, y - 1);
-            }
-            if y + 1 < self.height {
-                self.mark_neighbour(x + 1, y + 1);
-            }
+        if row == 3 && word + self.chunks < self.words.len() {
+            self.mark_word(word + self.chunks, chunk, spread(0x1, 0x1));
         }
-        if y != 0 {
-            self.mark_neighbour(x, y - 1);
+    }
+
+    /// Mark `here` in `word` (chunk `chunk` of its stripe), `left` in the word before it and
+    /// `right` in the word after it, where they lie in the block.
+    fn mark_word(&mut self, word: usize, chunk: usize, (left, here, right): (u64, u64, u64)) {
+        self.words[word].neighbours |= here & self.words[word].valid;
+        if left != 0 && chunk > 0 {
+            self.words[word - 1].neighbours |= left & self.words[word - 1].valid;
         }
-        if y + 1 < self.height {
-            self.mark_neighbour(x, y + 1);
+        if right != 0 && chunk + 1 < self.chunks {
+            self.words[word + 1].neighbours |= right & self.words[word + 1].valid;
         }
     }
 

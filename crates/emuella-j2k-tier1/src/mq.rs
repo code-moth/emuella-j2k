@@ -370,34 +370,43 @@ impl<'a> Encoder<'a> {
         self.raw_free = 8;
     }
 
+    /// Code `decision` in context `context_label` (C.2's ENCODE). Past the common case (an
+    /// MPS leaving A at 0x8000 or more), which sub-interval is kept, whether C moves, and the
+    /// context's next state are chosen without branches, since those decisions are as
+    /// unforeseeable to a predictor as to the coder.
+    #[inline(always)]
     pub(super) fn write_bit(&mut self, context_label: u8, decision: u32) {
         let context_index = usize::from(context_label);
         let context = self.contexts[context_index];
         let estimate = PROBABILITY_ESTIMATES[usize::from(context.state)];
-        self.interval -= estimate.qe;
-
-        if decision == u32::from(context.mps) {
-            if self.interval & 0x8000 != 0 {
-                self.code = self.code.wrapping_add(estimate.qe);
-                return;
-            }
-            if self.interval < estimate.qe {
-                self.interval = estimate.qe;
-            } else {
-                self.code = self.code.wrapping_add(estimate.qe);
-            }
-            self.contexts[context_index].state = estimate.next_mps;
-        } else {
-            if self.interval < estimate.qe {
-                self.code = self.code.wrapping_add(estimate.qe);
-            } else {
-                self.interval = estimate.qe;
-            }
-            self.contexts[context_index].state = estimate.next_lps;
-            if estimate.switch_mps {
-                self.contexts[context_index].mps ^= 1;
-            }
+        let qe = estimate.qe;
+        let interval = self.interval - qe;
+        let mps = decision == u32::from(context.mps);
+        if mps && interval & 0x8000 != 0 {
+            // The common case, kept apart: the upper sub-interval, A still 0x8000 or more.
+            self.interval = interval;
+            self.code = self.code.wrapping_add(qe);
+            return;
         }
+        // The conditional exchange: Qe's sub-interval is the larger one.
+        let exchange = interval < qe;
+        // C moves past Qe's sub-interval where the upper one is coded: an MPS without the
+        // exchange, or an LPS with it.
+        self.code = self.code.wrapping_add(if mps != exchange { qe } else { 0 });
+        self.interval = if mps == exchange { qe } else { interval };
+        // Past the common case A is renormalized, so the state moves.
+        let next = if mps {
+            Context {
+                state: estimate.next_mps,
+                mps: context.mps,
+            }
+        } else {
+            Context {
+                state: estimate.next_lps,
+                mps: context.mps ^ u8::from(estimate.switch_mps),
+            }
+        };
+        self.contexts[context_index] = next;
         self.renormalize();
     }
 
@@ -465,11 +474,17 @@ impl<'a> Encoder<'a> {
         }
     }
 
+    /// C.2's RENORME: A and C doubled until A is 0x8000 or more, a byte out each time the
+    /// countdown runs out; as many doublings at once as reach that or the end.
+    #[inline(always)]
     fn renormalize(&mut self) {
-        while self.interval & 0x8000 == 0 {
-            self.interval <<= 1;
-            self.code <<= 1;
-            self.countdown -= 1;
+        let mut shifts = self.interval.leading_zeros().saturating_sub(16);
+        while shifts > 0 {
+            let step = shifts.min(self.countdown);
+            self.interval <<= step;
+            self.code <<= step;
+            self.countdown -= step;
+            shifts -= step;
             if self.countdown == 0 {
                 self.byte_out();
             }
