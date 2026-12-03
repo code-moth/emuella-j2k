@@ -43,12 +43,125 @@ FORBIDDEN_PATH_TERMS = (
     "standards",
 )
 # A binary or otherwise unapproved public-tree file may be admitted only by an
-# exact repository-relative path and a reviewed SHA-256. Keep this mapping empty
-# unless a source-tree payload has been explicitly approved.
+# exact repository-relative path and a reviewed SHA-256. Add an entry only
+# when a source-tree payload has been explicitly approved.
 PUBLIC_TREE_HASH_EXCEPTIONS: dict[PurePosixPath, str] = {
     # Reviewed standalone helper metadata; no extension-wide VERSION allowance.
     PurePosixPath("scripts/documentation-route/VERSION"):
         "59854984853104df5c353e2f681a15fc7924742f9a2e468c29af248dce45ce03",
+    # Test codestreams, JPX/MJ2 files and fuzz regression inputs, approved by the
+    # repository owner on 3 December 2026. Each is pinned to its exact bytes: a
+    # regenerated file needs its hash updated here.
+    PurePosixPath("crates/emuella-j2k-codestream/tests/data/irreversible_gray8.j2k"):
+        "ddcc7b560c863d85084c79ff1f5e44d9f5107c70db5c4bad0bd6ec790cc52f47",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/gray16.j2k"):
+        "17f5916e524dff7aa7abce7646e4f7c8b6e3b78c53e0a9bd0bde8ecb843ef1b0",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/gray8.j2k"):
+        "636b9131df60326985f4dee81457113145dd5bbf98a07006e2149af9228fed56",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/gray8.jp2"):
+        "ca6883c0a939b2b68444ced596f4ab58dbd1db595178d721a6e9b3be5dc90998",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/ht_gray8.j2c"):
+        "391e67c26aad4cd217362f36e6e86012e4fdcdeff56751d220b2ac40e8b81c6a",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/ht_gray8.jph"):
+        "120d4db1242ecaeb432fe7cfa396d4bb700375881abfaed6f2a8fc5f397aa4c6",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/ht_lossy8.j2c"):
+        "4db6bb86ade5746a4b05760ae1208c8d8acf395ff315385d03679f5e88224ceb",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/ht_rgb8.jph"):
+        "d30ea9c05b3cc57455a769704c3168a158378bc9ac22fe63813302911993c8ed",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/ht_signed12.j2c"):
+        "bfc74280eb13798b3799bb6ac9420266ca25e661f7c576710510bf77d3166758",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/rgb8.j2k"):
+        "f35c9af78742e8a70031205a606ad6a9b7b1adb7ec89e1f85efb7f6042ec9420",
+    PurePosixPath("crates/emuella-j2k-core/tests/data/general/signed12.j2k"):
+        "52af3ee3917e585dd79712b3f39b9493a3fd7a91a4514f40eceec5a553ff2c74",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/cb16.j2k"):
+        "0b513ecff261ddb4c3153c7ab9038aae86e7a5f840de4eb0e2cced3589cccb0b",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_animation.jpx"):
+        "cc1bc16c9be228c8d6e282d4fa3e8f00db334940765fd33c45b4a55e5e77cbf9",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_creg.jpx"):
+        "7cf0322e0a838311dbc3d711d4ddcd1a2d19736bf44236ab0c1937595e9e2edd",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_crop.jpx"):
+        "55811ffd0417addd6bcd5373b2f24f5df3a6ee4267634330806f013408f5b9ce",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_opacity.jpx"):
+        "fba67cd259181b0c23eccb1d37cd1e7bc2571388d58626101abd33b83b7c3848",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/cprl.j2k"):
+        "a4f765abbfade322b7ee4aa1993437c14e5aff82c23b72560a35af9b2fd24416",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/gray_53.j2k"):
+        "d4cf3284b669f68f08709a808bd67570bed315125201a4691fb3e086984aeb8f",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/gray_97.j2k"):
+        "7ba0b4464d724f7f637894bd68263d172d86771096fdfdb4064b357681ce4a51",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_gray.j2c"):
+        "fbef7fe18db40a8c5d7e10e4d502b337147bf69ceb4acc85e1e8f011a8774352",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_gray_lossy.j2c"):
+        "42b3106e88a9301b0767b405a09ae066edf8f5682c1c03436f523f195e531e2a",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_pcrl.j2c"):
+        "e5b58c9a4251405ecdf03b225fe8b0efffe325bb688a51bf069554924717afc8",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_rgb.j2c"):
+        "bf05aa85be436f03e96342857072a6d1a8c768bd7c36968e77f109acda52b867",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_rgb_lossy.j2c"):
+        "769a4c36420259c2773d1e1a336ad2c7f5ea16ea7dad1a4c31c69031cf0d6102",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_tiles.j2c"):
+        "14386ddfa96b886baab57981bcbdd44a2040ccb67af80357a3c49f392199d890",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/ht_u16.j2c"):
+        "92b149cafc3e2a084c674d80a44c3d604fa678dc603b4aaa847e2c7074281dd6",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/layers.j2k"):
+        "68e4e765c02283aee09383b0e3466ee09cb7714f5af6e324ffe00e51a7751938",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/mj2_fields_audio.mj2"):
+        "7304ee6abcd6e99059513096806393c5ad632227bc83c78e3c52c1e91d1be65c",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/nlt_mixed_ht.j2c"):
+        "762d3a18763746f0ac88d21cab67b09904697e38761f1cb0e9a389dcf33985be",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/nlt_signed.j2k"):
+        "ed4ed28b7d0b81a98630d45ef434395e49dc81533ce20ff57515bc1e81269bed",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/offset_tiles.j2k"):
+        "4bd5d0fe9a8786878575a75a104c72306c61536dabfd522685afa1c37162f9a9",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/precincts.j2k"):
+        "61a8dee56fd9fbc4661c9f3bd82d0f5bd5f050d1f8d1d6f41e44b1952b8d72a3",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/rgb_53.j2k"):
+        "b3cf481cd7ce85e00d16a4491cc2af391e25c273b01051a08006f318c8c96ba0",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/rgb_97.j2k"):
+        "c9e06625ae7d2da934bb94a459849ddf17ea71d6b1aaaaba788517e566d379e1",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/rgb_nomct.j2k"):
+        "b3cf481cd7ce85e00d16a4491cc2af391e25c273b01051a08006f318c8c96ba0",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/rgba_53.j2k"):
+        "19a9eb11e74b639cfacd859eae367405e2b3ef7e6c01a62b3ad306b5c1df4f95",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/rpcl.j2k"):
+        "0068cb642230ffa89d395707913d299f7a49ce5dded4921458cabc8ceec59c72",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/signed.j2k"):
+        "8826c742e9d29ae2c560cc3f094afbfcad25efef7408c13fbdefa728101b7d7f",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_all.j2k"):
+        "af42fdcb5cb7dec2f75d76c5d014365de3d2e240ab9d7ca251b9be930e09afab",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_bypass.j2k"):
+        "d178ea9050e5016006aa29f203ac17721e4f6e5838743d7d1ec85ce91625585e",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_bypass_layers.j2k"):
+        "170ead6681b2c752b3eaf832bdd5947aa04e3a6dac79b7a34e9bb0a3f42a7580",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_causal.j2k"):
+        "862c8f6ceec9d8afba4086fb49fc6123e541f34fa0d9f7b17d463a0dcef09a03",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_pterm.j2k"):
+        "ee706163370641199714d243a8f3212d57eefaa45a6291d7a155f6b6d71a916e",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_reset.j2k"):
+        "5239b1c88c473fc044fd0a5715bce0f18004bb35de10e3ae6200769674885d95",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_segsym.j2k"):
+        "9566d7030195902d09e5a44f3176f33a5bc854a310df1d3c9702a9ad7d70ab5a",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/style_term.j2k"):
+        "26c48f2d75273a30cecfe35ed5ac66c5fdaff03658d398a2b1b9a329d084bfec",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/tiles.j2k"):
+        "84055ea1a5adc09a920f4c0587188009ea5f36230a8a44b93dba35c9f3a48e63",
+    PurePosixPath("crates/emuella-j2k-engine/tests/data/u16_97.j2k"):
+        "054d25d64ec8b5031c5781792d47838f82522611fe08730e06ad4fb0cdc1766e",
+    PurePosixPath("fuzz/regressions/engine_decode/compose-empty-channel"):
+        "7febe1f926a12de03e0531dc333be711cce73ad5b17e8c7110d8f8eb824ec53a",
+    PurePosixPath("fuzz/regressions/engine_options/precincts-past-memory"):
+        "992b2ee35b7a4b3c9e37608512dceeea87d46785df0540c42a43a4f0a6ac52b2",
+    PurePosixPath("fuzz/regressions/facade_decode/plane-past-memory"):
+        "ddf8bac0c676c062e7c2a04183a10e6ebf76a7ea02a4ae269fc1bc3f3ae98a08",
+    PurePosixPath("fuzz/smoke-findings/encode_round_trip-current"):
+        "c08e926be5f2d5bea48e0419dc9f7524852e0008b1183d132b0e7f1f44efe063",
+    PurePosixPath("fuzz/smoke-findings/engine_decode-current"):
+        "365d38e1ad54491dabb86ccbf7e8c8b920343933125f38b3cbce59e01e5f1239",
+    PurePosixPath("fuzz/smoke-findings/engine_options-current"):
+        "de27b19ee8289c81086927b735026e8401e1fdac0db3ac279cd7247864827319",
+    PurePosixPath("fuzz/smoke-findings/facade_decode-current"):
+        "4e37c444ffc984bacbccd778992813388de55297b49b0a83c4abf8f7777d7d71",
 }
 ABSOLUTE_PRIVATE_PATH = re.compile(r"/(?:home|nvme|opt)/(?:[^\s`\"']+/)+")
 OLD_PROJECT_IDENTIFIER = re.compile(
