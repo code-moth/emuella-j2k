@@ -68,7 +68,7 @@ jobs:
           fi
           node smoke.cjs ../crates/emuella-j2k-engine/tests/data/*.j2? \
             ../crates/emuella-j2k-core/tests/data/general/*
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: emuella-j2k-wasm
           path: |
