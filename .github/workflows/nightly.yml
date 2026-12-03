@@ -41,6 +41,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy,rustfmt
       - uses: actions/cache@v4
         with:
           path: conformance-data
@@ -69,6 +71,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy,rustfmt
       - name: Test the workspace with the facade's general engine
         # Some upstream contract tests fail with `general` by design of the fallback; those are
         # listed in scripts/nightly/known-general-failures.txt, and only others fail the job.
@@ -86,6 +90,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy,rustfmt
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -106,6 +112,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
         with:
+          components: clippy,rustfmt
           targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v5
         with:
@@ -131,6 +138,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy,rustfmt
       - name: Replay the saved regressions (stable, no libFuzzer)
         run: |
           for dir in regressions/*/; do
@@ -182,6 +191,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.99.0
+        with:
+          components: clippy,rustfmt
       - name: OpenJPEG and FFmpeg
         run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools ffmpeg
       - uses: actions/cache@v4
