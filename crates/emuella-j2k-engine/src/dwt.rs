@@ -665,7 +665,7 @@ fn forward<T: Copy + Default>(
     stride: usize,
     res: &[Res],
     columns: impl Fn(&mut Strip<'_, T>, usize),
-    rows: impl Fn(&mut [T], usize),
+    rows: impl Fn(&mut [T], &mut [T], usize),
 ) {
     let mut a = Vec::new();
     let mut b = Vec::new();
@@ -679,10 +679,7 @@ fn forward<T: Copy + Default>(
         forward_columns(plane, stride, (rw, rh, casy), &mut b, |x| columns(x, casy));
         a.resize(rw, T::default());
         for y in 0..rh {
-            let row = &mut plane[y * stride..y * stride + rw];
-            a[..rw].copy_from_slice(row);
-            rows(&mut a[..rw], casx);
-            deinterleave(&a[..rw], row, low_count(rw, casx), casx);
+            rows(&mut plane[y * stride..y * stride + rw], &mut a[..rw], casx);
         }
     }
 }
@@ -694,8 +691,69 @@ pub(crate) fn forward_53(plane: &mut [i32], stride: usize, res: &[Res]) {
         stride,
         res,
         |x, cas| forward_line_53(x, cas),
-        forward_line_53,
+        |row, a, cas| {
+            if row.len() >= 4 {
+                forward_row_53(row, a, cas);
+            } else {
+                a.copy_from_slice(row);
+                forward_line_53(a, cas);
+                deinterleave(a, row, low_count(row.len(), cas), cas);
+            }
+        },
     );
+}
+
+/// One row of the reversible forward transform, laid out by position in `row`, onto its low
+/// then its high coefficients there, through `tmp`: [`forward_line_53`]'s arithmetic, its ends
+/// mirrored the same way, each step over a run of its own so it runs over lanes.
+fn forward_row_53(row: &mut [i32], tmp: &mut [i32], cas: usize) {
+    let n = row.len();
+    let sn = low_count(n, cas);
+    let dn = n - sn;
+    deinterleave(row, tmp, sn, cas);
+    let (lows, highs) = tmp.split_at_mut(sn);
+    let high = |v: i32, l: i32, r: i32| v.wrapping_sub(l.wrapping_add(r) >> 1);
+    let low = |v: i32, l: i32, r: i32| v.wrapping_add(l.wrapping_add(r).wrapping_add(2) >> 2);
+    if cas == 0 {
+        // High i lies between lows i and i + 1; low i between highs i - 1 and i.
+        let inner = dn.min(sn - 1);
+        for ((h, l), r) in highs[..inner]
+            .iter_mut()
+            .zip(&lows[..inner])
+            .zip(&lows[1..])
+        {
+            *h = high(*h, *l, *r);
+        }
+        if dn == sn {
+            highs[dn - 1] = high(highs[dn - 1], lows[sn - 1], lows[sn - 1]);
+        }
+        lows[0] = low(lows[0], highs[0], highs[0]);
+        let inner = sn.min(dn);
+        for ((v, l), r) in lows[1..inner].iter_mut().zip(highs.iter()).zip(&highs[1..]) {
+            *v = low(*v, *l, *r);
+        }
+        if sn > dn {
+            lows[sn - 1] = low(lows[sn - 1], highs[dn - 1], highs[dn - 1]);
+        }
+    } else {
+        // High i lies between lows i - 1 and i; low i between highs i and i + 1.
+        highs[0] = high(highs[0], lows[0], lows[0]);
+        let inner = dn.min(sn);
+        for ((h, l), r) in highs[1..inner].iter_mut().zip(lows.iter()).zip(&lows[1..]) {
+            *h = high(*h, *l, *r);
+        }
+        if dn > sn {
+            highs[dn - 1] = high(highs[dn - 1], lows[sn - 1], lows[sn - 1]);
+        }
+        let inner = sn.min(dn - 1);
+        for ((v, l), r) in lows[..inner].iter_mut().zip(highs.iter()).zip(&highs[1..]) {
+            *v = low(*v, *l, *r);
+        }
+        if sn >= dn {
+            lows[sn - 1] = low(lows[sn - 1], highs[dn - 1], highs[dn - 1]);
+        }
+    }
+    row.copy_from_slice(tmp);
 }
 
 /// One lifting step of the standard's 9-7 over a line laid out by position: the samples of
@@ -1264,6 +1322,30 @@ mod tests {
                 v.round_ties_even(),
                 "{v}"
             );
+        }
+    }
+
+    /// The forward reversible rows against [`forward_line_53`] then [`deinterleave`], on every
+    /// length and parity.
+    #[test]
+    fn forward_rows_53_match_lines() {
+        let mut seed = 9_u32;
+        for n in 4..40 {
+            for cas in 0..2 {
+                let src: Vec<i32> = (0..n)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                        (seed >> 8) as i32 % 2000 - 1000
+                    })
+                    .collect();
+                let mut line = src.clone();
+                forward_line_53(&mut line[..], cas);
+                let mut want = vec![0; n];
+                deinterleave(&line, &mut want, low_count(n, cas), cas);
+                let mut got = src.clone();
+                forward_row_53(&mut got, &mut vec![0; n], cas);
+                assert_eq!(got, want, "{n} {cas}");
+            }
         }
     }
 

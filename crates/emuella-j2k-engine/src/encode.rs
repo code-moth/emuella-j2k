@@ -1601,7 +1601,15 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     q.extend_from_slice(&ints[c][at..at + bw]);
                 } else {
                     q.extend(floats[c][at..at + bw].iter().map(|&v| {
-                        let m = (f64::from(v).abs() / delta).floor() as i32;
+                        // The floor without a call: the quotient truncated, one lower where
+                        // that is above it (a negative fraction), saturating as the cast does.
+                        let x = f64::from(v).abs() / delta;
+                        let t = x as i32;
+                        let m = if f64::from(t) > x {
+                            t.saturating_sub(1)
+                        } else {
+                            t
+                        };
                         if v < 0.0 { -m } else { m }
                     }));
                 }
