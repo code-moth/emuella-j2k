@@ -226,7 +226,9 @@ pub fn is_mj2(input: &[u8]) -> bool {
     };
     &kind == b"ftyp"
         && body
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .enumerate()
             .any(|(i, c)| i != 1 && c == b"mjp2")
 }
@@ -567,9 +569,11 @@ fn sizes(stbl: &[u8], input_len: usize) -> Result<Sizes> {
         }
         return Ok(Sizes::Each(
             entries
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .take(count)
-                .map(|c| u32::from_be_bytes(c.try_into().expect("four bytes")))
+                .map(|&c| u32::from_be_bytes(c))
                 .collect(),
         ));
     }

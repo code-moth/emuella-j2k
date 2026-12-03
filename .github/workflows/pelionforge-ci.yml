@@ -68,7 +68,9 @@ jobs:
       - name: Tests with the parallel and vector paths
         run: cargo test --release --workspace --no-fail-fast --features emuella-j2k/parallel,emuella-j2k/simd
       - name: Documents
-        run: cargo doc --workspace --no-deps
+        # Upstream's emuella-j2k-cli bin and emuella-j2k-python lib both output `emuella_j2k`,
+        # colliding with the facade lib under `cargo doc --workspace`.
+        run: cargo doc --workspace --exclude emuella-j2k-cli --exclude emuella-j2k-python --no-deps
 
   # The `general` feature: what the routes refuse decoded by the engine (`emuella-j2k-engine`).
   general:
@@ -85,7 +87,10 @@ jobs:
       - name: Lints
         run: cargo clippy --release --workspace --all-targets --features emuella-j2k/general -- -D warnings
       - name: Tests
-        run: cargo test --release --workspace --no-fail-fast --features emuella-j2k/general
+        # Exclude upstream's emuella-j2k-test-support here: its bounded-route tests assert
+        # Unsupported/InvalidInput on inputs the `general` engine decodes (tested without
+        # `general` in `checks` and `tests (Windows)`).
+        run: cargo test --release --workspace --exclude emuella-j2k-test-support --no-fail-fast --features emuella-j2k/general
       # The fuzz targets on stable, without libFuzzer: random mutations of the test data for a
       # short while each. The full runs are fuzz.yml's, by hand.
       - name: Fuzz targets, briefly

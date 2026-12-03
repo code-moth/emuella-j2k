@@ -313,7 +313,9 @@ fn registration(body: &[u8]) -> Result<((u16, u16), Vec<Registration>)> {
         return corrupt("a registration grid of size 0");
     }
     let list: Vec<Registration> = body[4..]
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| Registration {
             codestream: be16(c, 0),
             xr: c[2],

@@ -114,7 +114,9 @@ pub(crate) fn header_box(info: &mut Jp2Info, inner: &[u8; 4], body: &[u8]) -> Re
                 return Err(Error::Corrupt("cmap is cut short".into()));
             }
             info.component_mapping = body
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|c| (u16::from_be_bytes([c[0], c[1]]), c[2], c[3]))
                 .collect();
         }

@@ -646,7 +646,9 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
             if body.len() < 2 {
                 return corrupt("QCD or QCC states no step");
             }
-            body.chunks_exact(2)
+            body.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     let v = u16::from_be_bytes([c[0], c[1]]);
                     ((v >> 11) as u8, v & 0x7ff)
@@ -731,20 +733,28 @@ fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f32>)> {
     let data = &seg[6..];
     let values = match element {
         0 => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|b| f32::from(i16::from_be_bytes([b[0], b[1]])))
             .collect(),
         1 => data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32)
             .collect(),
         2 => data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
             .collect(),
         _ => data
-            .chunks_exact(8)
-            .map(|b| f64::from_be_bytes(b.try_into().expect("eight bytes")) as f32)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| f64::from_be_bytes(b) as f32)
             .collect(),
     };
     Ok((index, kind, values))

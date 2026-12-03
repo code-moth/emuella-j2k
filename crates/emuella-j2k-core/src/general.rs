@@ -343,7 +343,7 @@ fn pack(p: &engine::Plane, dst: &mut [u8], k: usize, n: usize) {
 
 fn put<const B: usize>(data: &[i32], dst: &mut [u8], k: usize, n: usize) {
     if n == 1 {
-        for (&v, out) in data.iter().zip(dst.chunks_exact_mut(B)) {
+        for (&v, out) in data.iter().zip(dst.as_chunks_mut::<B>().0.iter_mut()) {
             out.copy_from_slice(&v.to_le_bytes()[..B]);
         }
         return;

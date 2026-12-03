@@ -419,7 +419,9 @@ impl IccProfile {
                 let at = be32(t, 24).ok()? as usize;
                 let s = get(t, at, n & !1).ok()?;
                 let units: Vec<u16> = s
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| u16::from_be_bytes([c[0], c[1]]))
                     .collect();
                 Some(
@@ -523,7 +525,9 @@ fn curve(b: &[u8]) -> Result<(Curve, usize)> {
                 n => {
                     let raw = get(b, 12, n.checked_mul(2).ok_or_else(|| short("a curve"))?)?;
                     let t = raw
-                        .chunks_exact(2)
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
                         .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
                         .collect();
                     Ok((Curve::Table(t), 12 + 2 * n))
@@ -643,7 +647,9 @@ impl Clut {
         let data = match bytes {
             1 => raw.iter().map(|&v| f32::from(v) / 255.0).collect(),
             _ => raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
                 .collect(),
         };
@@ -849,7 +855,9 @@ fn lut(t: &[u8], profile: &IccProfile, stages: &mut Vec<Stage>) -> Result<()> {
         Ok(Curve::Table(if bytes == 1 {
             raw.iter().map(|&v| f32::from(v) / 255.0).collect()
         } else {
-            raw.chunks_exact(2)
+            raw.as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| f32::from(u16::from_be_bytes([c[0], c[1]])) / 65535.0)
                 .collect()
         }))

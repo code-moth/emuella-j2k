@@ -225,7 +225,9 @@ fn read_pnm(bytes: &[u8]) -> Res<Vec<Channel>> {
                 .get(..2 * n)
                 .ok_or_else(|| Error::Failed("the samples are cut short".into()))?;
             samples.extend(
-                body.chunks_exact(2)
+                body.as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| i32::from(u16::from_be_bytes([b[0], b[1]]))),
             );
         }
@@ -326,7 +328,9 @@ fn read_png(bytes: &[u8]) -> Res<Vec<Channel>> {
         if wide {
             samples.extend(
                 row[..width as usize * channels * 2]
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|b| i32::from(u16::from_be_bytes([b[0], b[1]]))),
             );
         } else {

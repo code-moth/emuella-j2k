@@ -319,7 +319,7 @@ fn row_53(row: &mut [i32], out: &mut [i32], sn: usize, cas: usize) {
         if dn == sn {
             o[dn - 1] = high(highs[dn - 1], e[sn - 1], e[sn - 1]);
         }
-        for (k, pair) in row.chunks_exact_mut(2).enumerate() {
+        for (k, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             pair[0] = e[k];
             pair[1] = o[k];
         }
@@ -350,7 +350,7 @@ fn row_53(row: &mut [i32], out: &mut [i32], sn: usize, cas: usize) {
         if dn > sn {
             o[dn - 1] = high(highs[dn - 1], e[sn - 1], e[sn - 1]);
         }
-        for (k, pair) in row.chunks_exact_mut(2).enumerate() {
+        for (k, pair) in row.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             pair[0] = o[k];
             pair[1] = e[k];
         }
@@ -578,7 +578,7 @@ pub(crate) fn inverse_97(plane: &mut [f32], stride: usize, res: &[Res], threads:
 #[inline(always)]
 fn gather<const K: usize>(rows: &[f32], stride: usize, rw: usize, buf: &mut [f32]) {
     let rows: [&[f32]; K] = std::array::from_fn(|j| &rows[j * stride..j * stride + rw]);
-    for (i, lane) in buf[..rw * K].chunks_exact_mut(K).enumerate() {
+    for (i, lane) in buf[..rw * K].as_chunks_mut::<K>().0.iter_mut().enumerate() {
         for j in 0..K {
             lane[j] = rows[j][i];
         }
@@ -603,12 +603,12 @@ fn scatter<const K: usize>(
         &mut r[..n]
     });
     let (low, high) = buf[..rw * K].split_at(pw * K);
-    for (i, lane) in low.chunks_exact(K).enumerate() {
+    for (i, lane) in low.as_chunks::<K>().0.iter().enumerate() {
         for j in 0..K {
             rows[j][cas + 2 * i] = lane[j];
         }
     }
-    for (i, lane) in high.chunks_exact(K).enumerate() {
+    for (i, lane) in high.as_chunks::<K>().0.iter().enumerate() {
         for j in 0..K {
             rows[j][1 - cas + 2 * i] = lane[j];
         }
@@ -802,12 +802,12 @@ fn part_rows<const K: usize>(
 ) {
     let rows: [&[f32]; K] = std::array::from_fn(|j| &rows[j * stride..j * stride + rw]);
     let (low, high) = buf[..rw * K].split_at_mut(sn * K);
-    for (i, lane) in low.chunks_exact_mut(K).enumerate() {
+    for (i, lane) in low.as_chunks_mut::<K>().0.iter_mut().enumerate() {
         for j in 0..K {
             lane[j] = rows[j][cas + 2 * i];
         }
     }
-    for (i, lane) in high.chunks_exact_mut(K).enumerate() {
+    for (i, lane) in high.as_chunks_mut::<K>().0.iter_mut().enumerate() {
         for j in 0..K {
             lane[j] = rows[j][1 - cas + 2 * i];
         }
@@ -823,7 +823,7 @@ fn rows_back<const K: usize>(rows: &mut [f32], stride: usize, rw: usize, buf: &[
         let n = r.len().min(rw);
         &mut r[..n]
     });
-    for (i, lane) in buf[..rw * K].chunks_exact(K).enumerate() {
+    for (i, lane) in buf[..rw * K].as_chunks::<K>().0.iter().enumerate() {
         for j in 0..K {
             rows[j][i] = lane[j];
         }

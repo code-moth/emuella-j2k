@@ -318,7 +318,7 @@ fn streams(data: &[u8], cleanup: usize) -> Result<Streams<'_>> {
     let nibble = d >> 4;
     vlc.acc = nibble;
     vlc.count = if nibble & 7 == 7 { 3 } else { 4 };
-    vlc.unstuff = (d | 0x0f) > 0x8f;
+    vlc.unstuff = d > 0x8f;
     Ok(Streams { magsgn, mel, vlc })
 }
 

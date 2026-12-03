@@ -79,7 +79,7 @@ fn fragments<'a>(input: &'a [u8], ftbl: &[u8]) -> Result<Cow<'a, [u8]>> {
         return corrupt("a fragment list cut short or empty");
     }
     let mut out = Vec::new();
-    for e in entries.chunks_exact(14).take(count) {
+    for e in entries.as_chunks::<14>().0.iter().take(count) {
         let offset = u64::from_be_bytes(e[0..8].try_into().expect("eight bytes"));
         let len = u32::from_be_bytes(e[8..12].try_into().expect("four bytes"));
         let reference = u16::from_be_bytes([e[12], e[13]]);
@@ -166,10 +166,7 @@ pub fn jpx(input: &[u8]) -> Result<Jpx<'_>> {
                     return corrupt("a file type box cut short");
                 }
                 out.brand = body[0..4].try_into().expect("four bytes");
-                out.compatible = body[8..]
-                    .chunks_exact(4)
-                    .map(|c| c.try_into().expect("four bytes"))
-                    .collect();
+                out.compatible = body[8..].as_chunks::<4>().0.to_vec();
             }
             b"rreq" => out.requirements = requirements(body)?,
             b"jp2h" => layer(&mut out.info, body)?,

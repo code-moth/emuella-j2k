@@ -4,7 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use emuella_j2k_engine::icc::{Bpc, IccOutput, IccProfile, IccTransform, Intent};
-use emuella_j2k_engine::{self as engine, DecodeParams, Jp2Info, JpxScene, Plane, RenderOptions, Scaling};
+use emuella_j2k_engine::{
+    self as engine, DecodeParams, Jp2Info, JpxScene, Plane, RenderOptions, Scaling,
+};
 
 use crate::args::{self, Arg, Args};
 use crate::images::{self, Channel, Format};

@@ -222,7 +222,12 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
             small(o.code_block_width_exp, "code_block_width_exp")?,
             small(o.code_block_height_exp, "code_block_height_exp")?,
         ),
-        precincts: precincts.chunks_exact(2).map(|p| (p[0], p[1])).collect(),
+        precincts: precincts
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| (p[0], p[1]))
+            .collect(),
         progression,
         mct: o.mct != 0,
         ht: o.ht != 0,

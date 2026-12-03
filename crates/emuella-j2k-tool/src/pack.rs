@@ -224,8 +224,12 @@ pub fn run_mj2(mut items: Vec<String>) -> Res<()> {
             let streams = codestreams(&inputs, &c.coding)?;
             let refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
             let video = if fields {
-                let pairs: Vec<(&[u8], &[u8])> =
-                    refs.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                let pairs: Vec<(&[u8], &[u8])> = refs
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|p| (p[0], p[1]))
+                    .collect();
                 engine::Mj2VideoTrack::interlaced(&pairs, fps, !bottom_first)
             } else {
                 engine::Mj2VideoTrack::progressive(&refs, fps)
