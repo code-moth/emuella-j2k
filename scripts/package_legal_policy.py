@@ -62,6 +62,7 @@ def apache_only_policy() -> PackageLegalPolicy:
 PACKAGE_POLICY: Mapping[str, PackageLegalPolicy] = {
     "emuella-j2k": apache_only_policy(),
     "emuella-j2k-capi": apache_only_policy(),
+    "emuella-j2k-capi-engine": apache_only_policy(),
     "emuella-j2k-accel": PackageLegalPolicy(
         license_expression=COMBINED,
         legal_file_sha256={
@@ -96,6 +97,7 @@ PACKAGE_POLICY: Mapping[str, PackageLegalPolicy] = {
     ),
     "emuella-j2k-container": apache_only_policy(),
     "emuella-j2k-core": apache_only_policy(),
+    "emuella-j2k-engine": apache_only_policy(),
     "emuella-j2k-ht": PackageLegalPolicy(
         license_expression=COMBINED,
         legal_file_sha256={
@@ -110,6 +112,7 @@ PACKAGE_POLICY: Mapping[str, PackageLegalPolicy] = {
             required_holders=EXTENDED_OPENJPH_HOLDERS,
         ),
     ),
+    "emuella-j2k-jpip": apache_only_policy(),
     "emuella-j2k-python": PackageLegalPolicy(
         license_expression=COMBINED,
         legal_file_sha256={
@@ -126,6 +129,7 @@ PACKAGE_POLICY: Mapping[str, PackageLegalPolicy] = {
     ),
     "emuella-j2k-test-support": apache_only_policy(),
     "emuella-j2k-tier1": apache_only_policy(),
+    "emuella-j2k-tool": apache_only_policy(),
     "emuella-j2k-transform": apache_only_policy(),
     "emuella-jpip": apache_only_policy(),
 }

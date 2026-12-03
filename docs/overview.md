@@ -7,7 +7,7 @@ samples as OpenJPEG, encodes files that OpenJPEG, OpenJPH and FFmpeg read back e
 refuses by name anything it cannot decode faithfully, so it never returns a wrong picture in
 place of an error.
 
-This page is the scope statement. [Standards coverage](reference/standards.md) goes clause by
+This page is the scope statement. [Standards coverage](reference/coverage.md) goes clause by
 clause; [Verification](reference/verification.md) shows how each claim was checked.
 
 ## At a glance

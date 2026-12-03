@@ -10,7 +10,7 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
-include = ["build.rs", "src/**", "include/**", "tests/**", "Cargo.toml"]
+include = ["build.rs", "src/**", "include/**", "tests/**", "Cargo.toml", "LICENSE-APACHE-2.0"]
 
 [lib]
 name = "emuella_j2k_capi_engine"

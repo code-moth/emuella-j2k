@@ -203,7 +203,7 @@ def package_inventory(root: Path, env: dict[str, str]) -> None:
         output = command(["cargo", "package", "--list", "--locked", "-p", name], root, env)
         files = {line for line in output.splitlines() if not line.startswith(("warning:", " "))}
         expected = set(PACKAGE_POLICY[name].legal_file_sha256) | {"Cargo.toml", "README.md", "src/lib.rs"}
-        if name == "emuella-j2k-cli":
+        if name in {"emuella-j2k-cli", "emuella-j2k-tool"}:
             expected.remove("src/lib.rs")
             expected.add("src/main.rs")
         if not expected <= files:
