@@ -49,6 +49,7 @@ def decode(
     threads: int | None = None,
     track: int | None = None,
     field: int | None = None,
+    to_srgb: bool = False,
 ) -> npt.NDArray[np.uint8 | np.uint16 | np.int16 | np.int32] | list[
     npt.NDArray[np.uint8 | np.uint16 | np.int16 | np.int32]
 ]:
@@ -68,7 +69,9 @@ def decode(
     into one frame (the top field's rows the even ones; ``area`` is then refused), or to one
     alone with ``field`` 1 (the one stored first) or 2.
     ``apply_jp2`` maps a JP2 file's palette and channel definitions; no colour space
-    conversion is done. ``max_samples`` bounds the samples delivered. ``threads`` defaults
+    conversion is done unless ``to_srgb``, which delivers the colours in sRGB: through the
+    file's ICC profile, from sYCC, or as they are for sRGB and greyscale (other spaces and
+    subsampled sYCC raise :class:`UnsupportedError`). ``max_samples`` bounds the samples delivered. ``threads`` defaults
     to every core. The GIL is released while decoding.
     """
 
@@ -88,6 +91,9 @@ class Jp2Info(TypedDict):
     color_space: int | None
     color_space_name: str | None
     icc: bool
+    icc_profile: bytes | None
+    capture_resolution: tuple[float, float] | None
+    display_resolution: tuple[float, float] | None
     channel_definitions: list[tuple[int, int, int]]
     component_mapping: list[tuple[int, int, int]]
     palette: PaletteInfo | None
@@ -100,7 +106,9 @@ def info(data: Data, *, codestream: int = 0, frame: int = 0) -> dict[str, Any]:
     ``tile_size``, ``tile_origin``, ``tiles``, ``components`` (a list of
     :class:`ComponentInfo`), from the COD marker ``progression``, ``layers``, ``mct``,
     ``levels``, ``codeblock``, ``reversible``, ``sop``, ``eph``, ``ht``, ``mixed``; then
-    ``comments`` and ``jp2`` (a :class:`Jp2Info`, or None for a bare codestream).
+    ``comments`` and ``jp2`` (a :class:`Jp2Info`, or None for a bare codestream; its
+    resolutions ``(across, down)`` in pixels per metre), and a file's top-level ``xml`` boxes
+    (a list of str) and ``xmp`` packet (bytes, or None).
     """
 
 def encode(
@@ -127,6 +135,14 @@ def encode(
     comment: str | None = None,
     threads: int | None = None,
     alpha: bool | Literal["auto", "straight", "premultiplied", "none"] | None = None,
+    origin: tuple[int, int] = (0, 0),
+    tile_origin: tuple[int, int] = (0, 0),
+    precincts: tuple[int, int] | Sequence[tuple[int, int]] | None = None,
+    icc_profile: bytes | None = None,
+    xml: str | Sequence[str] | None = None,
+    xmp: bytes | str | None = None,
+    capture_resolution: tuple[float, float] | None = None,
+    display_resolution: tuple[float, float] | None = None,
 ) -> bytes:
     """Encode an image.
 
@@ -145,6 +161,13 @@ def encode(
     alpha of a 2nd or 4th component; True or 'straight', 'premultiplied', or False or 'none'
     (every component colour). ``threads`` defaults to every core; the output does not
     depend on it. The GIL is released while encoding.
+
+    ``origin`` places the image on the reference grid and ``tile_origin`` the tile grid, at or
+    before it. ``precincts`` is one ``(w, h)`` for every resolution or one a resolution, the
+    lowest first (the last repeated), powers of two. A 'jp2' or 'jph' file can carry an
+    ``icc_profile`` (in place of the enumerated colour space), ``xml`` boxes, an ``xmp``
+    packet and ``capture_resolution`` and ``display_resolution`` ``(across, down)`` in
+    pixels per metre.
     """
 
 class Mj2FrameInfo(TypedDict):

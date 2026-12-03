@@ -373,6 +373,109 @@ def test_version():
     assert isinstance(j2k.__version__, str)
 
 
+# Pillow parity: origin, tile origin and precincts; JP2 metadata; sRGB rendering.
+XMP = b'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF/></x:xmpmeta>'
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"origin": (16, 16)},
+        {"origin": (5, 3), "tiles": (16, 16), "tile_origin": (2, 1)},
+        {"precincts": (32, 32)},
+        {"precincts": [(8, 8), (16, 16), (32, 32)], "levels": 3},
+        {"origin": (7, 3), "subsampling": [(1, 1), (2, 2), (2, 2)]},
+    ],
+)
+def test_origin_tile_origin_precincts_round_trip(kw):
+    a = smooth(37, 53, 3)
+    if "subsampling" in kw:
+        # The chroma's grid from an origin of (7, 3): ceil(x1 / 2) - ceil(x0 / 2) columns.
+        x0, y0 = kw["origin"]
+        h = -(-(y0 + 37) // 2) - (-(-y0 // 2))
+        w = -(-(x0 + 53) // 2) - (-(-x0 // 2))
+        a = [a[..., 0], a[:h, :w, 1], a[:h, :w, 2]]
+    data = j2k.encode(a, **kw)
+    info = j2k.info(data)
+    assert info["origin"] == kw.get("origin", (0, 0))
+    assert info["tile_origin"] == kw.get("tile_origin", (0, 0))
+    assert (info["width"], info["height"]) == (53, 37)
+    out = j2k.decode(data)
+    if isinstance(a, list):
+        for got, want in zip(out, a):
+            np.testing.assert_array_equal(got, want)
+    else:
+        np.testing.assert_array_equal(out, a)
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"precincts": (3, 4)},
+        {"precincts": []},
+        {"precincts": "big"},
+        {"origin": (8, 8), "tiles": (16, 16), "tile_origin": (9, 0)},
+    ],
+)
+def test_bad_origin_or_precincts(kw):
+    with pytest.raises((ValueError, TypeError, j2k.J2kError)):
+        j2k.encode(smooth(20, 20), **kw)
+
+
+def test_jp2_metadata_round_trip():
+    profile = bytes(range(256)) * 2  # Stored as given; only a decode with to_srgb parses it.
+    data = j2k.encode(
+        smooth(20, 30, 3), format="jp2", icc_profile=profile, xml=["<a/>", "<b/>"],
+        xmp=XMP, capture_resolution=(11811.0, 3937.0), display_resolution=(2834.5, 2834.5),
+    )
+    info = j2k.info(data)
+    assert info["xml"] == ["<a/>", "<b/>"]
+    assert info["xmp"] == XMP
+    jp2 = info["jp2"]
+    assert jp2["icc"] and jp2["icc_profile"] == profile
+    assert jp2["capture_resolution"] == pytest.approx((11811.0, 3937.0), rel=1e-4)
+    assert jp2["display_resolution"] == pytest.approx((2834.5, 2834.5), rel=1e-4)
+
+
+def test_jp2_metadata_absent():
+    info = j2k.info(j2k.encode(smooth(8, 8), format="jp2"))
+    assert info["xml"] == [] and info["xmp"] is None
+    assert info["jp2"]["icc_profile"] is None
+    assert info["jp2"]["capture_resolution"] is None
+    bare = j2k.info(j2k.encode(smooth(8, 8)))
+    assert bare["jp2"] is None and bare["xml"] == [] and bare["xmp"] is None
+
+
+@pytest.mark.parametrize("fmt", ["j2k", "jpx"])
+def test_metadata_needs_jp2(fmt):
+    with pytest.raises(ValueError, match="jp2"):
+        j2k.encode(smooth(8, 8), format=fmt, xml="<a/>")
+
+
+def test_to_srgb_leaves_srgb_and_grey_alone():
+    for c in (None, 3, 4):
+        a = smooth(16, 16, c)
+        np.testing.assert_array_equal(j2k.decode(j2k.encode(a, format="jp2"), to_srgb=True), a)
+
+
+def test_to_srgb_refuses_a_component_selection():
+    with pytest.raises(ValueError, match="to_srgb"):
+        j2k.decode(j2k.encode(smooth(8, 8, 3), format="jp2"), components=[0], to_srgb=True)
+
+
+def test_to_srgb_of_sycc():
+    # sYCC by hand: our JP2 writer says sRGB, so the colour space goes in through JPX.
+    rgb = smooth(24, 24, 3).astype(np.float64)
+    r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
+    y = 0.299 * r + 0.587 * g + 0.114 * b
+    ycc = np.stack([y, (b - y) / 1.772 + 128, (r - y) / 1.402 + 128], axis=2)
+    ycc = np.clip(np.round(ycc), 0, 255).astype(np.uint8)
+    data = j2k.jpx_write([j2k.encode(ycc, mct=False)], color_spaces=[18])
+    assert j2k.info(data)["jp2"]["color_space_name"] == "sYCC"
+    out = j2k.decode(data, to_srgb=True).astype(int)
+    assert np.abs(out - rgb).max() <= 2
+
+
 # Black-box comparison with Pillow's JPEG 2000 plugin (OpenJPEG), where it has one.
 PIL = pytest.importorskip("PIL")
 from PIL import Image, features  # noqa: E402
@@ -428,3 +531,95 @@ def test_we_read_pillows(mode, irreversible):
         np.testing.assert_array_equal(ours, np.asarray(im))
     if not irreversible:
         np.testing.assert_array_equal(ours, a)
+
+
+@needs_openjpeg
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"origin": (16, 16)},
+        {"origin": (5, 3), "tiles": (16, 16), "tile_origin": (2, 1)},
+        {"precincts": (32, 32)},
+        {"precincts": [(8, 8), (16, 16), (32, 32)], "levels": 3},
+    ],
+)
+def test_pillow_reads_our_origin_and_precincts(kw):
+    a = smooth(37, 53, 3)
+    with Image.open(io.BytesIO(j2k.encode(a, format="jp2", **kw))) as im:
+        np.testing.assert_array_equal(np.asarray(im), a)
+
+
+@needs_openjpeg
+@pytest.mark.parametrize(
+    "kw",
+    [
+        # OpenJPEG takes an offset only with tiles.
+        {"offset": (16, 16), "tile_size": (64, 64)},
+        {"offset": (5, 3), "tile_size": (16, 16), "tile_offset": (2, 1)},
+        {"precinct_size": (32, 32), "codeblock_size": (16, 16)},
+    ],
+)
+def test_we_read_pillows_offset_and_precincts(kw):
+    a = smooth(37, 53, 3)
+    buf = io.BytesIO()
+    Image.fromarray(a).save(buf, "JPEG2000", no_jp2=False, **kw)
+    info = j2k.info(buf.getvalue())
+    assert info["origin"] == kw.get("offset", (0, 0))
+    assert info["tile_origin"] == kw.get("tile_offset", (0, 0))
+    np.testing.assert_array_equal(j2k.decode(buf.getvalue()), a)
+
+
+@needs_openjpeg
+def test_pillow_reads_our_resolution_as_dpi():
+    data = j2k.encode(smooth(8, 8, 3), format="jp2", capture_resolution=(300 / 0.0254, 72 / 0.0254))
+    with Image.open(io.BytesIO(data)) as im:
+        assert im.info["dpi"] == pytest.approx((300, 72), rel=1e-3)
+
+
+def _pillow_has_jp2_xmp():
+    buf = io.BytesIO()
+    try:
+        Image.new("L", (4, 4)).save(buf, "JPEG2000", no_jp2=False, xmp=XMP)
+    except (TypeError, OSError):
+        return False
+    return XMP in buf.getvalue()
+
+
+@needs_openjpeg
+@pytest.mark.skipif(
+    not features.check("jpg_2000") or not _pillow_has_jp2_xmp(),
+    reason="this Pillow neither reads nor writes JPEG 2000 XML and XMP",
+)
+def test_xml_and_xmp_both_ways_with_pillow():
+    data = j2k.encode(smooth(8, 8, 3), format="jp2", xml=["<a/>", "<b/>"], xmp=XMP)
+    with Image.open(io.BytesIO(data)) as im:
+        assert im.info["xmp"] == XMP
+        assert im.info["xml"] == [b"<a/>", b"<b/>"]
+    buf = io.BytesIO()
+    Image.fromarray(smooth(8, 8, 3)).save(buf, "JPEG2000", no_jp2=False, xml=b"<c/>", xmp=XMP)
+    info = j2k.info(buf.getvalue())
+    assert info["xml"] == ["<c/>"] and info["xmp"] == XMP
+
+
+@needs_openjpeg
+@pytest.mark.parametrize("irreversible", [False, True])
+def test_to_srgb_of_pillows_ycbcr_matches_pillow(irreversible):
+    a = smooth(40, 48, 3)
+    buf = io.BytesIO()
+    Image.fromarray(a).convert("YCbCr").save(buf, "JPEG2000", irreversible=irreversible, no_jp2=False)
+    data = buf.getvalue()
+    assert j2k.info(data)["jp2"]["color_space_name"] == "sYCC"
+    with Image.open(io.BytesIO(data)) as im:
+        theirs = np.asarray(im.convert("RGB")).astype(int)
+    # OpenJPEG converts in integers, we in floating point: within one code value.
+    assert np.abs(j2k.decode(data, to_srgb=True).astype(int) - theirs).max() <= 1
+
+
+@needs_openjpeg
+def test_to_srgb_through_an_srgb_icc_profile_is_identity():
+    ImageCms = pytest.importorskip("PIL.ImageCms")
+    profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    a = smooth(20, 30, 3)
+    data = j2k.encode(a, format="jp2", icc_profile=profile)
+    assert j2k.info(data)["jp2"]["icc_profile"] == profile
+    np.testing.assert_array_equal(j2k.decode(data, to_srgb=True), a)

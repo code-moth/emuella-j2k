@@ -282,10 +282,73 @@ enum Decoded {
     Many(Vec<Typed>),
 }
 
+/// `planes` (as [`engine::apply_jp2`] gives them, colour channels first) in sRGB: through the
+/// file's ICC profile where it has one; from sYCC (IEC 61966-2-1 Amendment 1) where it says
+/// so; as they are where it says sRGB or greyscale (or names no space). Other enumerated
+/// spaces are refused.
+fn srgb(planes: Vec<Plane>, info: &Jp2Info, threads: usize) -> Result<Vec<Plane>, Error> {
+    if info.icc_profile.is_some() {
+        let options = engine::icc::IccOptions {
+            threads,
+            ..Default::default()
+        };
+        return engine::icc::apply_icc(planes, info, &options);
+    }
+    match info.color_space {
+        None | Some(16) | Some(17) => Ok(planes),
+        Some(18) => sycc_to_srgb(planes),
+        Some(n) => Err(Error::Unsupported(format!(
+            "to_srgb from {}",
+            engine::color_space_name(n).map_or_else(|| format!("colour space {n}"), String::from)
+        ))),
+    }
+}
+
+/// The first three planes, sYCC (luma, blue and red chroma, chroma about the middle code
+/// value), converted to sRGB in place at their precision; further planes kept.
+fn sycc_to_srgb(mut planes: Vec<Plane>) -> Result<Vec<Plane>, Error> {
+    let [y, cb, cr, ..] = planes.as_mut_slice() else {
+        return Err(Error::Unsupported(
+            "sYCC of fewer than three channels".into(),
+        ));
+    };
+    if (cb.width, cb.height) != (y.width, y.height) || (cr.width, cr.height) != (y.width, y.height)
+    {
+        return Err(Error::Unsupported(
+            "to_srgb of subsampled sYCC: decode with to_srgb=False and upsample the chroma".into(),
+        ));
+    }
+    if y.signed
+        || cb.signed
+        || cr.signed
+        || y.precision != cb.precision
+        || y.precision != cr.precision
+    {
+        return Err(Error::Unsupported(
+            "sYCC channels signed or of different precisions".into(),
+        ));
+    }
+    let max = ((1_u64 << y.precision) - 1) as f64;
+    let half = (1_u64 << (y.precision - 1)) as f64;
+    let out = |v: f64| (v.clamp(0.0, max) + 0.5) as i32;
+    for i in 0..y.data.len() {
+        let (l, b, r) = (
+            f64::from(y.data[i]),
+            f64::from(cb.data[i]) - half,
+            f64::from(cr.data[i]) - half,
+        );
+        y.data[i] = out(l + 1.402 * r);
+        cb.data[i] = out(l - 0.344_136 * b - 0.714_136 * r);
+        cr.data[i] = out(l + 1.772 * b);
+    }
+    Ok(planes)
+}
+
 /// Decode an image to a numpy array.
 #[pyfunction]
 #[pyo3(signature = (data, *, reduce=0, layers=None, area=None, components=None, codestream=0,
-    frame=0, apply_jp2=true, max_samples=None, threads=None, track=None, field=None))]
+    frame=0, apply_jp2=true, max_samples=None, threads=None, track=None, field=None,
+    to_srgb=false))]
 #[allow(clippy::too_many_arguments)]
 fn decode<'py>(
     py: Python<'py>,
@@ -301,15 +364,22 @@ fn decode<'py>(
     threads: Option<usize>,
     track: Option<usize>,
     field: Option<u8>,
+    to_srgb: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let input = input(data)?;
     let present = apply_jp2 && components.is_none();
+    if to_srgb && !present {
+        return Err(PyValueError::new_err(
+            "to_srgb needs apply_jp2=True and no components selection",
+        ));
+    }
+    let threads = self::threads(threads);
     let params = engine::DecodeParams {
         area,
         reduce,
         components,
         layers,
-        threads: self::threads(threads),
+        threads,
         max_samples,
     };
     let decoded = py
@@ -326,6 +396,9 @@ fn decode<'py>(
             }
             if let (true, Some(info)) = (present, &selected.jp2) {
                 planes = engine::apply_jp2(planes, info)?;
+                if to_srgb {
+                    planes = srgb(planes, info, threads)?;
+                }
             }
             if planes.is_empty() {
                 return request("no components to deliver");
@@ -378,6 +451,92 @@ fn main_header(cs: &[u8]) -> MainHeader {
     out
 }
 
+/// The UUID of an XMP packet's `uuid` box.
+const XMP_UUID: [u8; 16] = [
+    0xBE, 0x7A, 0xCF, 0xCB, 0x97, 0xA9, 0x42, 0xE8, 0x9C, 0x71, 0x99, 0x94, 0x91, 0xE3, 0xAF, 0xAC,
+];
+
+/// The boxes of `data` in order: each type and contents; a malformed length ends the walk.
+fn boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().expect("4")) as u64;
+        let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().expect("4");
+        let (start, end) = match len {
+            0 => (pos + 8, data.len() as u64),
+            1 => {
+                let Some(xl) = data.get(pos + 8..pos + 16) else {
+                    break;
+                };
+                let xl = u64::from_be_bytes(xl.try_into().expect("8"));
+                (pos + 16, pos as u64 + xl)
+            }
+            n => (pos + 8, pos as u64 + n),
+        };
+        let Ok(end) = usize::try_from(end) else { break };
+        if end < start || end > data.len() {
+            break;
+        }
+        out.push((kind, &data[start..end]));
+        pos = end;
+    }
+    out
+}
+
+/// A `resc` or `resd` box: (across, down) in pixels per metre.
+fn resolution(b: &[u8]) -> Option<(f64, f64)> {
+    let b: &[u8; 10] = b.get(..10)?.try_into().ok()?;
+    let n = |i: usize| f64::from(u16::from_be_bytes([b[i], b[i + 1]]));
+    let (vd, hd) = (n(2), n(6));
+    if vd == 0.0 || hd == 0.0 {
+        return None;
+    }
+    let down = n(0) / vd * 10f64.powi(i32::from(b[8] as i8));
+    let across = n(4) / hd * 10f64.powi(i32::from(b[9] as i8));
+    Some((across, down))
+}
+
+/// What a JP2, JPH or JPX file's boxes say beyond its codestreams: the header box's
+/// resolutions, and the top-level XML and XMP boxes.
+#[derive(Default)]
+struct FileBoxes {
+    capture_resolution: Option<(f64, f64)>,
+    display_resolution: Option<(f64, f64)>,
+    xml: Vec<String>,
+    xmp: Option<Vec<u8>>,
+}
+
+fn file_boxes(input: &[u8]) -> FileBoxes {
+    let mut out = FileBoxes::default();
+    if !input.starts_with(SIGNATURE) {
+        return out;
+    }
+    for (kind, body) in boxes(input) {
+        match &kind {
+            b"jp2h" => {
+                for (k, b) in boxes(body) {
+                    if &k == b"res " {
+                        for (r, v) in boxes(b) {
+                            match &r {
+                                b"resc" => out.capture_resolution = resolution(v),
+                                b"resd" => out.display_resolution = resolution(v),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+            b"xml " => out.xml.push(String::from_utf8_lossy(body).into_owned()),
+            b"uuid" if body.len() >= 16 && body[..16] == XMP_UUID && out.xmp.is_none() => {
+                out.xmp = Some(body[16..].to_vec());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn jp2_dict<'py>(py: Python<'py>, info: &Jp2Info) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("header_boxes", info.header_boxes.clone())?;
@@ -387,6 +546,10 @@ fn jp2_dict<'py>(py: Python<'py>, info: &Jp2Info) -> PyResult<Bound<'py, PyDict>
         info.color_space.and_then(engine::color_space_name),
     )?;
     d.set_item("icc", info.icc)?;
+    d.set_item(
+        "icc_profile",
+        info.icc_profile.as_deref().map(|p| PyBytes::new(py, p)),
+    )?;
     d.set_item("channel_definitions", info.channel_definitions.clone())?;
     d.set_item("component_mapping", info.component_mapping.clone())?;
     match &info.palette {
@@ -411,12 +574,17 @@ fn info<'py>(
     frame: usize,
 ) -> PyResult<Bound<'py, PyDict>> {
     let input = input(data)?;
-    let (header, main, format, count, timescale, jp2) = py
+    let (header, main, format, count, timescale, jp2, fb) = py
         .detach(|| -> Result<_, Error> {
             let s = select(&input, codestream, frame, None, None)?;
             let header = engine::parse(&s.bytes)?.header;
             let main = main_header(&s.bytes);
-            Ok((header, main, s.format, s.count, s.timescale, s.jp2))
+            let fb = if s.format == "mj2" {
+                FileBoxes::default()
+            } else {
+                file_boxes(&input)
+            };
+            Ok((header, main, s.format, s.count, s.timescale, s.jp2, fb))
         })
         .map_err(py_err)?;
     let d = PyDict::new(py);
@@ -470,9 +638,16 @@ fn info<'py>(
     }
     d.set_item("comments", main.comments)?;
     match &jp2 {
-        Some(info) => d.set_item("jp2", jp2_dict(py, info)?)?,
+        Some(info) => {
+            let jd = jp2_dict(py, info)?;
+            jd.set_item("capture_resolution", fb.capture_resolution)?;
+            jd.set_item("display_resolution", fb.display_resolution)?;
+            d.set_item("jp2", jd)?;
+        }
         None => d.set_item("jp2", py.None())?,
     }
+    d.set_item("xml", fb.xml)?;
+    d.set_item("xmp", fb.xmp.as_deref().map(|x| PyBytes::new(py, x)))?;
     Ok(d)
 }
 
@@ -632,6 +807,57 @@ fn alpha_kind(alpha: Option<&Bound<'_, PyAny>>) -> PyResult<engine::ChannelDefin
     })
 }
 
+/// A bytes-like argument (or, where `text`, a str, as UTF-8), copied.
+fn byte_arg(obj: Option<&Bound<'_, PyAny>>, name: &str, text: bool) -> PyResult<Option<Vec<u8>>> {
+    let Some(obj) = obj.filter(|o| !o.is_none()) else {
+        return Ok(None);
+    };
+    if let Ok(s) = obj.cast::<PyString>() {
+        return if text {
+            Ok(Some(s.to_str()?.as_bytes().to_vec()))
+        } else {
+            Err(PyTypeError::new_err(format!("{name} is bytes, not str")))
+        };
+    }
+    let wrong = || PyTypeError::new_err(format!("{name} is bytes, bytearray or another buffer"));
+    if obj.hasattr("__fspath__")? {
+        return Err(wrong());
+    }
+    input(obj).map(|i| Some(i.to_vec())).map_err(|_| wrong())
+}
+
+/// `precincts=`: one (width, height) for every resolution, or one a resolution, the lowest
+/// first (the last repeated for those after); each side a power of two from 1 to 32768.
+fn precinct_exponents(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<(u8, u8)>> {
+    let Some(obj) = obj.filter(|o| !o.is_none()) else {
+        return Ok(Vec::new());
+    };
+    let sizes: Vec<(u32, u32)> = match obj.extract::<(u32, u32)>() {
+        Ok(one) => vec![one],
+        Err(_) => obj.extract().map_err(|_| {
+            PyTypeError::new_err(
+                "precincts is (width, height) or a list of them, lowest resolution first",
+            )
+        })?,
+    };
+    if sizes.is_empty() {
+        return Err(PyValueError::new_err("precincts is empty"));
+    }
+    let side = |n: u32| -> PyResult<u8> {
+        if n.is_power_of_two() && n <= 1 << 15 {
+            Ok(n.trailing_zeros() as u8)
+        } else {
+            Err(PyValueError::new_err(format!(
+                "precinct side {n} is not a power of two from 1 to 32768"
+            )))
+        }
+    };
+    sizes
+        .iter()
+        .map(|&(w, h)| Ok((side(w)?, side(h)?)))
+        .collect()
+}
+
 fn exponent(size: u32) -> PyResult<u8> {
     if size.is_power_of_two() && (4..=1024).contains(&size) {
         Ok(size.trailing_zeros() as u8)
@@ -646,7 +872,9 @@ fn exponent(size: u32) -> PyResult<u8> {
 #[pyfunction]
 #[pyo3(signature = (array, *, lossless=true, step=None, rates=None, psnr=None, levels=5,
     ht=None, mixed=false, tiles=None, progression="LRCP", codeblock=(64, 64), precision=None,
-    mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, comment=None, threads=None, alpha=None))]
+    mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, comment=None, threads=None, alpha=None,
+    origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
+    capture_resolution=None, display_resolution=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -671,8 +899,36 @@ fn encode<'py>(
     comment: Option<String>,
     threads: Option<usize>,
     alpha: Option<&Bound<'py, PyAny>>,
+    origin: (u32, u32),
+    tile_origin: (u32, u32),
+    precincts: Option<&Bound<'py, PyAny>>,
+    icc_profile: Option<&Bound<'py, PyAny>>,
+    xml: Option<&Bound<'py, PyAny>>,
+    xmp: Option<&Bound<'py, PyAny>>,
+    capture_resolution: Option<(f64, f64)>,
+    display_resolution: Option<(f64, f64)>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let format = format.to_ascii_lowercase();
+    let precincts = precinct_exponents(precincts)?;
+    let xml: Vec<String> = match xml.filter(|x| !x.is_none()) {
+        None => Vec::new(),
+        Some(x) if x.is_instance_of::<PyString>() => vec![x.extract()?],
+        Some(x) => x
+            .extract()
+            .map_err(|_| PyTypeError::new_err("xml is a str or a sequence of str"))?,
+    };
+    let xmp = byte_arg(xmp, "xmp", true)?;
+    let icc_profile = byte_arg(icc_profile, "icc_profile", false)?;
+    let metadata = icc_profile.is_some()
+        || !xml.is_empty()
+        || xmp.is_some()
+        || capture_resolution.is_some()
+        || display_resolution.is_some();
+    if metadata && format != "jp2" && format != "jph" {
+        return Err(PyValueError::new_err(
+            "icc_profile, xml, xmp and the resolutions go in a file: format 'jp2' or 'jph'",
+        ));
+    }
     let channels = alpha_kind(alpha)?;
     if format == "j2k" && channels != engine::ChannelDefinitions::Auto {
         return Err(PyValueError::new_err(
@@ -738,35 +994,48 @@ fn encode<'py>(
             comps.len()
         )));
     }
-    // The smallest image each component's size allows: ceil(width / dx) columns.
-    let least = |n: u32, d: u32| (n as u64 - 1) * d as u64 + 1;
-    let width = comps
+    // The smallest image each component's size allows from the origin: a component of n
+    // columns sampled every d spans ceil(x1 / d) - ceil(x0 / d) = n, so x1 > (k - 1) d where
+    // k = n + ceil(x0 / d).
+    let (x0, y0) = (u64::from(origin.0), u64::from(origin.1));
+    let least =
+        |n: u32, d: u32, o: u64| (u64::from(n) + o.div_ceil(u64::from(d)) - 1) * u64::from(d) + 1;
+    let x1 = comps
         .iter()
         .zip(&sub)
-        .map(|(c, s)| least(c.1, s.0))
+        .map(|(c, s)| least(c.1, s.0, x0))
         .max()
-        .unwrap_or(0);
-    let height = comps
+        .unwrap_or(0)
+        .max(x0 + 1);
+    let y1 = comps
         .iter()
         .zip(&sub)
-        .map(|(c, s)| least(c.2, s.1))
+        .map(|(c, s)| least(c.2, s.1, y0))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(y0 + 1);
+    let span = |a: u64, d: u32| a.div_ceil(u64::from(d));
     if comps.iter().zip(&sub).any(|(c, s)| {
-        width.div_ceil(s.0 as u64) != c.1 as u64 || height.div_ceil(s.1 as u64) != c.2 as u64
+        span(x1, s.0) - span(x0, s.0) != u64::from(c.1)
+            || span(y1, s.1) - span(y0, s.1) != u64::from(c.2)
     }) {
+        let (width, height) = (x1 - x0, y1 - y0);
         return Err(PyValueError::new_err(format!(
             "component sizes do not agree with one image of {width} x {height} subsampled as given"
         )));
     }
-    let (Ok(width), Ok(height)) = (u32::try_from(width), u32::try_from(height)) else {
+    let (Ok(width), Ok(height)) = (u32::try_from(x1 - x0), u32::try_from(y1 - y0)) else {
         return Err(PyValueError::new_err("image too large"));
     };
     let alike = comps.len() >= 3 && sub[..3].iter().all(|&s| s == sub[0]);
     let params = engine::EncodeParams {
         width,
         height,
+        x0: origin.0,
+        y0: origin.1,
         tile_size: tiles,
+        tile_origin,
+        precincts,
         reversible: lossless,
         step: step.unwrap_or(1.0 / 256.0),
         levels,
@@ -786,7 +1055,11 @@ fn encode<'py>(
             } else {
                 channels.clone()
             },
-            ..Default::default()
+            icc_profile,
+            capture_resolution,
+            display_resolution,
+            xml,
+            uuid: xmp.map(|x| (XMP_UUID, x)).into_iter().collect(),
         },
         threads: self::threads(threads),
         layers: rates.unwrap_or_default(),

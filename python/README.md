@@ -34,7 +34,7 @@ crop = j2k.decode(data, area=(100, 50, 300, 250))        # x0, y0, x1, y1, full 
 j2k.info(data)                                           # dict: size, components, COD, JP2 boxes
 ```
 
-### `decode(data, *, reduce=0, layers=None, area=None, components=None, codestream=0, frame=0, apply_jp2=True, max_samples=None, threads=None)`
+### `decode(data, *, reduce=0, layers=None, area=None, components=None, codestream=0, frame=0, apply_jp2=True, max_samples=None, threads=None, to_srgb=False)`
 
 `data` is `bytes` (read without a copy), any other buffer (`bytearray`, `memoryview`, a numpy
 array; copied once), or a path. The result is `(height, width)` for one component and
@@ -49,11 +49,15 @@ chroma, say), the result is a list of 2-D arrays, one a component, each in its o
 - `codestream`: a JPX file's codestream (in an MJ2 frame, 1 is the second field).
 - `frame`: a Motion JPEG 2000 file's frame.
 - `apply_jp2`: map a JP2/JPX file's palette and channel definitions as OpenJPEG does. No colour
-  space conversion (sYCC, ICC) is done.
+  space conversion is done unless `to_srgb` asks for it.
+- `to_srgb`: deliver a file's colours in sRGB: through its ICC profile where it has one, from
+  sYCC where it says so (as Pillow does with YCbCr), as they are for sRGB and greyscale.
+  Subsampled sYCC and other enumerated spaces raise `UnsupportedError`; it needs `apply_jp2`
+  and no `components`.
 - `max_samples`: refuse (with `LimitError`) to deliver more samples than this.
 - `threads`: threads to decode on; by default every core.
 
-### `encode(array, *, lossless=True, step=None, rates=None, psnr=None, levels=5, ht=None, mixed=False, tiles=None, progression="LRCP", codeblock=(64, 64), precision=None, mct=None, subsampling=None, format="j2k", sop=False, eph=False, tlm=False, comment=None, threads=None) -> bytes`
+### `encode(array, *, ...)`
 
 `array` is uint8, uint16, uint32, int8, int16 or int32, `(height, width)` or
 `(height, width, components)`, or a list of 2-D arrays (one a component, possibly of different
@@ -69,8 +73,17 @@ bits and the bits the samples need for 32; `precision=` states fewer.
 - `tiles=(w, h)`, `progression` (LRCP, RLCP, RPCL, PCRL, CPRL), `codeblock=(w, h)` (powers of
   two), `levels`, `mct` (default on for three or more alike components), `sop`, `eph`, `tlm`,
   `comment`.
+- `origin=(x0, y0)`: the image's offset on the reference grid; `tile_origin=(x, y)`: the tile
+  grid's, at or before the image's (Pillow's `offset` and `tile_offset`).
+- `precincts`: `(w, h)` for every resolution, or a list of them, lowest resolution first (the
+  last repeated for the rest); powers of two (Pillow's `precinct_size`, though OpenJPEG halves
+  one size for each lower resolution where this repeats it).
 - `format`: `"j2k"` a bare codestream (HTJ2K too when `ht`), `"jp2"`, `"jph"`, or `"jpx"`.
-  JP2 and JPH files are grey or sRGB by the component count.
+  JP2 and JPH files are grey or sRGB by the component count, or `icc_profile`'s.
+- For JP2 and JPH files: `icc_profile` (bytes, a restricted profile, in place of the enumerated
+  colour space), `xml` (a str or a list of them, one box each), `xmp` (bytes or str, in the XMP
+  `uuid` box), `capture_resolution` and `display_resolution` (`(across, down)` in pixels per
+  metre; Pillow's `dpi` is the capture resolution times 0.0254).
 - `alpha`: what a file says the last component is: by default straight alpha of a 2nd or 4th
   component; `True` or `"straight"`, `"premultiplied"`, or `False` or `"none"` (all colour).
 - `threads`: by default every core; the output does not depend on it.
@@ -80,8 +93,11 @@ bits and the bits the samples need for 32; `precision=` states fewer.
 `format`, `codestreams` (or `frames` and `timescale` for MJ2), `width`, `height`, `origin`,
 `tile_size`, `tile_origin`, `tiles`, `components` (each `precision`, `signed`, `subsampling`,
 `width`, `height`), from the COD marker `progression`, `layers`, `levels`, `codeblock`,
-`reversible`, `mct`, `sop`, `eph`, `ht`, `mixed`, then `comments` and `jp2` (header boxes,
-colour space, ICC, channel definitions, component mapping, palette; None for a bare codestream).
+`reversible`, `mct`, `sop`, `eph`, `ht`, `mixed`, then `comments`, `jp2` (header boxes, colour
+space, `icc` and the `icc_profile` bytes, channel definitions, component mapping, palette, and
+`capture_resolution` and `display_resolution` in pixels per metre; None for a bare codestream),
+and a JP2, JPH or JPX file's top-level `xml` boxes (a list of str) and `xmp` packet (bytes or
+None).
 
 ### Motion JPEG 2000 and JPX
 
@@ -112,4 +128,6 @@ frame or component the file lacks, a reduction past the levels coded). Bad argum
 formats), lossy quality, layers, reduction and areas, subsampled components, MJ2 and JPX, the
 errors, and threads. Where Pillow has OpenJPEG, it is also used as a black-box reference:
 Pillow reads what this package writes, and this package reads what Pillow writes, sample for
-sample.
+sample, and with origins, tile origins and precincts both ways; its YCbCr rendering against
+`to_srgb`; its `dpi` against our resolution; and, where the Pillow has them, XML and XMP both
+ways.
