@@ -43,7 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy,rustfmt
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: conformance-data
           key: conformance-data-${{ hashFiles('scripts/fetch-conformance-data.sh') }}
@@ -150,7 +150,7 @@ jobs:
       - name: Install cargo-fuzz
         # The repository's rust-toolchain.toml (1.99.0) builds it; the targets run on nightly.
         run: cargo install --locked cargo-fuzz
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: fuzz/corpus
           key: fuzz-corpus-${{ github.run_id }}
@@ -195,7 +195,7 @@ jobs:
           components: clippy,rustfmt
       - name: OpenJPEG and FFmpeg
         run: sudo apt-get update && sudo apt-get install -y libopenjp2-tools ffmpeg
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         id: openjph
         with:
           path: ${{ runner.temp }}/openjph/bin
