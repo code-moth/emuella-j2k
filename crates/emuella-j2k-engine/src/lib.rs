@@ -305,15 +305,29 @@ pub fn decode_stoppable(
     params: &DecodeParams,
     stop: Option<&AtomicBool>,
 ) -> Result<Vec<Plane>> {
-    tile::decode(codestream, params, &Stop(stop))
+    match stop {
+        Some(flag) => decode_with_stop(codestream, params, &|| flag.load(Ordering::Relaxed)),
+        None => tile::decode(codestream, params, &Stop(None)),
+    }
 }
 
-pub(crate) struct Stop<'a>(Option<&'a AtomicBool>);
+/// [`decode`], stopping with [`Error::Stopped`] once `stop` returns true. The decode asks it
+/// where [`decode_stoppable`] reads its flag, on whichever of its threads is working, so a
+/// caller can stop on a deadline or a cancellation of its own without a flag to raise.
+pub fn decode_with_stop(
+    codestream: &Codestream<'_>,
+    params: &DecodeParams,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<Plane>> {
+    tile::decode(codestream, params, &Stop(Some(stop)))
+}
+
+pub(crate) struct Stop<'a>(Option<&'a (dyn Fn() -> bool + Sync)>);
 
 impl Stop<'_> {
     pub(crate) fn check(&self) -> Result<()> {
         match self.0 {
-            Some(flag) if flag.load(Ordering::Relaxed) => Err(Error::Stopped),
+            Some(stopped) if stopped() => Err(Error::Stopped),
             _ => Ok(()),
         }
     }

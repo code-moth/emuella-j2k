@@ -73,7 +73,11 @@ tile-parts of the tiles the area meets. Each `Plane` has `component`, `width`, `
 | `max_samples` | most samples the planes may hold together | no limit |
 
 To stop a decode from another thread, use `decode_stoppable(&cs, &params, Some(&flag))` with an
-`AtomicBool`; it returns `Error::Stopped` soon after the flag is raised.
+`AtomicBool`; it returns `Error::Stopped` soon after the flag is raised. To stop on a condition
+of your own, such as a deadline or a cancellation your application already tracks, use
+`decode_with_stop(&cs, &params, &|| deadline_passed())`: the decode calls the function where it
+would read the flag, on whichever of its threads is working, and returns `Error::Stopped` once
+it returns true. The function must be `Sync`.
 
 ### Reading from files and remote storage
 
