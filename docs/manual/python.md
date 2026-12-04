@@ -110,6 +110,9 @@ j2k.encode(half_floats_as_int16, nlt="binary-complement")  # Amendment 3's NLT
 j2k.encode(img, codeblock_style="bypass", bypass_extension=2)  # Annex P
 j2k.encode(img, dc_offsets=[100])                        # DC offsets (DCO), one a component
 j2k.encode(img, lossless=False, dead_zone=-0.25)         # dead-zone adjustment (Annex C)
+j2k.encode(img, lossless=False, tcq=True)                # trellis coded quantization (Annex D)
+j2k.encode(img, nlt=("gamma", 0.45, 4.5, 0.081, 1.099, 0.099))  # gamma-style NLT (Annex K)
+j2k.encode(img, nlt=("table", 0.0, 1.0, [0, 0.5, 0.75, 1]))   # table-style NLT
 ```
 
 Arrays may be uint8, uint16, uint32, int8, int16 or int32. The output does not depend on

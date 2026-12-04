@@ -940,7 +940,7 @@ fn part2_options_are_written_when_asked() {
     bad.kernel = 9;
     assert!(err(run(&bad)).contains("EJ2K_KERNEL_"));
     let mut bad = base();
-    bad.nlt = 1;
+    bad.nlt = 9;
     assert!(err(run(&bad)).contains("EJ2K_NLT_"));
     let mut bad = base();
     bad.bypass_extension = 1;
@@ -979,4 +979,36 @@ fn part2_options_are_written_when_asked() {
     // Refused with a lossless coding.
     o.reversible = 1;
     assert!(run(&o).is_err());
+    // Trellis coded quantization: style 10 and Rsiz 0x8004.
+    o.reversible = 0;
+    o.dead_zone = 0.0;
+    o.tcq = 1;
+    let coded = encode(&planes, 8, &o);
+    assert_eq!(coded.bytes()[6..8], [0x80, 0x04]);
+    let back = decode(coded.bytes(), 0, None).unwrap().planes();
+    for (b, p) in back.iter().zip(&planes) {
+        assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 4));
+    }
+    // Gamma- and table-style NLTs, lossless: within the curves' rounding.
+    let mut o = encode_options();
+    (o.width, o.height) = (32, 24);
+    let gamma = [0.45, 4.5, 0.081, 1.099, 0.099];
+    let table = [0.0, 1.0, 0.0, 0.5, 0.75, 1.0];
+    for (kind, params, within) in [
+        (EJ2K_NLT_GAMMA, &gamma[..], 2),
+        (EJ2K_NLT_TABLE, &table[..], 1),
+    ] {
+        o.nlt = kind;
+        o.nlt_params = params.as_ptr();
+        o.num_nlt_params = params.len();
+        let coded = encode(&planes, 8, &o);
+        assert!(coded.bytes().windows(2).any(|m| m == [0xff, 0x76]));
+        let back = decode(coded.bytes(), 0, None).unwrap().planes();
+        for (b, p) in back.iter().zip(&planes) {
+            assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= within));
+        }
+    }
+    o.num_nlt_params = 4;
+    o.nlt = EJ2K_NLT_GAMMA;
+    assert!(err(run(&o)).contains("nlt_params"));
 }

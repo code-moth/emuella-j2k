@@ -349,6 +349,8 @@ ej2k_status ej2k_image_interleave(const ej2k_image *image,
 
 /* Part 2 non-linear point transforms (ej2k_encode_options.nlt). */
 #define EJ2K_NLT_NONE 0
+#define EJ2K_NLT_GAMMA 1 /* nlt_params: E, S, T, A, B */
+#define EJ2K_NLT_TABLE 2 /* nlt_params: dmin, dmax, then the values */
 #define EJ2K_NLT_BINARY_COMPLEMENT 3 /* Amendment 3, of every signed component */
 
 /* One component to encode. The component's grid is
@@ -458,6 +460,12 @@ typedef struct ej2k_encode_options {
     /* With reversible 0, the dead-zone adjustment, -1 to below 1, of every
      * sub-band (variable scalar quantization, Annex C); 0 for Part 1's. */
     float dead_zone;
+    /* EJ2K_NLT_GAMMA's E, S, T, A and B, or EJ2K_NLT_TABLE's dmin, dmax and
+     * values (Annex K); the samples are mapped by the curve's inverse. */
+    const double *nlt_params;
+    size_t num_nlt_params;
+    /* With reversible 0, non-zero for trellis coded quantization (Annex D). */
+    uint32_t tcq;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

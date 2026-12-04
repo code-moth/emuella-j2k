@@ -104,6 +104,8 @@ fn header_constants_match() {
             "EJ2K_NLT_BINARY_COMPLEMENT",
             EJ2K_NLT_BINARY_COMPLEMENT.into(),
         ),
+        ("EJ2K_NLT_GAMMA", EJ2K_NLT_GAMMA.into()),
+        ("EJ2K_NLT_TABLE", EJ2K_NLT_TABLE.into()),
     ];
     let text = without_comments(&header());
     let mut defined = Vec::new();
@@ -146,10 +148,11 @@ fn structure_layout() {
         assert_eq!(size_of::<ej2k_component>(), 32);
         // alpha, plt, color_space and cinema appended, then the Part 2 options: five
         // pointer-and-count pairs, kernel, nlt and bypass_extension (padded to 8), then
-        // dc_offsets and its count, and dead_zone (padded to 8).
+        // dc_offsets and its count, and dead_zone (padded to 8), then nlt_params and its
+        // count, and tcq (padded to 8).
         assert_eq!(
             size_of::<ej2k_encode_options>(),
-            26 * 4 + 9 * 8 + 16 + 10 * 8 + 3 * 4 + 4 + 2 * 8 + 8
+            26 * 4 + 9 * 8 + 16 + 10 * 8 + 3 * 4 + 4 + 2 * 8 + 8 + 2 * 8 + 8
         );
         assert_eq!(
             std::mem::offset_of!(ej2k_encode_options, decomposition),

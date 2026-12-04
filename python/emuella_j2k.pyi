@@ -151,10 +151,14 @@ def encode(
     sub_levels: Sequence[int] | tuple[Sequence[int], Sequence[int]] | None = None,
     kernel: Literal["rev53", "irv53", "irv97"] | None = None,
     array_mct: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
-    nlt: Literal["binary-complement"] | None = None,
+    nlt: Literal["binary-complement"]
+    | tuple[Literal["gamma"], float, float, float, float, float]
+    | tuple[Literal["table"], float, float, Sequence[float]]
+    | None = None,
     bypass_extension: int = 0,
     dc_offsets: Sequence[int] | None = None,
     dead_zone: float = 0.0,
+    tcq: bool = False,
 ) -> bytes:
     """Encode an image.
 
@@ -206,7 +210,10 @@ def encode(
     ``bypass_extension`` 1 to 3, with 'bypass', raw passes from an earlier bit-plane
     (Annex P); ``dc_offsets``, one a component, subtracted in place of the level shift (DCO,
     Annex B); and ``dead_zone``, the dead-zone adjustment -1 to below 1 of a lossy coding
-    (variable scalar quantization, Annex C).
+    (variable scalar quantization, Annex C); ``tcq``, trellis coded quantization of a lossy
+    coding (Annex D). ``nlt`` may also be ``('gamma', E, S, T, A, B)`` or ``('table', dmin,
+    dmax, values)`` (Annex K): the samples are mapped by the inverse of the curve the decoder
+    applies.
     """
 
 class Mj2FrameInfo(TypedDict):

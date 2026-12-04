@@ -296,15 +296,37 @@ pub fn encode(
             offsets.into_iter().map(|v| v as f32).collect(),
         ));
     }
+    let nlt_params = numbers(&options, "nltParams")?.unwrap_or_default();
     o.nlt = match text("nlt")?.as_deref() {
-        None | Some("none") => false,
-        Some("binary-complement") => true,
+        None | Some("none") => None,
+        Some("binary-complement") => Some(emuella_j2k_engine::NonLinearity::BinaryComplement),
+        Some("gamma") => match nlt_params[..] {
+            [e, s, t, a, b] => Some(emuella_j2k_engine::NonLinearity::Gamma { e, s, t, a, b }),
+            _ => {
+                return Err(JsError::new(
+                    "option nlt gamma takes nltParams [E, S, T, A, B]",
+                ));
+            }
+        },
+        Some("table") => match &nlt_params[..] {
+            [dmin, dmax, values @ ..] => Some(emuella_j2k_engine::NonLinearity::Lut {
+                dmin: *dmin,
+                dmax: *dmax,
+                values: values.to_vec(),
+            }),
+            _ => {
+                return Err(JsError::new(
+                    "option nlt table takes nltParams [dmin, dmax, ...values]",
+                ));
+            }
+        },
         Some(other) => {
             return Err(JsError::new(&format!(
-                "option nlt {other} is not \"binary-complement\""
+                "option nlt {other} is not \"binary-complement\", \"gamma\" or \"table\""
             )));
         }
     };
+    o.tcq = field(&options, "tcq")?.is_some_and(|v| v.is_truthy());
     o.bypass_extension = whole(&options, "bypassExtension", 3.0)?.unwrap_or(0) as u8;
     if let Some(offsets) = numbers(&options, "dcOffsets")? {
         o.dc_offsets = offsets

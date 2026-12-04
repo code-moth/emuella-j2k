@@ -101,14 +101,18 @@ Part 2 (JPEG 2000 extensions):
                              sub-levels, 1 to 3, finest first (the last for the levels
                              past it), then the splits sub-band by sub-band: 0 whole, 1 both
                              ways, 2 across only, 3 down only (default: both ways)
-      --nlt <type>           A non-linear point transform of every component; only
-                             binary-complement (Amendment 3), for signed components
+      --nlt <type>           A non-linear point transform of every component:
+                             binary-complement (Amendment 3, signed components),
+                             gamma:<E>,<S>,<T>,<A>,<B> (Tnlt 1) or
+                             table:<dmin>,<dmax>:<v0>,<v1>,... (Tnlt 2, values 0 to 1 running
+                             one way); the samples are mapped by the curve's inverse
       --bypass-extension <n> With --style bypass, raw passes from the (n+1)th significant
                              bit-plane, n 1 to 3, instead of the 5th (Annex P)
       --dc-offsets <o,...>   Variable DC offsets (DCO), one a component, subtracted in
                              place of the level shift (Annex B)
       --dead-zone <nz>       With --irreversible, the dead-zone adjustment, -1 to below 1,
                              of every sub-band (variable scalar quantization, Annex C)
+      --tcq                  With --irreversible, trellis coded quantization (Annex D)
 
 JP2 and JPH boxes:
       --icc <file>           An ICC profile in place of the enumerated colour space
@@ -272,17 +276,44 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
             });
         }
         "--nlt" => {
-            p.nlt = match a.value(flag)?.to_ascii_lowercase().as_str() {
-                "binary-complement" | "complement" | "3" => {
-                    Some(engine::NonLinearity::BinaryComplement)
+            let v = a.value(flag)?.to_ascii_lowercase();
+            p.nlt = match v.split_once(':') {
+                Some(("gamma", params)) => {
+                    let [e, s, t, a, b] = args::list::<f64>(flag, params)?[..] else {
+                        return usage(format!("{flag}: gamma takes E,S,T,A,B"));
+                    };
+                    Some(engine::NonLinearity::Gamma { e, s, t, a, b })
                 }
-                "none" | "0" => None,
-                other => return usage(format!("{flag}: `{other}` is not binary-complement")),
+                Some(("table", rest)) => {
+                    let Some((span, values)) = rest.split_once(':') else {
+                        return usage(format!("{flag}: table takes <dmin>,<dmax>:<values>"));
+                    };
+                    let [dmin, dmax] = args::list::<f64>(flag, span)?[..] else {
+                        return usage(format!("{flag}: table takes <dmin>,<dmax>:<values>"));
+                    };
+                    Some(engine::NonLinearity::Lut {
+                        dmin,
+                        dmax,
+                        values: args::list(flag, values)?,
+                    })
+                }
+                _ => match v.as_str() {
+                    "binary-complement" | "complement" | "3" => {
+                        Some(engine::NonLinearity::BinaryComplement)
+                    }
+                    "none" | "0" => None,
+                    other => {
+                        return usage(format!(
+                            "{flag}: `{other}` is not binary-complement, gamma:... or table:..."
+                        ));
+                    }
+                },
             }
         }
         "--bypass-extension" => p.bypass_extension = a.parse(flag)?,
         "--dc-offsets" => p.dc_offsets = args::list(flag, &a.value(flag)?)?,
         "--dead-zone" => p.dead_zone = a.parse(flag)?,
+        "--tcq" => p.tcq = true,
         "--icc" => p.jp2_boxes.icc_profile = Some(read_file(&a.path(flag)?)?),
         "--capture-dpi" => p.jp2_boxes.capture_resolution = Some(dpi(flag, &a.value(flag)?)?),
         "--display-dpi" => p.jp2_boxes.display_resolution = Some(dpi(flag, &a.value(flag)?)?),

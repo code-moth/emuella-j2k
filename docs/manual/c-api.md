@@ -106,11 +106,13 @@ For an MJ2 frame of two fields, `ej2k_open` with no flags decodes both fields wo
 | `decomposition`, `num_decomposition` | Part 2 DFS: each level's split, finest first (1 both ways, 2 across, 3 down); sets the levels (appended after ABI version 1, as are the rows below) | none |
 | `sub_levels_most`, `sub_levels_splits` (+ counts) | Part 2 ADS: each level's most sub-levels (1–3, finest first), then each sub-band's split (0 whole, 1 both ways, 2 across, 3 down) | none |
 | `kernel` | `EJ2K_KERNEL_REV53`, `_IRV53`, `_IRV97`: the wavelet as a Part 2 arbitrary kernel (ATK) | `EJ2K_KERNEL_NONE` |
-| `nlt` | `EJ2K_NLT_BINARY_COMPLEMENT`: Amendment 3's NLT of every signed component | `EJ2K_NLT_NONE` |
+| `nlt` | `EJ2K_NLT_BINARY_COMPLEMENT`: Amendment 3's NLT of every signed component; `EJ2K_NLT_GAMMA` or `EJ2K_NLT_TABLE` with `nlt_params` | `EJ2K_NLT_NONE` |
 | `array_mct`, `array_mct_offsets` (+ counts) | an irreversible array-based component transform (with `reversible` 0): decoding matrix row by row, and offsets (none: the level shifts) | none |
 | `bypass_extension` | 1 to 3 with bypass in `code_block_style`: raw passes from an earlier bit-plane (Annex P) | 0 |
 | `dc_offsets`, `num_dc_offsets` | variable DC offsets (DCO, Annex B), one a component, in place of the level shift | none |
 | `dead_zone` | with `reversible` 0, the dead-zone adjustment, -1 to below 1 (Annex C) | 0 |
+| `nlt_params`, `num_nlt_params` | `EJ2K_NLT_GAMMA`'s E, S, T, A, B, or `EJ2K_NLT_TABLE`'s dmin, dmax and values (Annex K) | none |
+| `tcq` | with `reversible` 0, non-zero for trellis coded quantization (Annex D) | 0 |
 
 Each `ej2k_component` gives `samples` (int32, row by row), `stride` (0: the width), `precision`
 (1–31), `is_signed`, `dx`, `dy`. A subsampled component holds

@@ -666,14 +666,17 @@ pub struct EncodeOptions {
     /// An irreversible array-based component transform: its decoding matrix row by row, and
     /// offsets (empty: the level shifts).
     pub array_mct: Option<(Vec<f32>, Vec<f32>)>,
-    /// Amendment 3's binary-complement NLT (signed components only; these are unsigned).
-    pub nlt: bool,
+    /// Part 2's non-linear point transform: Amendment 3's binary complement (of signed
+    /// components only; these are unsigned), or the gamma or table styles.
+    pub nlt: Option<engine::NonLinearity>,
     /// With bypass, raw passes from an earlier bit-plane, 1 to 3 (Annex P).
     pub bypass_extension: u8,
     /// Part 2's variable DC offsets (DCO), one a channel, in place of the level shift.
     pub dc_offsets: Vec<i32>,
     /// A lossy coding's dead-zone adjustment, -1 to below 1 (Annex C).
     pub dead_zone: f32,
+    /// Trellis coded quantization of a lossy coding (Annex D).
+    pub tcq: bool,
 }
 
 impl Default for EncodeOptions {
@@ -700,10 +703,11 @@ impl Default for EncodeOptions {
             sub_levels: None,
             kernel: None,
             array_mct: None,
-            nlt: false,
+            nlt: None,
             bypass_extension: 0,
             dc_offsets: Vec::new(),
             dead_zone: 0.0,
+            tcq: false,
         }
     }
 }
@@ -828,12 +832,11 @@ pub fn encode(
             offsets,
         });
     }
-    if options.nlt {
-        params.nlt = Some(engine::NonLinearity::BinaryComplement);
-    }
+    params.nlt = options.nlt.clone();
     params.bypass_extension = options.bypass_extension;
     params.dc_offsets = options.dc_offsets.clone();
     params.dead_zone = options.dead_zone;
+    params.tcq = options.tcq;
     engine::encode(&components, &params).map_err(|e| e.to_string())
 }
 
@@ -906,7 +909,7 @@ mod tests {
             EncodeOptions {
                 code_block_style: Some("bypass".into()),
                 bypass_extension: 3,
-                nlt: true,
+                nlt: Some(engine::NonLinearity::BinaryComplement),
                 ..EncodeOptions::default()
             },
             EncodeOptions {
@@ -947,6 +950,35 @@ mod tests {
             panic!("8-bit samples");
         };
         assert!(back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 4));
+        // Trellis coded quantization, and a gamma-style NLT.
+        for o in [
+            EncodeOptions {
+                lossless: false,
+                step: Some(1.0 / 1024.0),
+                tcq: true,
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                nlt: Some(engine::NonLinearity::Gamma {
+                    e: 0.45,
+                    s: 4.5,
+                    t: 0.081,
+                    a: 1.099,
+                    b: 0.099,
+                }),
+                ..EncodeOptions::default()
+            },
+        ] {
+            let file = encode(Pixels::U8(&px), 37, 21, &o).unwrap();
+            let Samples::U8(back) = decode(&file, &DecodeOptions::default()).unwrap().samples
+            else {
+                panic!("8-bit samples");
+            };
+            assert!(
+                back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 4),
+                "{o:?}"
+            );
+        }
         // Refused: unknown names, an extension without bypass.
         for o in [
             EncodeOptions {

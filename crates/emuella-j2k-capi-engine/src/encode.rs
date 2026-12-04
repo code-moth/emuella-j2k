@@ -61,6 +61,10 @@ pub const EJ2K_KERNEL_IRV97: u32 = 3;
 
 /// No non-linear point transform.
 pub const EJ2K_NLT_NONE: u32 = 0;
+/// The gamma-style transform (Tnlt 1): `nlt_params` E, S, T, A and B.
+pub const EJ2K_NLT_GAMMA: u32 = 1;
+/// The table-style transform (Tnlt 2): `nlt_params` dmin, dmax, then the values.
+pub const EJ2K_NLT_TABLE: u32 = 2;
 /// Amendment 3's binary complement (Tnlt 3) of every signed component.
 pub const EJ2K_NLT_BINARY_COMPLEMENT: u32 = 3;
 
@@ -156,6 +160,13 @@ pub struct ej2k_encode_options {
     /// Appended after ABI version 1: the dead-zone adjustment, -1 to below 1, of every
     /// sub-band of an irreversible coding (Part 2 Annex C); 0 for Part 1's dead-zone.
     pub dead_zone: f32,
+    /// Appended after ABI version 1: `EJ2K_NLT_GAMMA`'s E, S, T, A and B, or
+    /// `EJ2K_NLT_TABLE`'s dmin, dmax and values (Part 2 Annex K).
+    pub nlt_params: *const f64,
+    pub num_nlt_params: usize,
+    /// Appended after ABI version 1: non-zero for trellis coded quantization of an
+    /// irreversible coding (Part 2 Annex D).
+    pub tcq: u32,
 }
 
 impl Default for ej2k_encode_options {
@@ -219,6 +230,9 @@ impl Default for ej2k_encode_options {
             dc_offsets: std::ptr::null(),
             num_dc_offsets: 0,
             dead_zone: 0.0,
+            nlt_params: std::ptr::null(),
+            num_nlt_params: 0,
+            tcq: 0,
         }
     }
 }
@@ -291,6 +305,8 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
     // SAFETY: the caller's contract, for each pointer and its count.
     // SAFETY: the caller's contract, for the pointer and its count.
     let dc_offsets = unsafe { slice(o.dc_offsets, o.num_dc_offsets, "dc_offsets")? };
+    // SAFETY: the caller's contract, for the pointer and its count.
+    let nlt_params = unsafe { slice(o.nlt_params, o.num_nlt_params, "nlt_params")? };
     let (decomposition, most, splits, matrix, offsets) = unsafe {
         (
             slice(o.decomposition, o.num_decomposition, "decomposition")?,
@@ -318,6 +334,18 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
     let nlt = match o.nlt {
         EJ2K_NLT_NONE => None,
         EJ2K_NLT_BINARY_COMPLEMENT => Some(NonLinearity::BinaryComplement),
+        EJ2K_NLT_GAMMA => match *nlt_params {
+            [e, s, t, a, b] => Some(NonLinearity::Gamma { e, s, t, a, b }),
+            _ => return argument("EJ2K_NLT_GAMMA takes five nlt_params: E, S, T, A, B"),
+        },
+        EJ2K_NLT_TABLE => match nlt_params {
+            [dmin, dmax, values @ ..] => Some(NonLinearity::Lut {
+                dmin: *dmin,
+                dmax: *dmax,
+                values: values.to_vec(),
+            }),
+            _ => return argument("EJ2K_NLT_TABLE takes nlt_params dmin, dmax and the values"),
+        },
         n => return argument(format!("nlt {n} is none of EJ2K_NLT_*")),
     };
     if !splits.is_empty() && most.is_empty() {
@@ -396,6 +424,7 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
         bypass_extension: small(o.bypass_extension, "bypass_extension")?,
         dc_offsets: dc_offsets.to_vec(),
         dead_zone: o.dead_zone,
+        tcq: o.tcq != 0,
         ..defaults
     };
     // A decomposition has one split a level, so it sets the levels.

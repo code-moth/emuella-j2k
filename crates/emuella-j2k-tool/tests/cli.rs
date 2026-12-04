@@ -367,7 +367,8 @@ fn part2_options_round_trip_losslessly() {
     let bad = dir.join("bad.j2k");
     for opts in [
         &["--bypass-extension", "1"][..],
-        &["--nlt", "gamma"],
+        &["--nlt", "gamma:1,2"],
+        &["--tcq"],
         &["--sub-levels", "4"],
         &["--dc-offsets", "1,2"],
         &["--dead-zone", "0.25"],
@@ -393,6 +394,20 @@ fn part2_options_round_trip_losslessly() {
         &"-0.25",
     ]);
     ok(&[&"decode", &coded, &"-o", &dir.join("dz.pgx"), &"-q"]);
+    // Trellis coded quantization, and gamma- and table-style NLTs: decoded.
+    for opts in [
+        &["--step", "1/1024", "--tcq"][..],
+        &["--nlt", "gamma:0.45,4.5,0.081,1.099,0.099"],
+        &["--nlt", "table:0,1:0,0.5,0.75,1"],
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"encode", &input, &"-o", &coded, &"-q"];
+        for o in opts {
+            args.push(o);
+        }
+        ok(&args);
+        ok(&[&"decode", &coded, &"-o", &dir.join("dz.pgx"), &"-q"]);
+    }
 }
 
 #[test]

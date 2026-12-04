@@ -907,7 +907,7 @@ fn part2_options(
     sub_levels: Option<&Bound<'_, PyAny>>,
     kernel: Option<&str>,
     array_mct: Option<&Bound<'_, PyAny>>,
-    nlt: Option<&str>,
+    nlt: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Part2> {
     let mut bits = 0;
     for name in style.unwrap_or_default().split(',').map(str::trim) {
@@ -976,13 +976,50 @@ fn part2_options(
             Some(engine::ArrayMct { matrix, offsets })
         }
     };
-    let nlt = match nlt.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("none") => None,
-        Some("binary-complement" | "complement") => Some(engine::NonLinearity::BinaryComplement),
-        Some(other) => {
-            return Err(PyValueError::new_err(format!(
-                "nlt {other:?} is not 'binary-complement'"
-            )));
+    // 'binary-complement', ('gamma', E, S, T, A, B) or ('table', dmin, dmax, values).
+    let nlt = match nlt.filter(|n| !n.is_none()) {
+        None => None,
+        Some(n) => {
+            if let Ok(name) = n.extract::<String>() {
+                match name.to_ascii_lowercase().as_str() {
+                    "none" => None,
+                    "binary-complement" | "complement" => {
+                        Some(engine::NonLinearity::BinaryComplement)
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "nlt {other:?} is not 'binary-complement', ('gamma', E, S, T, A, \
+                             B) or ('table', dmin, dmax, values)"
+                        )));
+                    }
+                }
+            } else if let Ok((_, e, s, t, a, b)) = n
+                .extract::<(String, f64, f64, f64, f64, f64)>()
+                .and_then(|g| {
+                    if g.0.eq_ignore_ascii_case("gamma") {
+                        Ok(g)
+                    } else {
+                        Err(PyValueError::new_err(""))
+                    }
+                })
+            {
+                Some(engine::NonLinearity::Gamma { e, s, t, a, b })
+            } else if let Ok((_, dmin, dmax, values)) =
+                n.extract::<(String, f64, f64, Vec<f64>)>().and_then(|g| {
+                    if g.0.eq_ignore_ascii_case("table") {
+                        Ok(g)
+                    } else {
+                        Err(PyValueError::new_err(""))
+                    }
+                })
+            {
+                Some(engine::NonLinearity::Lut { dmin, dmax, values })
+            } else {
+                return Err(PyTypeError::new_err(
+                    "nlt is 'binary-complement', ('gamma', E, S, T, A, B) or ('table', dmin, \
+                     dmax, values)",
+                ));
+            }
         }
     };
     Ok(Part2 {
@@ -1002,7 +1039,7 @@ fn part2_options(
     origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
     capture_resolution=None, display_resolution=None, color_space=None, cinema_mode=None,
     codeblock_style=None, decomposition=None, sub_levels=None, kernel=None, array_mct=None,
-    nlt=None, bypass_extension=0, dc_offsets=None, dead_zone=0.0))]
+    nlt=None, bypass_extension=0, dc_offsets=None, dead_zone=0.0, tcq=false))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -1043,10 +1080,11 @@ fn encode<'py>(
     sub_levels: Option<&Bound<'py, PyAny>>,
     kernel: Option<&str>,
     array_mct: Option<&Bound<'py, PyAny>>,
-    nlt: Option<&str>,
+    nlt: Option<&Bound<'py, PyAny>>,
     bypass_extension: u8,
     dc_offsets: Option<Vec<i32>>,
     dead_zone: f32,
+    tcq: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let part2 = part2_options(codeblock_style, sub_levels, kernel, array_mct, nlt)?;
     let format = format.to_ascii_lowercase();
@@ -1261,6 +1299,7 @@ fn encode<'py>(
         bypass_extension,
         dc_offsets: dc_offsets.unwrap_or_default(),
         dead_zone,
+        tcq,
         ..Default::default()
     };
     let params = if let Some(cinema) = cinema {

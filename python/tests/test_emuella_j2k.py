@@ -352,6 +352,18 @@ def test_part2_array_mct_and_kernel():
         j2k.encode(a, dead_zone=0.25)
     with pytest.raises(j2k.J2kError):
         j2k.encode(a, dc_offsets=[1, 2])
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, tcq=True))
+    assert np.abs(out.astype(int) - a.astype(int)).max() <= 4
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, tcq=True)
+    ramp = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    gamma = ("gamma", 0.45, 4.5, 0.081, 1.099, 0.099)
+    out = j2k.decode(j2k.encode(ramp, nlt=gamma))
+    assert np.abs(out.astype(int) - ramp.astype(int)).max() <= 2
+    out = j2k.decode(j2k.encode(ramp, nlt=("table", 0.0, 1.0, [0.0, 0.5, 0.75, 1.0])))
+    assert np.abs(out.astype(int) - ramp.astype(int)).max() <= 1
+    with pytest.raises(TypeError):
+        j2k.encode(ramp, nlt=("gamma", 1.0))
 
 
 def test_errors():
