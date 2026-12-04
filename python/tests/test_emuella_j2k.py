@@ -307,6 +307,113 @@ def test_jpx_round_trip(fragment_size):
         j2k.decode(data, codestream=3)
 
 
+def test_jpx_layers_composition_and_extensions():
+    grey = [j2k.encode(np.full((8, 8), v, np.uint8)) for v in (1, 10, 11, 12, 13)]
+    life = lambda ticks, persist: {"life": (ticks, persist)}
+    data = j2k.jpx_write(
+        grey,
+        layers=[
+            {
+                "codestreams": [(0, 1, 1, 0, 0)],
+                "pixel_formats": ["fixed:4"],
+                "colour_params": (9, 16, 9, False),
+            }
+        ],
+        composition={
+            "width": 8,
+            "height": 8,
+            "sets": [{"tick": 10, "instructions": [{"life": (1, True), "rotation": (1, True)}]}],
+        },
+        extensions=[
+            {
+                "repeat": 2,
+                "codestreams": 2,
+                "groups": [
+                    {"layers": [{"codestreams": [1]}], "sets": [
+                        {"repeat": 65535, "tick": 10, "instructions": [life(2, False)]}
+                    ]},
+                    {"layers": [{"codestreams": [2]}]},
+                ],
+                "life_start_ms": 10,
+            }
+        ],
+        multiple_codestreams=True,
+    )
+    assert j2k.jpx_codestreams(data) == grey
+    for box in (b"comp", b"jclx", b"jlxi", b"j2cx", b"j2ci", b"pxfm", b"creg"):
+        assert box in data, box
+    for k, v in enumerate((1, 10, 11, 12, 13)):
+        assert (j2k.decode(data, codestream=k) == v).all()
+    # Misspelt keys, wrong types and what the writer refuses.
+    with pytest.raises(ValueError):
+        j2k.jpx_write(grey[:1], layers=[{"codestream": [0]}])
+    with pytest.raises(TypeError):
+        j2k.jpx_write(grey[:1], composition={"width": 8, "height": 8, "sets": [{"tick": "x"}]})
+    with pytest.raises(ValueError):
+        j2k.jpx_write(grey[:1], layers=[{"pixel_formats": ["octal"]}])
+    with pytest.raises(j2k.RequestError):
+        j2k.jpx_write(grey, extensions=[{"repeat": 2, "codestreams": 2, "groups": [{"layers": [{}]}]}])
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(codeblock_style="reset,causal,segmark"),
+        dict(decomposition=[1, 2, 3, 1]),
+        dict(sub_levels=[2]),
+        dict(sub_levels=([3, 1], [3, 2, 0, 3, 0, 0, 2, 0, 3])),
+        dict(kernel="rev53", decomposition=[1, 1, 2]),
+        dict(nlt="binary-complement"),
+        dict(codeblock_style="bypass", bypass_extension=2),
+        dict(dc_offsets=[-300]),
+    ],
+)
+def test_part2_options_lossless(kw):
+    a = RNG.integers(-2048, 2048, size=(29, 35), dtype=np.int16)
+    out = j2k.decode(j2k.encode(a, precision=12, **kw))
+    np.testing.assert_array_equal(out, a)
+
+
+def test_part2_array_mct_and_kernel():
+    a = smooth(32, 32, 3)
+    # A decoding matrix that undoes nothing much: the identity with a little mixing.
+    m = [1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0]
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, array_mct=m, mct=False))
+    assert out.shape == a.shape
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, kernel="irv97"))
+    assert np.abs(out.astype(int) - a.astype(int)).max() <= 3
+    with pytest.raises(ValueError):
+        j2k.encode(a, array_mct=m)
+    with pytest.raises(ValueError):
+        j2k.encode(a, kernel="haar")
+    with pytest.raises(ValueError):
+        j2k.encode(a, nlt="gamma")
+    with pytest.raises(ValueError):
+        j2k.encode(a, codeblock_style="fast")
+    with pytest.raises(TypeError):
+        j2k.encode(a, sub_levels="two")
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, bypass_extension=1)
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, dead_zone=-0.25))
+    assert np.abs(out.astype(int) - a.astype(int)).max() <= 4
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, dead_zone=0.25)
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, dc_offsets=[1, 2])
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, tcq=True))
+    assert np.abs(out.astype(int) - a.astype(int)).max() <= 4
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, tcq=True)
+    ramp = np.arange(256, dtype=np.uint8).reshape(16, 16)
+    gamma = ("gamma", 0.45, 4.5, 0.081, 1.099, 0.099)
+    out = j2k.decode(j2k.encode(ramp, nlt=gamma))
+    assert np.abs(out.astype(int) - ramp.astype(int)).max() <= 2
+    out = j2k.decode(j2k.encode(ramp, nlt=("table", 0.0, 1.0, [0.0, 0.5, 0.75, 1.0])))
+    assert np.abs(out.astype(int) - ramp.astype(int)).max() <= 1
+    with pytest.raises(TypeError):
+        j2k.encode(ramp, nlt=("gamma", 1.0))
+
+
 def test_errors():
     data = j2k.encode(smooth(40, 40, 3))
     assert issubclass(j2k.TruncatedError, j2k.CorruptError)

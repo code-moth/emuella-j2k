@@ -168,12 +168,26 @@ impl<const BACK: bool> LsbBits<'_, BACK> {
                     .map(|b| u64::from_le_bytes(b.try_into().expect("eight bytes")))
             };
             if let Some(word) = word {
-                let byte = |j: usize| (word >> (8 * j)) as u8;
-                let stuffs = if BACK {
-                    (self.unstuff && byte(0) & 0x7f == 0x7f)
-                        || (1..take).any(|j| byte(j - 1) > 0x8f && byte(j) & 0x7f == 0x7f)
+                // Whether any of the bytes taken holds seven bits, a byte's flag in its top
+                // bit: backward, a byte whose low seven bits are set after one above 0x8F;
+                // forward, any byte after an 0xFF. The bytes are tested together, each
+                // sum staying within its byte.
+                const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+                const TOP: u64 = 0x8080_8080_8080_8080;
+                // Bytes 1 to take - 1: the bytes whose byte before them is tested.
+                let after = if take >= 8 {
+                    u64::MAX << 8
                 } else {
-                    (1..take).any(|j| byte(j - 1) == 0xff)
+                    ((1_u64 << (8 * take)) - 1) & !0xff
+                };
+                let stuffs = if BACK {
+                    let low7_set = ((word & LOW7) + 0x0101_0101_0101_0101) & TOP;
+                    let above_8f = word & TOP & ((word & 0x7070_7070_7070_7070) + LOW7);
+                    (self.unstuff && low7_set & 0x80 != 0)
+                        || (above_8f << 8) & low7_set & after != 0
+                } else {
+                    let ff = ((word & LOW7) + 0x0101_0101_0101_0101) & word & TOP;
+                    (ff << 8) & after != 0
                 };
                 if !stuffs {
                     let bits = take * 8;
@@ -345,13 +359,7 @@ pub(crate) fn decode(
     let tables = tables();
 
     if passes <= 1 {
-        // Blocks of two bits a sample or more, most of whose samples are significant, are
-        // decoded without branching on each sample's significance.
-        return if 4 * lcup >= w * h {
-            cleanup_alone::<true>(&mut magsgn, &mut mel, &mut vlc, tables, p, w, h, out)
-        } else {
-            cleanup_alone::<false>(&mut magsgn, &mut mel, &mut vlc, tables, p, w, h, out)
-        };
+        return cleanup_alone(&mut magsgn, &mut mel, &mut vlc, tables, p, w, h, out);
     }
     let n = w * h;
     let mut sig = vec![false; n];
@@ -581,11 +589,86 @@ pub(crate) fn decode(
     Ok(())
 }
 
+/// A UVLC prefix (Table 3) from the low bits of `b`: its value, its length in bits, and the
+/// length of the suffix after it.
+const fn uvlc_prefix(b: u32) -> (u32, u32, u32) {
+    if b & 1 == 1 {
+        (1, 1, 0)
+    } else if b & 2 == 2 {
+        (2, 2, 0)
+    } else if b & 4 == 4 {
+        (3, 3, 1)
+    } else {
+        (5, 3, 5)
+    }
+}
+
+/// The UVLC prefixes of a quad pair (clause 7.3.6) at once, by mode and the next six VLC
+/// bits. The mode's bit 0 is set where the first quad has u_off, bit 1 where the second has,
+/// bit 2 in the first line pair where both have and MEL's event was 0 (the second prefix then
+/// one bit where the first exceeds 2). Each word: the prefix bits taken (bits 0 to 2), then
+/// each quad's prefix value and suffix length (three bits each).
+const UVLC: [u16; 512] = {
+    let mut t = [0_u16; 512];
+    let mut mode = 0;
+    while mode < 8 {
+        let mut bits = 0;
+        while bits < 64 {
+            let b = bits as u32;
+            let (taken, v0, s0, v1, s1) = match mode {
+                1 => {
+                    let (v, l, s) = uvlc_prefix(b);
+                    (l, v, s, 0, 0)
+                }
+                2 => {
+                    let (v, l, s) = uvlc_prefix(b);
+                    (l, 0, 0, v, s)
+                }
+                3 => {
+                    let (v0, l0, s0) = uvlc_prefix(b);
+                    let (v1, l1, s1) = uvlc_prefix(b >> l0);
+                    (l0 + l1, v0, s0, v1, s1)
+                }
+                7 => {
+                    let (v0, l0, s0) = uvlc_prefix(b);
+                    if v0 > 2 {
+                        (l0 + 1, v0, s0, 1 + ((b >> l0) & 1), 0)
+                    } else {
+                        let (v1, l1, s1) = uvlc_prefix(b >> l0);
+                        (l0 + l1, v0, s0, v1, s1)
+                    }
+                }
+                _ => (0, 0, 0, 0, 0),
+            };
+            t[mode << 6 | bits] = (taken | v0 << 3 | s0 << 6 | v1 << 9 | s1 << 12) as u16;
+            bits += 1;
+        }
+        mode += 1;
+    }
+    t
+};
+
+impl LsbBits<'_, false> {
+    /// At least `n` bits held, `n` at most 56.
+    #[inline(always)]
+    fn ensure(&mut self, n: u32) {
+        if self.count < n {
+            self.fill();
+        }
+    }
+}
+
 /// The cleanup pass alone, each quad row's samples onto the end of `out` as it ends, keeping
 /// no more than the row above it: the significance and exponents its contexts read.
 /// The streams are read as [`decode`] reads them, so the coefficients are its own.
+///
+/// Each quad row is decoded in two passes, as the streams allow: its CxtVLC codewords, MEL
+/// events and UVLC u values first, quad pair by quad pair (their contexts need only the
+/// significance of the row above and of the quad to the left), then its MagSgn bits, quad by
+/// quad (their κ needs the exponents of the row above). Two serial bit streams and their
+/// branches are then not interleaved sample by sample.
 #[allow(clippy::too_many_arguments)]
-fn cleanup_alone<const DENSE: bool>(
+fn cleanup_alone(
     magsgn: &mut LsbBits<'_, false>,
     mel: &mut Mel<'_>,
     vlc: &mut LsbBits<'_, true>,
@@ -612,34 +695,35 @@ fn cleanup_alone<const DENSE: bool>(
         let (r, last_row) = (2 * qy, 2 * qy + 1 >= h);
         below_sig.fill(false);
         below_exp.fill(0);
+        // The context of quad `q`, the word of the quad to its left being `left`.
+        let context = |q: usize, left: u16| -> u32 {
+            let rho = (left >> 4) & 15;
+            if initial {
+                u32::from(rho & 3 != 0)
+                    | (u32::from(rho >> 2 & 1) << 1)
+                    | (u32::from(rho >> 3 & 1) << 2)
+            } else {
+                // The left quad's right column, where it lies in the block. Columns are
+                // shifted by one, so x - 1 is index x.
+                let rho = if last_row { rho & 5 } else { rho };
+                let x = 2 * q;
+                u32::from(above_sig[x] | above_sig[x + 1])
+                    | (u32::from(rho & 12 != 0) << 1)
+                    | (u32::from(above_sig[x + 2] | above_sig[x + 3]) << 2)
+            }
+        };
+        // Pass one: codewords, MEL events and u values.
+        let mut left = 0_u16;
         let mut qx = 0;
         while qx < qw {
-            let pair_end = (qx + 2).min(qw);
-            for q in qx..pair_end {
-                let x = 2 * q;
-                let c = if initial {
-                    if q == 0 {
-                        0
-                    } else {
-                        let rho = (words[q - 1] >> 4) & 15;
-                        u32::from(rho & 3 != 0)
-                            | (u32::from(rho >> 2 & 1) << 1)
-                            | (u32::from(rho >> 3 & 1) << 2)
-                    }
-                } else {
-                    // Columns shifted by one, so x - 1 is index x.
-                    let left = if q == 0 {
-                        0
-                    } else {
-                        // The left quad's right column, where it lies in the block.
-                        let rho = (words[q - 1] >> 4) & 15;
-                        let rho = if last_row { rho & 5 } else { rho };
-                        u32::from(rho & 12 != 0)
-                    };
-                    u32::from(above_sig[x] | above_sig[x + 1])
-                        | (left << 1)
-                        | (u32::from(above_sig[x + 2] | above_sig[x + 3]) << 2)
-                };
+            let pair = qx + 1 < qw;
+            let mut pair_words = [0_u16; 2];
+            for (i, slot) in pair_words
+                .iter_mut()
+                .enumerate()
+                .take(1 + usize::from(pair))
+            {
+                let c = context(qx + i, left);
                 let word = if c == 0 && mel.event() == 0 {
                     0
                 } else {
@@ -651,107 +735,131 @@ fn cleanup_alone<const DENSE: bool>(
                     vlc.consume(len);
                     word
                 };
-                words[q] = word;
+                *slot = word;
+                left = word;
+                // The lower row's significance, for the next quad row's contexts.
+                let x = 2 * (qx + i);
+                below_sig[x + 1] |= word & 0x20 != 0;
+                if x + 1 < w {
+                    below_sig[x + 2] |= word & 0x80 != 0;
+                }
             }
-            let off0 = (words[qx] >> 3) & 1 == 1;
-            let off1 = pair_end > qx + 1 && (words[qx + 1] >> 3) & 1 == 1;
-            let mut pf = [(0, 0); 2];
+            let [w0, w1] = pair_words;
+            let (off0, off1) = (u32::from(w0 >> 3 & 1), u32::from(w1 >> 3 & 1));
+            let mut mode = off0 | off1 << 1;
             let mut bias = 0;
-            if initial && off0 && off1 {
+            if initial && mode == 3 {
                 if mel.event() == 1 {
                     bias = 2;
-                    pf[0] = prefix(vlc);
-                    pf[1] = prefix(vlc);
                 } else {
-                    pf[0] = prefix(vlc);
-                    pf[1] = if pf[0].0 > 2 {
-                        (1 + vlc.read(1), 0)
-                    } else {
-                        prefix(vlc)
-                    };
-                }
-            } else {
-                if off0 {
-                    pf[0] = prefix(vlc);
-                }
-                if off1 {
-                    pf[1] = prefix(vlc);
+                    mode = 7;
                 }
             }
-            let mut u = [0_u32; 2];
-            let mut sfx = [0_u32; 2];
-            for i in 0..2 {
-                sfx[i] = vlc.read(pf[i].1);
+            let e = u32::from(UVLC[(mode as usize) << 6 | vlc.peek(6) as usize]);
+            vlc.consume(e & 7);
+            let (v0, s0, v1, s1) = (e >> 3 & 7, e >> 6 & 7, e >> 9 & 7, e >> 12 & 7);
+            let sfx = vlc.read(s0 + s1);
+            let (sfx0, sfx1) = (sfx & ((1 << s0) - 1), sfx >> s0);
+            // u is 0 for a quad without u_off: its prefix and suffix are then 0, and the bias
+            // only applies where both quads have one.
+            let mut u0 = bias + v0 + sfx0;
+            let mut u1 = bias + v1 + sfx1;
+            if v0 == 5 && sfx0 >= 28 {
+                u0 += 4 * vlc.read(4);
             }
-            for i in 0..2 {
-                if (i == 0 && off0) || (i == 1 && off1) {
-                    u[i] = bias + pf[i].0 + sfx[i];
-                    if pf[i].0 == 5 && sfx[i] >= 28 {
-                        u[i] += 4 * vlc.read(4);
-                    }
+            if v1 == 5 && sfx1 >= 28 {
+                u1 += 4 * vlc.read(4);
+            }
+            words[qx] = w0;
+            us[qx] = u0;
+            if pair {
+                words[qx + 1] = w1;
+                us[qx + 1] = u1;
+            }
+            qx += 2;
+        }
+        // Pass two: MagSgn, quad by quad: each quad's word and u, the exponents of the four
+        // columns above it from x - 1, and its two columns in the rows it fills.
+        let quads = words.iter().zip(&us).zip(
+            above_exp
+                .windows(4)
+                .step_by(2)
+                .zip(upper.chunks_exact_mut(2).zip(lower.chunks_exact_mut(2))),
+        );
+        for (q, ((&word, &u), (above, (up, lo)))) in quads.enumerate() {
+            let word = u32::from(word);
+            let rho = (word >> 4) & 15;
+            let x = 2 * q;
+            let mut quad = [0_i32; 4];
+            if rho != 0 {
+                // κ from the exponents above where two or more samples are significant past
+                // the first line pair.
+                let emax = above.iter().copied().max().unwrap_or(0);
+                let kappa = if initial || rho.count_ones() < 2 {
+                    1
+                } else {
+                    u32::from(emax).saturating_sub(1).max(1)
+                };
+                let big_u = u + kappa;
+                // Each sample's magnitude bits, none for an insignificant one. U is at least
+                // one, so none is below zero.
+                let m: [u32; 4] = std::array::from_fn(|k| {
+                    (big_u - ((word >> (12 + k)) & 1)) & 0_u32.wrapping_sub((rho >> k) & 1)
+                });
+                if m.iter().any(|&m| m > 31) {
+                    return corrupt("an HT sample with more magnitude bits than it can hold");
                 }
-            }
-            us[qx] = u[0];
-            if pair_end > qx + 1 {
-                us[qx + 1] = u[1];
-            }
-            for q in qx..pair_end {
-                let word = u32::from(words[q]);
-                let rho = (word >> 4) & 15;
-                let x = 2 * q;
-                let mut quad = [0_i32; 4];
-                if rho != 0 {
-                    // κ from the exponents above where two or more samples are significant past
-                    // the first line pair.
-                    let emax = above_exp[x..x + 4].iter().copied().max().unwrap_or(0);
-                    let kappa = if initial || rho.count_ones() < 2 {
-                        1
-                    } else {
-                        u32::from(emax).saturating_sub(1).max(1)
-                    };
-                    let big_u = us[q] + kappa;
-                    // The quad's samples in turn (upper left, lower left, upper right, lower
-                    // right). In a dense block all four with no branch on their significance,
-                    // an insignificant one reading no bits and being zero; in a sparse one,
-                    // the significant ones alone.
+                let total: u32 = m.iter().sum();
+                let bits: [u32; 4] = if total <= 56 {
+                    // One refill check for the quad, and each sample's bits at its own offset,
+                    // with no chain of shifts from one to the next.
+                    magsgn.ensure(total);
+                    let acc = magsgn.acc;
+                    let at = [0, m[0], m[0] + m[1], m[0] + m[1] + m[2]];
+                    magsgn.acc >>= total;
+                    magsgn.count -= total;
+                    std::array::from_fn(|k| ((acc >> at[k]) & ((1_u64 << m[k]) - 1)) as u32)
+                } else {
+                    std::array::from_fn(|k| magsgn.read(m[k]))
+                };
+                // The quad's samples (upper left, lower left, upper right, lower right), with no
+                // branch on their significance: v holds the sign then the magnitude bits.
+                let v: [u64; 4] = std::array::from_fn(|k| {
+                    u64::from(bits[k]) | (u64::from((word >> (8 + k)) & 1) << m[k])
+                });
+                let sig: [u64; 4] = std::array::from_fn(|k| u64::from((rho >> k) & 1));
+                // (2μ + 1) · 2^p, μ being v's magnitude part plus one; zero if insignificant.
+                let value: [u64; 4] =
+                    std::array::from_fn(|k| (((v[k] & !1) + 3) << p) & 0_u64.wrapping_sub(sig[k]));
+                let mut keep = [true; 4];
+                if value.iter().any(|&v| v > i32::MAX as u64) {
                     for k in 0..4 {
-                        let sig = (rho >> k) & 1;
-                        if !DENSE && sig == 0 {
-                            continue;
-                        }
-                        // U is at least one, so m is never below zero.
-                        let m = (big_u - ((word >> (12 + k)) & 1)) & 0_u32.wrapping_sub(sig);
-                        if m > 31 {
-                            return corrupt(
-                                "an HT sample with more magnitude bits than it can hold",
-                            );
-                        }
-                        let v = u64::from(magsgn.read(m)) | (u64::from((word >> (8 + k)) & 1) << m);
-                        let sx = x + k as usize / 2;
-                        // (2μ + 1) · 2^p, μ being v's magnitude part plus one.
-                        let value = (((v & !1) + 3) << p) & 0_u64.wrapping_sub(u64::from(sig));
-                        if value > i32::MAX as u64 {
+                        if value[k] > i32::MAX as u64 {
                             // Samples past the block's edges are read but not kept.
-                            if sx < w && r + k as usize % 2 < h {
+                            if x + k / 2 < w && r + k % 2 < h {
                                 return corrupt("an HT coefficient past 31 bits");
                             }
-                            continue;
-                        }
-                        let neg = (v & 1) as i32 & sig as i32;
-                        quad[k as usize] = ((value as i32) ^ -neg) + neg;
-                        if k & 1 == 1 && sx < w {
-                            below_sig[sx + 1] |= sig == 1;
-                            below_exp[sx + 1] |= ((64 - (v | 1).leading_zeros()) as u8)
-                                & (0_u8.wrapping_sub(sig as u8));
+                            keep[k] = false;
                         }
                     }
                 }
-                upper[x] = quad[0];
-                lower[x] = quad[1];
-                upper[x + 1] = quad[2];
-                lower[x + 1] = quad[3];
+                for k in 0..4 {
+                    let neg = (v[k] & 1 & sig[k]) as i32;
+                    quad[k] = (((value[k] as i32) ^ -neg) + neg) & -i32::from(keep[k]);
+                }
+                // The lower row's exponents, for the next quad row's κ: none for an
+                // insignificant sample, nor past the block's width, where the column stays 0.
+                let inside = u8::from(x + 1 < w);
+                for (k, column, inside) in [(1, x + 1, 1), (3, x + 2, inside)] {
+                    let e = (64 - (v[k] | 1).leading_zeros()) as u8;
+                    below_exp[column] |=
+                        e & 0_u8.wrapping_sub(sig[k] as u8 & inside & u8::from(keep[k]));
+                }
             }
-            qx = pair_end;
+            up[0] = quad[0];
+            lo[0] = quad[1];
+            up[1] = quad[2];
+            lo[1] = quad[3];
         }
         out.extend_from_slice(&upper[..w]);
         if !last_row {
@@ -767,9 +875,76 @@ fn cleanup_alone<const DENSE: bool>(
 mod tests {
     use super::*;
 
-    /// The dense and the sparse cleanup kernels decode any block alike, whichever its density.
+    /// The bit readers, whose refills take eight bytes at a time where none is stuffed,
+    /// against a byte at a time, on streams thick with the bytes that stuffing turns on
+    /// (0xFF forward; above 0x8F, and low seven bits set, backward).
     #[test]
-    fn dense_and_sparse_kernels_agree() {
+    fn bit_readers_unstuff_as_byte_at_a_time() {
+        let mut seed = 11_u32;
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        // The bits a byte at a time: forward, seven after an 0xFF; backward, seven where the
+        // low seven are set after a byte above 0x8F (the first byte as `unstuff` says).
+        let reference = |data: &[u8], back: bool, unstuff: bool| -> Vec<u32> {
+            let mut bits = Vec::new();
+            let mut stuffed = unstuff;
+            let bytes: Vec<u8> = if back {
+                data.iter().rev().copied().collect()
+            } else {
+                data.to_vec()
+            };
+            for &d in &bytes {
+                let n = if back {
+                    if stuffed && d & 0x7f == 0x7f { 7 } else { 8 }
+                } else if stuffed {
+                    7
+                } else {
+                    8
+                };
+                for i in 0..n {
+                    bits.push(u32::from(d >> i & 1));
+                }
+                stuffed = if back { d > 0x8f } else { d == 0xff };
+            }
+            bits
+        };
+        for trial in 0..400 {
+            let len = 1 + next() as usize % 64;
+            let data: Vec<u8> = (0..len)
+                .map(|_| match next() % 6 {
+                    0 => 0xff,
+                    1 => 0x7f,
+                    2 => 0x90 + (next() % 0x70) as u8,
+                    3 => 0x8f,
+                    _ => next() as u8,
+                })
+                .collect();
+            for back in [false, true] {
+                let unstuff = back && trial % 2 == 1;
+                let want = reference(&data, back, unstuff);
+                let mut got: Vec<u32> = Vec::new();
+                let mut forward = LsbBits::forward(&data, 0);
+                let mut backward = LsbBits::backward(&data, unstuff);
+                while got.len() < want.len() {
+                    let n = 1 + next() % 32;
+                    let v = if back {
+                        backward.read(n)
+                    } else {
+                        forward.read(n)
+                    };
+                    got.extend((0..n).map(|i| v >> i & 1));
+                }
+                assert_eq!(&got[..want.len()], &want[..], "trial {trial}, back {back}");
+            }
+        }
+    }
+
+    /// The cleanup kernel decodes the encoder's blocks of any density and size to their
+    /// coefficients.
+    #[test]
+    fn cleanup_blocks_decode_to_their_coefficients() {
         let mut seed = 5_u32;
         let mut next = move || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -807,40 +982,13 @@ mod tests {
             };
             let data = &block.segment;
             let p = 1;
-            let run = |dense: bool| {
-                let mut out = Vec::new();
-                let Streams {
-                    mut magsgn,
-                    mut mel,
-                    mut vlc,
-                } = streams(data, data.len()).unwrap();
-                let got = if dense {
-                    cleanup_alone::<true>(
-                        &mut magsgn,
-                        &mut mel,
-                        &mut vlc,
-                        tables(),
-                        p,
-                        w,
-                        h,
-                        &mut out,
-                    )
-                } else {
-                    cleanup_alone::<false>(
-                        &mut magsgn,
-                        &mut mel,
-                        &mut vlc,
-                        tables(),
-                        p,
-                        w,
-                        h,
-                        &mut out,
-                    )
-                };
-                got.map(|()| out)
-            };
-            let (dense, sparse) = (run(true).unwrap(), run(false).unwrap());
-            assert_eq!(dense, sparse, "trial {trial}: {w} by {h}");
+            let mut got = Vec::new();
+            let Streams {
+                mut magsgn,
+                mut mel,
+                mut vlc,
+            } = streams(data, data.len()).unwrap();
+            cleanup_alone(&mut magsgn, &mut mel, &mut vlc, tables(), p, w, h, &mut got).unwrap();
             // Each coefficient twice its magnitude plus the half step, signed.
             let want: Vec<i32> = q
                 .iter()
@@ -852,7 +1000,7 @@ mod tests {
                     }
                 })
                 .collect();
-            assert_eq!(dense, want, "trial {trial}: {w} by {h}");
+            assert_eq!(got, want, "trial {trial}: {w} by {h}");
             checked += 1;
         }
         assert!(checked > 400, "{checked} blocks");

@@ -63,7 +63,8 @@ pub struct TileLayout {
     pub layers: u16,
     /// Whether components depend on each other: Part 1's colour transform on the first three.
     pub mct: bool,
-    /// Whether Part 2's array transform may make any component from any other.
+    /// Whether Part 2's multiple component transform (array- or wavelet-based) may make any
+    /// component from any other.
     pub array_mct: bool,
     /// Whether packet headers end with EPH.
     pub eph: bool,
@@ -71,7 +72,7 @@ pub struct TileLayout {
     /// Every packet in the tile's order.
     pub order: Vec<PacketKey>,
     comps: Vec<TileComp>,
-    cb_styles: Vec<u8>,
+    cb_styles: Vec<u16>,
 }
 
 /// One packet's bytes: SOP left out, a packed header (PPM or PPT) put back in front of its body.
@@ -121,7 +122,10 @@ pub fn main_header_bin(cs: &Codestream<'_>) -> Result<Vec<u8>> {
 fn tile_header_bin(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for bytes in parts {
-        let mut at = 12;
+        // Past SOT: Lsot 10, or 12 where it is extended (T.801 A.2.2).
+        let mut at = 2 + bytes
+            .get(2..4)
+            .map_or(10, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
         while at + 2 <= bytes.len() {
             let marker = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
             if marker == SOD {
@@ -167,12 +171,13 @@ pub fn tile_layout(cs: &Codestream<'_>, tile: u32) -> Result<TileLayout> {
 
 fn layout_of(cs: &Codestream<'_>, tile: u32, params: &markers::TileParams) -> Result<TileLayout> {
     let rect = cs.header.tile_rect(tile);
-    let mut comps = (0..cs.header.components.len())
+    let mut comps = (0..cs.main.codestream.len())
         .map(|c| {
             tile::make_comp(
-                cs.header.components[c],
+                cs.main.codestream[c],
                 &params.styles[c],
                 &params.quants[c],
+                &params.prec_quants[c],
                 rect,
             )
         })
@@ -237,7 +242,12 @@ fn layout_of(cs: &Codestream<'_>, tile: u32, params: &markers::TileParams) -> Re
         rect,
         layers: params.global.layers,
         mct: params.global.mct,
-        array_mct: params.global.array_mct || cs.main.array_mct.is_some(),
+        array_mct: params.global.part2_mct
+            && params
+                .part2_mct
+                .as_ref()
+                .or(cs.main.part2_mct.as_ref())
+                .is_some_and(|s| !s.is_empty()),
         eph: params.global.eph,
         components,
         order,

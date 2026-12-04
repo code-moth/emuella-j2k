@@ -271,7 +271,7 @@ pub unsafe extern "C" fn ej2k_mj2_frame_info(
 /// # Safety
 /// `codestreams` and `sizes` each point to `count` items; each codestream to its size's
 /// readable bytes.
-unsafe fn codestream_list<'a>(
+pub(crate) unsafe fn codestream_list<'a>(
     codestreams: *const *const u8,
     sizes: *const usize,
     count: usize,

@@ -110,6 +110,20 @@ impl Kernel {
     }
 }
 
+/// Part 2's sub-level decompositions (ADS; T.801 A.3.4, F.2.5): sub-bands of a level other
+/// than the next resolution split again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubLevels {
+    /// Each level's most sub-levels, 1 to 3, the finest level first; the last stands for the
+    /// levels past it (dθ).
+    pub most: Vec<u8>,
+    /// Each sub-band's split as F.2.5's LEV_S reads them, level by level from the finest, each
+    /// split's sub-bands from the last (HH, LH, HL): 0 whole, 1 across and down, 2 across
+    /// alone, 3 down alone (dS). Read again for later levels once used up; empty for every
+    /// sub-band split both ways to its level's most.
+    pub splits: Vec<u8>,
+}
+
 /// Part 2's array-based multiple component transform: the decoder makes each component the
 /// matrix row's sum over the decoded components, then adds its offset in place of the level
 /// shift (MCT, MCC, MCO; one stage, one collection of every component).
@@ -123,7 +137,7 @@ pub struct ArrayMct {
 
 /// Part 2's non-linear point transform (NLT, Annex K), which the decoder applies to the
 /// samples last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NonLinearity {
     /// Amendment 3's binary complement (Tnlt 3): the decoder reads each signed component's
     /// two's complement samples as sign and magnitude, each negative `z` of a `b`-bit
@@ -131,6 +145,179 @@ pub enum NonLinearity {
     /// given the same way first (the map is its own inverse); unsigned components are left
     /// be.
     BinaryComplement,
+    /// The gamma-style transform (Tnlt 1, K.2.1.2): the decoder takes each sample y,
+    /// normalized so the component's largest value is 1, to z = y / S where |y| <= T, else
+    /// sign(y) ((|y| + B) / A)^(1/E) (K-2). The encoder maps the samples it is given by the
+    /// inverse, rounded. Each parameter is written to 16 fractional bits, 0 to below 256;
+    /// E, S and A not 0. The decoded samples keep their component's depth and sign.
+    Gamma {
+        e: f64,
+        s: f64,
+        t: f64,
+        a: f64,
+        b: f64,
+    },
+    /// The table-style transform (Tnlt 2, K.2.2): the decoder clips each normalized sample
+    /// (signed ones shifted to 0 to 1) to `dmin` to `dmax`, 0 to 1, and interpolates between
+    /// `values` (0 to 1, 2 to 8,192 of them) spread evenly over that span (K-7 to K-9). The
+    /// encoder maps the samples it is given by the inverse, so the values must run one way
+    /// (rising or falling). Written to 32 bits (`dmin`, `dmax`) and 16 bits (`values`).
+    Lut {
+        dmin: f64,
+        dmax: f64,
+        values: Vec<f64>,
+    },
+}
+
+/// A non-linear point transform's parameters as written: the gamma style's five in units of
+/// 2^-16, or the table's span in units of 1 / (2^32 - 1) and values of 1 / (2^16 - 1).
+enum WrittenNlt {
+    Complement,
+    Gamma([u32; 5]),
+    Lut(u32, u32, Vec<u16>),
+}
+
+impl WrittenNlt {
+    fn of(nlt: &NonLinearity) -> Result<Self> {
+        Ok(match nlt {
+            NonLinearity::BinaryComplement => Self::Complement,
+            &NonLinearity::Gamma { e, s, t, a, b } => {
+                let mut out = [0; 5];
+                for (o, v) in out.iter_mut().zip([e, s, t, a, b]) {
+                    let n = (v * 65536.0).round();
+                    if !(0.0..16_777_216.0).contains(&n) {
+                        return request(format!("a gamma-style NLT parameter of {v}"));
+                    }
+                    *o = n as u32;
+                }
+                if out[0] == 0 || out[1] == 0 || out[3] == 0 {
+                    return request("a gamma-style NLT with E, S or A 0 (Table A.45)");
+                }
+                Self::Gamma(out)
+            }
+            NonLinearity::Lut { dmin, dmax, values } => {
+                let unit = |v: f64, max: f64| -> Option<f64> {
+                    (0.0..=1.0).contains(&v).then(|| (v * max).round())
+                };
+                let (Some(lo), Some(hi)) = (
+                    unit(*dmin, f64::from(u32::MAX)),
+                    unit(*dmax, f64::from(u32::MAX)),
+                ) else {
+                    return request("a table-style NLT's span outside 0 to 1");
+                };
+                if hi <= lo || !(2..=8192).contains(&values.len()) {
+                    return request("a table-style NLT needs Dmax past Dmin and 2 to 8,192 values");
+                }
+                let points = values
+                    .iter()
+                    .map(|&v| unit(v, 65535.0).map(|n| n as u16))
+                    .collect::<Option<Vec<u16>>>()
+                    .ok_or_else(|| {
+                        Error::Request("a table-style NLT value outside 0 to 1".into())
+                    })?;
+                let rising = points.windows(2).all(|w| w[0] <= w[1]);
+                let falling = points.windows(2).all(|w| w[0] >= w[1]);
+                if !(rising || falling) || points[0] == points[points.len() - 1] {
+                    return request(
+                        "a table-style NLT whose values do not run one way, which the encoder \
+                         cannot invert",
+                    );
+                }
+                Self::Lut(lo as u32, hi as u32, points)
+            }
+        })
+    }
+
+    /// Tnlt and its parameters (Tables A.45, A.46).
+    fn body(&self) -> Vec<u8> {
+        match self {
+            Self::Complement => vec![3],
+            Self::Gamma(p) => {
+                let mut b = vec![1];
+                for v in p {
+                    b.extend_from_slice(&v.to_be_bytes()[1..]);
+                }
+                b
+            }
+            Self::Lut(lo, hi, points) => {
+                let mut b = vec![2];
+                b.extend_from_slice(&((points.len() - 1) as u16).to_be_bytes());
+                b.extend_from_slice(&lo.to_be_bytes());
+                b.extend_from_slice(&hi.to_be_bytes());
+                b.push(16);
+                for p in points {
+                    b.extend_from_slice(&p.to_be_bytes());
+                }
+                b
+            }
+        }
+    }
+
+    /// The sample the encoder codes for `z`, one the decoder takes (about) to `z`: the inverse
+    /// of the decoder's map (tile.rs's `apply_nlt`, its depth that of the input), rounded and
+    /// clamped to the component's range.
+    fn forward(&self, z: i64, precision: u32, signed: bool) -> i64 {
+        let (lo, hi) = if signed {
+            (-(1_i64 << (precision - 1)), (1_i64 << (precision - 1)) - 1)
+        } else {
+            (0, (1_i64 << precision) - 1)
+        };
+        let y = match self {
+            Self::Complement => {
+                return if signed && z < 0 { lo - z - 1 } else { z };
+            }
+            Self::Gamma(p) => {
+                let [e, s, t, a, b] = p.map(|v| f64::from(v) / 65536.0);
+                // K-4 with the depth kept: f_y = f_z = f, A_S = f^(1-E) A.
+                let f = if signed {
+                    ((1_u64 << (precision - 1)) - 1) as f64
+                } else {
+                    ((1_u64 << precision) - 1) as f64
+                };
+                let (ts, ss, as_, bs) = (f * t, s, f.powf(1.0 - e) * a, f * b);
+                let z = z as f64;
+                let linear = z * ss;
+                if linear.abs() <= ts {
+                    linear
+                } else {
+                    z.signum() * (as_ * z.abs().powf(e) - bs)
+                }
+            }
+            Self::Lut(dlo, dhi, points) => {
+                let unit = f64::from(u32::MAX);
+                let (dmin, dmax) = (f64::from(*dlo) / unit, f64::from(*dhi) / unit);
+                let values: Vec<f64> = points.iter().map(|&v| f64::from(v) / 65535.0).collect();
+                let scale = ((1_u64 << precision) - 1) as f64;
+                let shift = if signed {
+                    (1_u64 << (precision - 1)) as f64
+                } else {
+                    0.0
+                };
+                let zn = (z as f64 + shift) / scale;
+                let delta = (dmax - dmin) / (values.len() - 1) as f64;
+                // The segment holding zn, else the nearer end.
+                let k = values
+                    .windows(2)
+                    .position(|w| (w[0] <= zn && zn <= w[1]) || (w[1] <= zn && zn <= w[0]));
+                let at = match k {
+                    Some(k) if values[k + 1] != values[k] => {
+                        k as f64 + (zn - values[k]) / (values[k + 1] - values[k])
+                    }
+                    Some(k) => k as f64,
+                    None => {
+                        let last = values.len() - 1;
+                        if (zn - values[0]).abs() <= (zn - values[last]).abs() {
+                            0.0
+                        } else {
+                            last as f64
+                        }
+                    }
+                };
+                (dmin + at * delta) * scale - shift
+            }
+        };
+        (y.round() as i64).clamp(lo, hi)
+    }
 }
 
 /// `m` (n by n) inverted in double precision, or `None` where it is singular.
@@ -351,9 +538,13 @@ fn cinema_refusal(
         (!params.ht && !params.mixed, "Part 1 code-blocks"),
         (
             params.decomposition.is_empty()
+                && params.sub_levels.is_none()
                 && params.kernel.is_none()
                 && params.array_mct.is_none()
-                && params.nlt.is_none(),
+                && params.nlt.is_none()
+                && params.dc_offsets.is_empty()
+                && dead_zone_units(params) == 0
+                && !params.tcq,
             "no Part 2 extensions",
         ),
         (params.guard_bits <= 7, "guard bits"),
@@ -614,6 +805,9 @@ pub struct EncodeParams {
     /// Part 2's arbitrary decomposition (DFS): each level's split, the finest first, 1 both
     /// ways, 2 across alone, 3 down alone. Empty for both ways at every level.
     pub decomposition: Vec<u8>,
+    /// Part 2's sub-level decompositions (ADS), written with a DFS (of `decomposition`, or
+    /// both ways at every level).
+    pub sub_levels: Option<SubLevels>,
     /// Part 2's array-based multiple component transform over every component, irreversible:
     /// its decoding matrix and offsets, which stand for the components' level shifts.
     pub array_mct: Option<ArrayMct>,
@@ -622,9 +816,30 @@ pub struct EncodeParams {
     pub kernel: Option<Kernel>,
     /// Part 2's non-linear point transform (NLT) of every component.
     pub nlt: Option<NonLinearity>,
+    /// Part 2's variable DC offsets (DCO, T.801 Annex B), one a component, subtracted from
+    /// its samples in place of the level shift: empty for the level shift. Written as 16-bit
+    /// integers where all fit, else 32-bit floats (up to 2^24). Not with `array_mct`, whose
+    /// offsets stand for the shifts. An offset far from the middle of a component's range
+    /// may need another guard bit (B.3).
+    pub dc_offsets: Vec<i32>,
+    /// Part 2's variable scalar quantization (T.801 Annex C): the dead-zone adjustment nz,
+    /// -1 to below 1, for every sub-band of an irreversible coding; 0 is Part 1's dead-zone.
+    /// Read to 15 fractional bits, and written with one adjustment for every band
+    /// (quantization style 4).
+    pub dead_zone: f32,
+    /// Part 2's trellis coded quantization (T.801 Annex D) of an irreversible coding: each
+    /// code-block's indices chosen by the Viterbi search of D.3 over the eight-state trellis,
+    /// written as quantization style 10 with Rsiz 0x0004. Part 1 code-blocks only, with no
+    /// region of interest and no dead-zone adjustment (as the decoder reads it).
+    pub tcq: bool,
     /// Part 1's code-block style (bypass 0x01, reset 0x02, terminate each pass 0x04, causal
     /// 0x08, predictable termination 0x10, segmentation symbols 0x20).
     pub code_block_style: u8,
+    /// Part 2's block coder extension (T.801 (06/2021) Annex P, from Amendment 4), with
+    /// bypass in `code_block_style`: the raw passes start at the 2nd (1), 3rd (2) or 4th (3)
+    /// significant bit-plane instead of Part 1's 5th (0, the default). Written as Scod bit
+    /// 5 and SXcod, with Rsiz 0xC000 and a CAP marker (Ccap2 bit 15). Not with HT.
+    pub bypass_extension: u8,
     /// SOP before each packet, EPH after each packet header.
     pub sop: bool,
     pub eph: bool,
@@ -700,10 +915,15 @@ impl Default for EncodeParams {
             ht: false,
             mixed: false,
             decomposition: Vec::new(),
+            sub_levels: None,
             kernel: None,
             nlt: None,
+            dc_offsets: Vec::new(),
+            dead_zone: 0.0,
+            tcq: false,
             array_mct: None,
             code_block_style: 0,
+            bypass_extension: 0,
             sop: false,
             eph: false,
             tile_parts: TileParts::One,
@@ -1034,13 +1254,16 @@ fn floor_log2(n: u32) -> u32 {
 }
 
 /// The passes of each segment a code-block style terminates (B.10.7).
-pub(crate) fn segment_passes(style: u8, passes: u16) -> Vec<u16> {
+/// A code-block's passes in each codeword segment, by `style` (the style byte, with SXcod in
+/// bits 8 and 9: where bypass's raw passes start, Annex P of T.801).
+pub(crate) fn segment_passes(style: u16, passes: u16) -> Vec<u16> {
     if style & 0x04 != 0 {
         return vec![1; usize::from(passes)];
     }
     if style & 0x01 != 0 {
-        let mut out = vec![passes.min(10)];
-        let mut left = passes.saturating_sub(10);
+        let first = bypass_start(style);
+        let mut out = vec![passes.min(first)];
+        let mut left = passes.saturating_sub(first);
         let mut raw = true;
         while left > 0 {
             let take = left.min(if raw { 2 } else { 1 });
@@ -1051,6 +1274,13 @@ pub(crate) fn segment_passes(style: u8, passes: u16) -> Vec<u16> {
         return out;
     }
     vec![passes]
+}
+
+/// The first coding pass selective arithmetic bypass leaves raw: Part 1's 10, or with
+/// T.801 Annex P's SXcod (bits 8 and 9 of `style`) 1, 4 or 7, the 2nd, 3rd or 4th
+/// significant bit-plane's significance pass.
+pub(crate) fn bypass_start(style: u16) -> u16 {
+    [10, 1, 4, 7][usize::from((style >> 8) & 3)]
 }
 
 /// The passes for packet headers' Table B.4.
@@ -1064,67 +1294,171 @@ fn write_passes(bits: &mut BitWriter, n: u32) {
     }
 }
 
-/// The 1-D synthesis gain of an impulse in a subband `levels` deep, high where `high`.
-fn synthesis_gain(levels: u32, high: bool) -> f64 {
+/// The 1-D synthesis gain of an impulse in a subband reached by `path`'s splits, the first
+/// first, each into its high half where set.
+fn synthesis_gain(path: &[bool]) -> f64 {
+    let levels = path.len() as u32;
     let n = 1_usize << (levels + 6);
-    let mut low = vec![0.0; n >> levels];
-    let mut highs = vec![0.0; n >> levels];
+    let mut cur = vec![0.0; n >> levels];
     let mid = (n >> levels) / 2;
-    if high {
-        highs[mid] = 1.0;
-    } else {
-        low[mid] = 1.0;
-    }
+    cur[mid] = 1.0;
     for level in (0..levels).rev() {
         let len = n >> level;
         let mut x = vec![0.0; len];
-        for i in 0..len / 2 {
-            x[2 * i] = low[i];
-            x[2 * i + 1] = if level + 1 == levels { highs[i] } else { 0.0 };
+        let odd = usize::from(path[level as usize]);
+        for (i, &v) in cur.iter().enumerate().take(len / 2) {
+            x[2 * i + odd] = v;
         }
         dwt::standard_inverse_line_97(&mut x);
-        low = x;
+        cur = x;
     }
-    low.iter().map(|v| v * v).sum::<f64>().sqrt()
+    cur.iter().map(|v| v * v).sum::<f64>().sqrt()
 }
 
-/// Each subband's (exponent, mantissa) for a component, LL first, and Mb's for the encoder.
-/// Each subband of a decomposition in codestream order, LL first: (kind, splits across and
-/// down to make it).
-fn band_list(params: &EncodeParams) -> Vec<(usize, u32, u32)> {
+/// A subband of a decomposition: the high halves on its level's splits (Part 1's gain
+/// exponent), and its splits across and down from the image, the first first.
+struct BandInfo {
+    highs: i32,
+    path_x: Vec<bool>,
+    path_y: Vec<bool>,
+}
+
+/// Each subband of a decomposition in codestream order, LL first.
+fn band_list(params: &EncodeParams) -> Result<Vec<BandInfo>> {
     let levels = u32::from(params.levels);
-    let (nx, ny) = crate::tile::splits(&params.decomposition, levels, levels);
-    let mut out = vec![(0, nx, ny)];
-    for r in 1..=levels {
-        let t = params
-            .decomposition
-            .get((levels - r) as usize)
-            .copied()
-            .unwrap_or(1);
-        let (bx, by) = crate::tile::splits(&params.decomposition, levels, levels - r + 1);
-        let kinds: &[usize] = match t {
-            2 => &[1],
-            3 => &[2],
-            _ => &[1, 2, 3],
-        };
-        out.extend(kinds.iter().map(|&k| (k, bx, by)));
+    let ads = params.sub_levels.as_ref().map(|s| crate::markers::Ads {
+        index: 1,
+        theta: s.most.clone(),
+        structure: s.splits.clone(),
+    });
+    let plan = crate::decomp::plan(params.levels, &params.decomposition, ads.as_ref())
+        .map_err(|e| Error::Request(format!("sub-levels the decomposition cannot take: {e}")))?;
+    let mut out = Vec::new();
+    for (r, bands) in plan.bands.iter().enumerate() {
+        let (nx, ny) = crate::tile::splits(&params.decomposition, levels, levels - r as u32);
+        for b in bands {
+            let mut path_x = vec![false; nx as usize];
+            let mut path_y = vec![false; ny as usize];
+            let mut highs = 0;
+            for st in &b.steps {
+                if st.across() {
+                    path_x.push(st.high_x);
+                    highs += i32::from(st.high_x);
+                }
+                if st.down() {
+                    path_y.push(st.high_y);
+                    highs += i32::from(st.high_y);
+                }
+            }
+            out.push(BandInfo {
+                highs,
+                path_x,
+                path_y,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Annex D's eight-state trellis: A1 (rather than A0) in states 2, 3, 6 and 7 (Table D.4),
+/// and the next state by the index's parity (Table D.5), as the decoder walks it.
+const TCQ_A1: [bool; 8] = [false, false, true, true, false, false, true, true];
+const TCQ_NEXT: [[usize; 2]; 8] = [
+    [0, 4],
+    [4, 0],
+    [1, 5],
+    [5, 1],
+    [6, 2],
+    [2, 6],
+    [7, 3],
+    [3, 7],
+];
+
+/// The decoder's reconstruction (D.4.1, Figure D.2, r = 1/8) of union index `q` (after A1's
+/// negation) in half steps.
+fn tcq_level(a1: bool, q: i32) -> f64 {
+    let r = match (a1, q.signum()) {
+        (_, 0) => 0,
+        (false, 1) => 2 * q - 1,
+        (false, _) => 2 * q,
+        (true, 1) => 2 * q,
+        (true, _) => 2 * q + 1,
+    };
+    let pull = if q.abs() <= 2 { 0.125 } else { 0.0 };
+    f64::from(r) - f64::from(r.signum()) * pull
+}
+
+/// D.3's forward TCQ of one code-block sequence `x` (coefficients in half steps, scan order):
+/// the indices, as written, whose trellis path the decoder reconstructs nearest `x` in
+/// squared error, from state 0.
+fn tcq_indices(x: &[f64]) -> Vec<i32> {
+    let n = x.len();
+    let mut cost = [f64::INFINITY; 8];
+    cost[0] = 0.0;
+    // For each sample and state: the state before and the index written.
+    let mut back = vec![[(0_u8, 0_i32); 8]; n];
+    for (k, &v) in x.iter().enumerate() {
+        // The best index of each parity under each union quantizer (SQ of Table D.2).
+        let centre = (v / 2.0).round() as i32;
+        let mut best = [[(f64::INFINITY, 0_i32); 2]; 2];
+        for (a, row) in best.iter_mut().enumerate() {
+            for q in centre - 3..=centre + 3 {
+                let e = v - tcq_level(a == 1, q);
+                let slot = &mut row[(q.unsigned_abs() % 2) as usize];
+                if e * e < slot.0 {
+                    *slot = (e * e, q);
+                }
+            }
+        }
+        let mut next = [f64::INFINITY; 8];
+        for s in 0..8 {
+            if !cost[s].is_finite() {
+                continue;
+            }
+            let a1 = TCQ_A1[s];
+            for p in 0..2 {
+                let (d, q) = best[usize::from(a1)][p];
+                let ns = TCQ_NEXT[s][p];
+                if cost[s] + d < next[ns] {
+                    next[ns] = cost[s] + d;
+                    // A1 negates the indices ±1 (the decoder negates them back).
+                    let written = if a1 && q.abs() == 1 { -q } else { q };
+                    back[k][ns] = (s as u8, written);
+                }
+            }
+        }
+        cost = next;
+    }
+    // Trace back from the cheapest last state.
+    let mut s = (0..8)
+        .min_by(|&a, &b| cost[a].total_cmp(&cost[b]))
+        .unwrap_or(0);
+    let mut out = vec![0; n];
+    for k in (0..n).rev() {
+        let (prev, q) = back[k][s];
+        out[k] = q;
+        s = usize::from(prev);
     }
     out
+}
+
+/// The dead-zone adjustment written (C-1): nz in units of 2^-15.
+fn dead_zone_units(params: &EncodeParams) -> i16 {
+    (f64::from(params.dead_zone) * 32768.0).round() as i16
 }
 
 fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Result<Quant> {
     let range = precision + u32::from(extra_bit);
     let mut steps = Vec::new();
-    for (kind, lx, ly) in band_list(params) {
-        let gain = [0, 1, 1, 2][kind];
-        let r = range as i32 + gain;
+    for band in band_list(params)? {
+        let r = range as i32 + band.highs;
         if params.reversible {
             if !(0..32).contains(&r) {
                 return request(format!("a dynamic range of {r} bits"));
             }
             steps.push((r as u8, 0));
         } else {
-            let g = synthesis_gain(lx, kind & 1 == 1) * synthesis_gain(ly, kind & 2 == 2);
+            let g = synthesis_gain(&band.path_x) * synthesis_gain(&band.path_y);
             let delta = f64::from(params.step) * 2_f64.powi(precision as i32) / g;
             if !(delta > 0.0 && delta.is_finite()) {
                 return request(format!("a quantization step of {}", params.step));
@@ -1144,11 +1478,48 @@ fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Resul
             steps.push((e as u8, m.clamp(0, 2047) as u16));
         }
     }
+    let nz = dead_zone_units(params);
     Ok(Quant {
-        style: if params.reversible { 0 } else { 2 },
+        style: match (params.reversible, nz) {
+            (true, _) => 0,
+            (false, _) if params.tcq => 10,
+            (false, 0) => 2,
+            (false, _) => 4,
+        },
         guard: params.guard_bits,
         steps,
+        nz: if nz == 0 { Vec::new() } else { vec![nz] },
     })
+}
+
+/// Rsiz's Part 2 bits for what the encoder writes (T.801 Table A.2): 0x8000 for any of them,
+/// with 0x0020 for an arbitrary decomposition (DFS), 0x0040 for an ATK kernel and 0x0080 as
+/// well because ours are whole-sample symmetric, 0x0100 for a multiple component transform
+/// and 0x0200 for a non-linear point transform.
+fn part2_capabilities(params: &EncodeParams) -> u16 {
+    let bits = if params.decomposition.is_empty() {
+        0
+    } else {
+        0x0020
+    } | if params.kernel.is_some() { 0x00c0 } else { 0 }
+        | if params.array_mct.is_some() {
+            0x0100
+        } else {
+            0
+        }
+        | if params.nlt.is_some() { 0x0200 } else { 0 }
+        | if params.dc_offsets.is_empty() {
+            0
+        } else {
+            0x0001
+        }
+        | if dead_zone_units(params) != 0 {
+            0x0002
+        } else {
+            0
+        }
+        | if params.tcq { 0x0004 } else { 0 };
+    if bits == 0 { 0 } else { 0x8000 | bits }
 }
 
 fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
@@ -1159,6 +1530,10 @@ fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 
 fn quant_body(q: &Quant) -> Vec<u8> {
     let mut b = vec![(q.guard << 5) | q.style];
+    // Style 4 (Table A.13): one dead-zone adjustment, then a step a band.
+    if q.style == 4 {
+        b.extend_from_slice(&q.nz[0].to_be_bytes());
+    }
     for &(e, m) in &q.steps {
         if q.style == 0 {
             b.push(e << 3);
@@ -1200,25 +1575,37 @@ pub fn encode(components: &[EncodeComponent<'_>], params: &EncodeParams) -> Resu
         }
         return encode_mapped(components, &p);
     }
-    let Some(NonLinearity::BinaryComplement) = params.nlt else {
+    let Some(nlt) = &params.nlt else {
         return encode_mapped(components, params);
     };
-    // The decoder's binary complement, its own inverse, made first on each signed component.
+    // The decoder's map undone first on each component: the binary complement (its own
+    // inverse) on signed ones only, the gamma and table styles on all.
+    let written = WrittenNlt::of(nlt)?;
     let mut mapped = Vec::with_capacity(components.len());
     for c in components {
-        if !c.signed || !(1..=32).contains(&c.precision) {
+        let complement = matches!(written, WrittenNlt::Complement);
+        if !complement && c.precision > 31 {
+            return request("a gamma- or table-style NLT of a component of more than 31 bits");
+        }
+        if (complement && !c.signed) || !(1..=32).contains(&c.precision) {
             mapped.push(None);
             continue;
         }
-        let low = -(1_i64 << (c.precision - 1));
-        let high = (1_i64 << (c.precision - 1)) - 1;
+        let (low, high) = if c.signed {
+            (
+                -(1_i64 << (c.precision - 1)),
+                (1_i64 << (c.precision - 1)) - 1,
+            )
+        } else {
+            (0, (1_i64 << c.precision) - 1)
+        };
         let mut v = Vec::with_capacity(c.samples.len());
         for &s in c.samples {
             let s = i64::from(s);
             if s < low || s > high {
                 return request("a sample outside its component's range, for the NLT");
             }
-            v.push(if s < 0 { low - s - 1 } else { s } as i32);
+            v.push(written.forward(s, c.precision, c.signed) as i32);
         }
         mapped.push(Some(v));
     }
@@ -1235,6 +1622,17 @@ pub fn encode(components: &[EncodeComponent<'_>], params: &EncodeParams) -> Resu
 
 /// [`encode`] once any non-linear point transform is made.
 fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> Result<Vec<u8>> {
+    // Sub-levels need a DFS to name them: both ways at every level where none is given.
+    let both_ways;
+    let params = if params.sub_levels.is_some() && params.decomposition.is_empty() {
+        both_ways = EncodeParams {
+            decomposition: vec![1; usize::from(params.levels)],
+            ..params.clone()
+        };
+        &both_ways
+    } else {
+        params
+    };
     let n = components.len();
     if n == 0 || n > 16384 {
         return request("no components, or more than 16,384");
@@ -1391,13 +1789,14 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         levels: params.levels,
         cbw: params.code_block.0,
         cbh: params.code_block.1,
-        cb_style: if params.ht && params.mixed {
-            0xc0 | (params.code_block_style & 0x3f)
-        } else if params.ht {
-            0x40 | (params.code_block_style & 0x08)
-        } else {
-            params.code_block_style & 0x3f
-        },
+        cb_style: u16::from(params.bypass_extension) << 8
+            | u16::from(if params.ht && params.mixed {
+                0xc0 | (params.code_block_style & 0x3f)
+            } else if params.ht {
+                0x40 | (params.code_block_style & 0x08)
+            } else {
+                params.code_block_style & 0x3f
+            }),
         reversible: params.reversible,
         precincts: if precincts.is_empty() {
             vec![(15, 15); usize::from(params.levels) + 1]
@@ -1405,6 +1804,11 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             precincts.clone()
         },
         decomposition: params.decomposition.clone(),
+        ads: params.sub_levels.as_ref().map(|s| crate::markers::Ads {
+            index: 1,
+            theta: s.most.clone(),
+            structure: s.splits.clone(),
+        }),
         kernel: params.kernel.as_ref().map(Kernel::internal),
     };
     let quants = (0..n)
@@ -1522,11 +1926,77 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     if params.mixed && (!params.ht || params.code_block_style & 0x05 != 0) {
         return request("HTMIX needs HT, and Part 1 blocks that neither bypass nor end each pass");
     }
+    if !params.dc_offsets.is_empty()
+        && (params.dc_offsets.len() != components.len() || params.array_mct.is_some())
+    {
+        return request(
+            "DC offsets need one a component, and not a multiple component transform (A.3.1)",
+        );
+    }
+    if params.dc_offsets.iter().any(|o| o.unsigned_abs() > 1 << 24) {
+        return request("a DC offset past 2^24");
+    }
+    if !(-1.0..1.0).contains(&params.dead_zone)
+        || (params.reversible && dead_zone_units(params) != 0)
+    {
+        return request(
+            "a dead-zone adjustment needs -1 to below 1, and an irreversible coding (Annex C)",
+        );
+    }
+    if params.tcq
+        && (params.reversible
+            || params.ht
+            || params.mixed
+            || params.roi.is_some()
+            || dead_zone_units(params) != 0)
+    {
+        return request(
+            "trellis coded quantization needs an irreversible coding, Part 1 code-blocks, no \
+             region of interest and no dead-zone adjustment (Annex D)",
+        );
+    }
+    if params.bypass_extension != 0
+        && (params.bypass_extension > 3 || params.ht || params.code_block_style & 0x05 != 0x01)
+    {
+        return request(
+            "the block coder extension needs 1 to 3, Part 1 blocks, and bypass without \
+             terminating each pass",
+        );
+    }
     if !params.decomposition.is_empty()
         && (params.decomposition.len() != usize::from(params.levels)
             || params.decomposition.iter().any(|t| !(1..=3).contains(t)))
     {
         return request("a decomposition of another number of levels, or a split not 1 to 3");
+    }
+    if let Some(sub) = &params.sub_levels {
+        if sub.most.is_empty()
+            || sub.most.len() > 255
+            || sub.splits.len() > 255
+            || sub.most.iter().any(|m| !(1..=3).contains(m))
+            || sub.splits.iter().any(|&t| t > 3)
+        {
+            return request(
+                "sub-levels of 1 to 3 a level and splits of 0 to 3, at most 255 of each",
+            );
+        }
+        let ads = style.ads.as_ref().expect("sub-levels");
+        let plan =
+            crate::decomp::plan(params.levels, &params.decomposition, Some(ads)).map_err(|e| {
+                Error::Request(format!("sub-levels the decomposition cannot take: {e}"))
+            })?;
+        for (r, bands) in plan.bands.iter().enumerate().skip(1) {
+            let (ppx, ppy) = style.precincts[r];
+            for b in bands {
+                let dx = b.steps.iter().filter(|s| s.across()).count();
+                let dy = b.steps.iter().filter(|s| s.down()).count();
+                if dx > usize::from(ppx) || dy > usize::from(ppy) {
+                    return request(format!(
+                        "precincts at resolution {r} smaller than its sub-bands' splits need"
+                    ));
+                }
+            }
+        }
     }
     if let Some(k) = &params.kernel
         && (k.reversible != params.reversible
@@ -1601,17 +2071,17 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         })
         .collect();
     let mut gain_memo = std::collections::HashMap::new();
-    let mut gains = |deep: u32, high: bool| {
+    let mut gains = |path: &[bool]| {
         *gain_memo
-            .entry((deep, high))
-            .or_insert_with(|| synthesis_gain(deep, high))
+            .entry(path.to_vec())
+            .or_insert_with(|| synthesis_gain(path))
     };
     // Each tile's tile-parts.
     let mut works: Vec<TileWork> = Vec::new();
     for t in 0..header.tile_count() {
         let rect = header.tile_rect(t);
         let mut tcs: Vec<TileComp> = (0..n)
-            .map(|c| make_comp(comps[c], &style, &quants[c], rect))
+            .map(|c| make_comp(comps[c], &style, &quants[c], &[], rect))
             .collect::<Result<_>>()?;
         // Samples, DC shift, colour transform, wavelet, quantization: each component's
         // coefficients in place.
@@ -1625,10 +2095,11 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 (top.x0 - params.x0.div_ceil(e.dx)) as usize,
                 (top.y0 - params.y0.div_ceil(e.dy)) as usize,
             );
-            let shift = if e.signed {
-                0
-            } else {
-                1_i32 << (e.precision - 1)
+            // Part 2's DC offset in place of the level shift (B-3).
+            let shift = match params.dc_offsets.get(c) {
+                Some(&o) => o,
+                None if e.signed => 0,
+                None => 1_i32 << (e.precision - 1),
             };
             let mut plane = Vec::with_capacity(w * h);
             for y in 0..h {
@@ -1748,23 +2219,13 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         }
         // Code-blocks, coded.
         let mut jobs = Vec::new();
-        let bands_of = band_list(params);
         for (c, tc) in tcs.iter().enumerate() {
             let mut qi = 0_usize;
             let w = (tc.res.last().expect("a resolution").x1
                 - tc.res.last().expect("a resolution").x0) as usize;
             for (r, res) in tc.res.iter().enumerate() {
-                let (offx, offy) = if r == 0 {
-                    (0, 0)
-                } else {
-                    let p = &tc.res[r - 1];
-                    ((p.x1 - p.x0) as usize, (p.y1 - p.y0) as usize)
-                };
                 for (bi, band) in res.bands.iter().enumerate() {
-                    let (ox, oy) = (
-                        if band.kind & 1 != 0 { offx } else { 0 },
-                        if band.kind & 2 != 0 { offy } else { 0 },
-                    );
+                    let (ox, oy) = (band.ox as usize, band.oy as usize);
                     let index = qi;
                     qi += 1;
                     let (e, m) = quants[c].steps[index];
@@ -1772,37 +2233,33 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     let delta = if params.reversible {
                         1.0
                     } else {
-                        let gain = [0, 1, 1, 2][band.kind as usize];
-                        let rb = comps[c].precision as i32 + gain;
+                        let rb = comps[c].precision as i32 + i32::from(band.highs);
                         2_f64.powi(rb - i32::from(e)) * (1.0 + f64::from(m) / 2048.0)
                     };
                     let weight = if layered {
-                        let (_, lx, ly) = bands_of[index];
-                        let g = gains(lx, band.kind & 1 != 0) * gains(ly, band.kind & 2 != 0);
+                        let g = gains(&band.path_x) * gains(&band.path_y);
                         g * g * delta * delta
                     } else {
                         0.0
                     };
-                    // The region in the band's coordinates: each split halves it, the high
-                    // half offset by half a step, and two coefficients more each way for the
-                    // filters' reach.
+                    // The region in the band's coordinates: each split halves it, a high half
+                    // offset by one, and two coefficients more each way for the filters' reach.
                     let region = params.roi.as_ref().filter(|_| shifts[c] > 0).map(|roi| {
-                        let (_, lx, ly) = bands_of[index];
                         let e = &components[c];
-                        let span = |a: u32, b: u32, d: u32, levels: u32, high: bool| {
-                            let (a, b) = (i64::from(a.div_ceil(d)), i64::from(b.div_ceil(d)));
-                            if levels == 0 {
+                        let span = |a: u32, b: u32, d: u32, path: &[bool]| {
+                            let (mut a, mut b) =
+                                (i64::from(a.div_ceil(d)), i64::from(b.div_ceil(d)));
+                            if path.is_empty() {
                                 return (a, b);
                             }
-                            let half = if high { 1_i64 << (levels - 1) } else { 0 };
-                            let step = 1_i64 << levels;
-                            (
-                                (a - half).div_euclid(step) - 2,
-                                (b - half + step - 1).div_euclid(step) + 2,
-                            )
+                            for &high in path {
+                                let h = i64::from(high);
+                                (a, b) = ((a - h).div_euclid(2), (b - h + 1).div_euclid(2));
+                            }
+                            (a - 2, b + 2)
                         };
-                        let (ax, bx) = span(roi.x0, roi.x1, e.dx, lx, band.kind & 1 != 0);
-                        let (ay, by) = span(roi.y0, roi.y1, e.dy, ly, band.kind & 2 != 0);
+                        let (ax, bx) = span(roi.x0, roi.x1, e.dx, &band.path_x);
+                        let (ay, by) = span(roi.y0, roi.y1, e.dy, &band.path_y);
                         (ax, bx, ay, by)
                     });
                     for (pi, prc) in band.precincts.iter().enumerate() {
@@ -1856,6 +2313,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             } = job;
             // Every block of a component with a region is coded to the shifted depth.
             let mb = mb + shift;
+            let nz = f64::from(dead_zone_units(params)) / 32768.0;
             let mut q = Vec::with_capacity(bw * bh);
             for row in 0..bh {
                 let at = (y + row) * stride + x;
@@ -1865,7 +2323,8 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     q.extend(floats[c][at..at + bw].iter().map(|&v| {
                         // The floor without a call: the quotient truncated, one lower where
                         // that is above it (a negative fraction), saturating as the cast does.
-                        let x = f64::from(v).abs() / delta;
+                        // C-4: nz_b of the step added before the floor, zero below it.
+                        let x = (f64::from(v).abs() / delta + nz).max(0.0);
                         let t = x as i32;
                         let m = if f64::from(t) > x {
                             t.saturating_sub(1)
@@ -1874,6 +2333,26 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                         };
                         if v < 0.0 { -m } else { m }
                     }));
+                }
+            }
+            if params.tcq {
+                // Annex D: the indices over the block's scan order (stripes of four rows,
+                // column by column; D.2), the coefficients in half steps (D-1).
+                let mut order = Vec::with_capacity(bw * bh);
+                for top in (0..bh).step_by(4) {
+                    for col in 0..bw {
+                        for row in top..(top + 4).min(bh) {
+                            order.push(row * bw + col);
+                        }
+                    }
+                }
+                let half = delta / 2.0;
+                let xs: Vec<f64> = order
+                    .iter()
+                    .map(|&k| f64::from(floats[c][(y + k / bw) * stride + x + k % bw]) / half)
+                    .collect();
+                for (&k, v) in order.iter().zip(tcq_indices(&xs)) {
+                    q[k] = v;
                 }
             }
             if q.iter().all(|&v| v == 0) {
@@ -1937,7 +2416,8 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     .map_err(|e| Error::Request(format!("a code-block: {e:?}")))?,
                 subband,
                 available_bitplanes: mb,
-                code_block_style: style.cb_style & 0x3f,
+                code_block_style: (style.cb_style & 0x3f) as u8,
+                bypass_extension: (style.cb_style >> 8) as u8,
             };
             let mut data = Vec::new();
             let mut lens = Vec::new();
@@ -2091,28 +2571,19 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     }
 
     // The main header, then the tile-parts.
+    let written_nlt = params.nlt.as_ref().map(WrittenNlt::of).transpose()?;
     let assemble = |parts: &[TilePart], layers: usize| -> Vec<u8> {
         let mut out = vec![0xff, 0x4f];
         let mut siz = Vec::new();
-        // Rsiz: HT, and Part 2 with its arbitrary decomposition and kernel capabilities. An
-        // NLT sets the Part 2 bit alone: its own capability bit is left to be checked against
-        // T.801's Table A.2.
-        let part2 =
-            !params.decomposition.is_empty() || params.kernel.is_some() || params.nlt.is_some();
+        // T.801 Table A.2: Part 2 capabilities extended by CAP set both top bits.
         let rsiz = params.cinema.map_or(0, Cinema::rsiz)
             | if params.ht { 0x4000_u16 } else { 0 }
-            | if part2 { 0x8000 } else { 0 }
-            | if params.decomposition.is_empty() {
-                0
+            | if params.bypass_extension != 0 {
+                0xc000
             } else {
-                0x0080
+                0
             }
-            | if params.kernel.is_some() { 0x0020 } else { 0 }
-            | if params.array_mct.is_some() {
-                0x8100
-            } else {
-                0
-            };
+            | part2_capabilities(params);
         siz.extend_from_slice(&rsiz.to_be_bytes());
         for v in [x1, y1, params.x0, params.y0, tw, th, tx0, ty0] {
             siz.extend_from_slice(&v.to_be_bytes());
@@ -2137,6 +2608,11 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             let mixed = if params.mixed { 0xc000 } else { 0 };
             cap.extend_from_slice(&(mixed | 0x0020_u16 | magb as u16).to_be_bytes());
             marker(&mut out, 0xff50, &cap);
+        } else if params.bypass_extension != 0 {
+            // Pcap bit 30 (Part 2), Ccap2 bit 15: block coder extensions (Table A.49).
+            let mut cap = 0x4000_0000_u32.to_be_bytes().to_vec();
+            cap.extend_from_slice(&0x8000_u16.to_be_bytes());
+            marker(&mut out, 0xff50, &cap);
         }
         let transform = if params.kernel.is_some() {
             2
@@ -2146,7 +2622,12 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         let mut cod = vec![
             u8::from(!precincts.is_empty())
                 | if params.sop { 2 } else { 0 }
-                | if params.eph { 4 } else { 0 },
+                | if params.eph { 4 } else { 0 }
+                | if params.bypass_extension != 0 {
+                    0x20
+                } else {
+                    0
+                },
             order,
         ];
         cod.extend_from_slice(&(layers as u16).to_be_bytes());
@@ -2159,11 +2640,15 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             params.levels,
             params.code_block.0 - 2,
             params.code_block.1 - 2,
-            style.cb_style,
+            style.cb_style as u8,
             transform,
         ]);
         if !precincts.is_empty() {
             cod.extend(precincts.iter().map(|&(x, y)| (y << 4) | x));
+        }
+        // SXcod after SPcod (T.801 (06/2021) Figure A.1bis).
+        if params.bypass_extension != 0 {
+            cod.extend_from_slice(&u16::from(params.bypass_extension).to_be_bytes());
         }
         if let Some(k) = &params.kernel {
             marker(&mut out, 0xff79, &k.body());
@@ -2199,19 +2684,35 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             marker(&mut out, 0xff77, &[1, 3]);
         }
         marker(&mut out, 0xff52, &cod);
+        // Two-bit elements packed big-endian, the last byte padded.
+        let packed = |v: &[u8]| -> Vec<u8> {
+            v.chunks(4)
+                .map(|chunk| {
+                    chunk
+                        .iter()
+                        .enumerate()
+                        .fold(0_u8, |b, (i, &t)| b | (t << (6 - 2 * i)))
+                })
+                .collect()
+        };
+        // Each component's COC naming decomposition style 1, which each tile's first
+        // tile-part header repeats where there are sub-levels: T.801 assigns an ADS from a
+        // tile-part header's COC (A.3.4, Table A.9).
+        let mut cocs: Vec<Vec<u8>> = Vec::new();
         if !params.decomposition.is_empty() {
             // DFS 1, named by a COC for each component (as Kakadu writes it, which OpenJPH
             // reads): the COD's own levels count stays plain.
             let mut dfs = vec![0, 1, params.levels];
-            for chunk in params.decomposition.chunks(4) {
-                dfs.push(
-                    chunk
-                        .iter()
-                        .enumerate()
-                        .fold(0_u8, |b, (i, &t)| b | (t << (6 - 2 * i))),
-                );
-            }
+            dfs.extend(packed(&params.decomposition));
             marker(&mut out, 0xff72, &dfs);
+            // ADS 1: dθ, then dS, each string padded to a byte.
+            if let Some(sub) = &params.sub_levels {
+                let mut ads = vec![1, sub.most.len() as u8];
+                ads.extend(packed(&sub.most));
+                ads.push(sub.splits.len() as u8);
+                ads.extend(packed(&sub.splits));
+                marker(&mut out, 0xff73, &ads);
+            }
             for c in 0..n {
                 let mut coc = if n > 256 {
                     (c as u16).to_be_bytes().to_vec()
@@ -2223,14 +2724,18 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     0x81,
                     params.code_block.0 - 2,
                     params.code_block.1 - 2,
-                    style.cb_style,
+                    style.cb_style as u8,
                     transform,
                 ]);
                 if !precincts.is_empty() {
                     coc.extend(precincts.iter().map(|&(x, y)| (y << 4) | x));
                 }
                 marker(&mut out, 0xff53, &coc);
+                cocs.push(coc);
             }
+        }
+        if params.sub_levels.is_none() {
+            cocs.clear();
         }
         let qcd = quant_body(&quants[0]);
         marker(&mut out, 0xff5c, &qcd);
@@ -2280,18 +2785,36 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 marker(&mut out, 0xff5e, &rgn);
             }
         }
-        if let Some(NonLinearity::BinaryComplement) = params.nlt {
-            // One NLT for every component where they share a depth and sign, else one each.
+        if !params.dc_offsets.is_empty() {
+            // DCO (A.3.1): 16-bit integers where all fit, else 32-bit floats.
+            let small = params.dc_offsets.iter().all(|&o| i16::try_from(o).is_ok());
+            let mut dco = vec![if small { 1 } else { 2 }];
+            for &o in &params.dc_offsets {
+                if small {
+                    dco.extend_from_slice(&(o as i16).to_be_bytes());
+                } else {
+                    dco.extend_from_slice(&(o as f32).to_be_bytes());
+                }
+            }
+            marker(&mut out, 0xff70, &dco);
+        }
+        if let Some(nlt) = &written_nlt {
+            // One NLT for every component where they share a depth and sign, else one each;
+            // BDnlt each component's own (the decoded samples keep it).
             let bd =
                 |c: &EncodeComponent<'_>| (c.precision - 1) as u8 | if c.signed { 0x80 } else { 0 };
             let first = bd(&components[0]);
+            let body = nlt.body();
             if components.iter().all(|c| bd(c) == first) {
-                marker(&mut out, 0xff76, &[0xff, 0xff, first, 3]);
+                let mut seg = vec![0xff, 0xff, first];
+                seg.extend_from_slice(&body);
+                marker(&mut out, 0xff76, &seg);
             } else {
                 for (c, comp) in components.iter().enumerate() {
-                    let mut nlt = (c as u16).to_be_bytes().to_vec();
-                    nlt.extend_from_slice(&[bd(comp), 3]);
-                    marker(&mut out, 0xff76, &nlt);
+                    let mut seg = (c as u16).to_be_bytes().to_vec();
+                    seg.push(bd(comp));
+                    seg.extend_from_slice(&body);
+                    marker(&mut out, 0xff76, &seg);
                 }
             }
         }
@@ -2348,12 +2871,18 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 }
             })
             .collect();
+        // Each tile's first tile-part, which carries the tile's COC segments.
+        let mut opened = std::collections::HashSet::new();
+        let firsts: Vec<bool> = parts.iter().map(|p| opened.insert(p.tile)).collect();
         let lengths: Vec<u32> = parts
             .iter()
             .zip(&ppts)
             .zip(&plts)
-            .map(|((p, ppt), plt)| {
-                let segments: Vec<Vec<u8>> = ppt.iter().chain(plt).cloned().collect();
+            .zip(&firsts)
+            .map(|(((p, ppt), plt), &first)| {
+                let tile_cocs = if first { &cocs[..] } else { &[] };
+                let segments: Vec<Vec<u8>> =
+                    tile_cocs.iter().chain(ppt).chain(plt).cloned().collect();
                 p.length(&segments) as u32
             })
             .collect();
@@ -2375,13 +2904,24 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     *m.entry(p.tile).or_insert(0) += 1;
                     m
                 });
-        for (((p, len), ppt), plt) in parts.iter().zip(&lengths).zip(&ppts).zip(&plts) {
+        for ((((p, len), ppt), plt), &first) in parts
+            .iter()
+            .zip(&lengths)
+            .zip(&ppts)
+            .zip(&plts)
+            .zip(&firsts)
+        {
             let index = seen.entry(p.tile).or_insert(0);
             let mut sot = (p.tile as u16).to_be_bytes().to_vec();
             sot.extend_from_slice(&len.to_be_bytes());
             sot.push(*index);
             sot.push(total[&p.tile]);
             marker(&mut out, 0xff90, &sot);
+            if first {
+                for coc in &cocs {
+                    marker(&mut out, 0xff53, coc);
+                }
+            }
             for seg in plt {
                 marker(&mut out, 0xff58, seg);
             }

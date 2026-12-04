@@ -325,6 +325,91 @@ fn cinema_codestreams_are_written() {
     }
 }
 
+/// Part 2 coding options that keep the samples exact: sub-level decompositions, the binary
+/// complement on signed components, the bypass extension, with an arbitrary decomposition.
+#[test]
+fn part2_options_round_trip_losslessly() {
+    let dir = folder("part2");
+    let (w, h) = (33, 27);
+    let values: Vec<i32> = samples(w, h, 1, 4095, 9)
+        .iter()
+        .map(|&v| v as i32 - 2048)
+        .collect();
+    let input = write(&dir.join("s_0.pgx"), &pgx(true, 12, w, h, &values));
+    for opts in [
+        &["--sub-levels", "3,1;3,2,0,3,0,0,2,0,3"][..],
+        &["--sub-levels", "2;3,0,2"],
+        &["--sub-levels", "3", "--decomposition", "1,1,2"],
+        &["--nlt", "binary-complement"],
+        &["--style", "bypass", "--bypass-extension", "2"],
+        &[
+            "--style",
+            "bypass",
+            "--bypass-extension",
+            "3",
+            "--nlt",
+            "complement",
+        ],
+        &["--dc-offsets", "-300"],
+    ] {
+        let coded = dir.join("x.j2k");
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"encode", &input, &"-o", &coded, &"-q"];
+        for o in opts {
+            args.push(o);
+        }
+        ok(&args);
+        ok(&[&"info", &coded]);
+        ok(&[&"decode", &coded, &"-o", &dir.join("d.pgx"), &"-q"]);
+        assert_eq!(read(&dir.join("d.pgx")), read(&input), "{opts:?}");
+    }
+    // Refused: an extension without bypass, a type of NLT not written, a bad split.
+    let bad = dir.join("bad.j2k");
+    for opts in [
+        &["--bypass-extension", "1"][..],
+        &["--nlt", "gamma:1,2"],
+        &["--tcq"],
+        &["--sub-levels", "4"],
+        &["--dc-offsets", "1,2"],
+        &["--dead-zone", "0.25"],
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"encode", &input, &"-o", &bad, &"-q"];
+        for o in opts {
+            args.push(o);
+        }
+        assert_ne!(run(&args).status.code(), Some(0), "{opts:?}");
+    }
+    // A dead-zone adjustment with a lossy coding: decoded, within the step.
+    let coded = dir.join("dz.j2k");
+    ok(&[
+        &"encode",
+        &input,
+        &"-o",
+        &coded,
+        &"-q",
+        &"--step",
+        &"1/1024",
+        &"--dead-zone",
+        &"-0.25",
+    ]);
+    ok(&[&"decode", &coded, &"-o", &dir.join("dz.pgx"), &"-q"]);
+    // Trellis coded quantization, and gamma- and table-style NLTs: decoded.
+    for opts in [
+        &["--step", "1/1024", "--tcq"][..],
+        &["--nlt", "gamma:0.45,4.5,0.081,1.099,0.099"],
+        &["--nlt", "table:0,1:0,0.5,0.75,1"],
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"encode", &input, &"-o", &coded, &"-q"];
+        for o in opts {
+            args.push(o);
+        }
+        ok(&args);
+        ok(&[&"decode", &coded, &"-o", &dir.join("dz.pgx"), &"-q"]);
+    }
+}
+
 #[test]
 fn pgx_components_keep_sign_and_subsampling() {
     let dir = folder("pgx");
@@ -706,6 +791,49 @@ fn jpx_pack_list_and_extract() {
         let back = dir.join("back.pgm");
         ok(&[&"decode", &single, &"-o", &back, &"-q"]);
         assert_eq!(read(&back), read(&gray));
+    }
+    // Pixel formats and H.273 code points for every layer, read back by `info`.
+    let file = dir.join("p.jpx");
+    ok(&[
+        &"jpx",
+        &"pack",
+        &gray,
+        &"-o",
+        &file,
+        &"-q",
+        &"--pixel-format",
+        &"fixed:8",
+        &"--colour-params",
+        &"9,16,9,narrow",
+    ]);
+    let bytes = read(&file);
+    let scene = emuella_j2k_engine::jpx_scene(&bytes).unwrap();
+    assert_eq!(
+        scene.layers[0].pixel_formats,
+        vec![(
+            0,
+            emuella_j2k_engine::PixelFormat::Fixed { fraction_bits: 8 }
+        )]
+    );
+    // Method 5 first, the enumerated space after it for readers without it.
+    let colours = &scene.layers[0].colours;
+    assert_eq!(colours[0][0], 5);
+    let p = emuella_j2k_engine::ColourParams::parse(&colours[0][3..]).unwrap();
+    assert_eq!(
+        (p.primaries, p.transfer, p.matrix, p.full_range),
+        (9, 16, 9, false)
+    );
+    for bad in [
+        &["--pixel-format", "mantissa"][..],
+        &["--pixel-format", "float:5000"],
+        &["--colour-params", "1,13"],
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"jpx", &"pack", &gray, &"-o", &file, &"-q"];
+        for o in bad {
+            args.push(o);
+        }
+        assert_ne!(run(&args).status.code(), Some(0), "{bad:?}");
     }
 }
 

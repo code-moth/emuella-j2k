@@ -14,7 +14,7 @@
 *.pyc
 __pycache__/
 
-# PelionForge release / conformance / local build outputs
+# Release / conformance / local build outputs
 /conformance-data
 /_release
 /_ci-python

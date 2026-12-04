@@ -391,7 +391,7 @@ pub(crate) fn decode(
     top: u32,
     w: usize,
     h: usize,
-    style: u8,
+    style: u16,
     kind: u8,
     out: &mut Vec<i32>,
     scratch: &mut Scratch,
@@ -405,6 +405,8 @@ pub(crate) fn decode(
     flags[..(stripes + 2) * cols].fill(0);
     let mags = &mut *scratch.mags;
     let bypass = style & 0x01 != 0;
+    // Part 1's first raw pass, or T.801 Annex P's (SXcod in bits 8 and 9).
+    let raw_from = u32::from(crate::encode::bypass_start(style));
     let reset = style & 0x02 != 0;
     let causal = style & 0x08 != 0;
     let segsym = style & 0x20 != 0;
@@ -439,7 +441,7 @@ pub(crate) fn decode(
                     [Pass::Significance, Pass::Refinement, Pass::Cleanup][(k % 3) as usize],
                 )
             };
-            let raw = bypass && pass_index >= 10 && pass != Pass::Cleanup;
+            let raw = bypass && pass_index >= raw_from && pass != Pass::Cleanup;
             let d = mq.get_or_insert_with(|| Mq::new(bytes, raw));
             d.raw = raw;
             let half = 1_i32 << plane;
@@ -1007,6 +1009,13 @@ mod tests {
         for trial in 0..2000 {
             let (w, h) = ([4, 16, 32, 64][trial % 4], [4, 8, 32, 64][(trial / 4) % 4]);
             let style = [0_u8, 2, 8, 16, 32, 1, 0x3b][(trial / 16) % 7];
+            // With bypass, T.801 Annex P's SXcod too: raw passes from the 2nd to 5th plane.
+            let sx = if style & 1 != 0 {
+                (trial / 3 % 4) as u8
+            } else {
+                0
+            };
+            let style16 = u16::from(style) | u16::from(sx) << 8;
             let kind = (trial % 4) as u8;
             // Small coefficients, and in some blocks a few far above them, as a region of
             // interest leaves them.
@@ -1038,6 +1047,7 @@ mod tests {
                 ][usize::from(kind)],
                 available_bitplanes: mb,
                 code_block_style: style,
+                bypass_extension: sx,
             };
             let (mut data, mut lens, mut ends) = (Vec::new(), Vec::new(), Vec::new());
             let mut s = tier1::CodeBlockEncodeScratch::new();
@@ -1048,7 +1058,8 @@ mod tests {
             if !r.included {
                 continue;
             }
-            let counts = crate::encode::segment_passes(style, r.pass_count);
+            let counts = crate::encode::segment_passes(style16, r.pass_count);
+            assert_eq!(counts.len(), lens.len(), "trial {trial}: segments");
             let top = u32::from(mb - r.missing_bitplanes) - 1;
             let decode_with = |data: &[u8], segments: &[(usize, u16)]| {
                 let mut out = Vec::new();
@@ -1059,7 +1070,7 @@ mod tests {
                     top,
                     w,
                     h,
-                    style,
+                    style16,
                     kind,
                     &mut out,
                     &mut scratch,
@@ -1090,7 +1101,7 @@ mod tests {
                 assert_eq!(
                     decode_with(&data, &whole),
                     decode_with(&data[..cut_end], &cut),
-                    "trial {trial}: {w}x{h} style {style:#x}, pass {k} of {}",
+                    "trial {trial}: {w}x{h} style {style16:#x}, pass {k} of {}",
                     r.pass_count
                 );
                 checked += 1;

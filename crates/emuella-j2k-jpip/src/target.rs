@@ -102,7 +102,10 @@ impl Target {
     pub fn new(file: &[u8]) -> Result<Self> {
         let (codestream, metadata) = boxes::split_file(file)?;
         let cs = engine::parse(codestream)?;
-        let header = cs.header.clone();
+        // Data-bins are the codestream's, so its components, as SIZ states them (Part 2's
+        // component transform may make the image others).
+        let mut header = cs.header.clone();
+        header.components = cs.codestream_components().to_vec();
         let main_header = engine::main_header_bin(&cs)?;
         let packed_main = boxes::has_marker(codestream, 0xff60);
         let count = header.components.len();

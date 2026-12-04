@@ -47,6 +47,7 @@ fn spec(width: u16, height: u16, planes: u8, style: u8, subband: Subband) -> Cod
         subband,
         available_bitplanes: planes,
         code_block_style: style,
+        bypass_extension: 0,
     }
 }
 
@@ -437,6 +438,7 @@ fn packed_encoder_validation_and_reuse_after_errors_match_reference() {
                 4,
                 CodeBlockEncodeSpec {
                     code_block_style: 64,
+                    bypass_extension: 0,
                     ..valid
                 },
             ),

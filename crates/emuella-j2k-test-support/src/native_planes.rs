@@ -91,6 +91,7 @@ pub fn codestream(width: u16, height: u16, planes: &[&[u8]]) -> Vec<u8> {
                 subband: Subband::LowLow,
                 available_bitplanes: 8,
                 code_block_style: 0,
+                bypass_extension: 0,
             },
             &mut body,
         )

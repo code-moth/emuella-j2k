@@ -57,6 +57,7 @@ fn cases(pattern: usize, style: u8) -> Vec<Replay> {
                     subband,
                     available_bitplanes: bits,
                     code_block_style: style,
+                    bypass_extension: 0,
                 };
                 let mut bytes = Vec::new();
                 let mut lengths = Vec::new();

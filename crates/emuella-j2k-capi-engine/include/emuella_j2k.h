@@ -174,6 +174,108 @@ ej2k_status ej2k_write_jpx(const uint8_t *const *codestreams,
                            size_t color_space_count, size_t fragment_size,
                            ej2k_buffer **out);
 
+/* Compositing layers' opacity (ej2k_jpx_layer.opacity). */
+#define EJ2K_OPACITY_NONE 0
+#define EJ2K_OPACITY_LAST 1
+#define EJ2K_OPACITY_LAST_PREMULTIPLIED 2
+#define EJ2K_OPACITY_CHROMA_KEY 3
+
+/* An instruction's fields (ej2k_jpx_instruction.fields), ITYP's bits. */
+#define EJ2K_INSTRUCTION_OFFSET 0x01
+#define EJ2K_INSTRUCTION_SIZE 0x02
+#define EJ2K_INSTRUCTION_LIFE 0x08
+#define EJ2K_INSTRUCTION_CROP 0x20
+#define EJ2K_INSTRUCTION_ROTATION 0x40
+
+/* A layer's codestream and its place on the registration grid. */
+typedef struct ej2k_jpx_registration {
+    uint16_t codestream;
+    uint8_t xr, yr, xo, yo;
+} ej2k_jpx_registration;
+
+/* A compositing layer. */
+typedef struct ej2k_jpx_layer {
+    /* Its codestreams, registered; none for the codestream of its number. */
+    const ej2k_jpx_registration *codestreams;
+    size_t num_codestreams;
+    uint16_t grid_x, grid_y; /* the registration grid; 0 is taken as 1 */
+    uint32_t opacity;        /* EJ2K_OPACITY_* */
+    const int64_t *chroma_key; /* one value a colour channel */
+    size_t num_chroma_key;
+    /* (channel, type, association) triples: 3 * num_channel_definitions */
+    const uint16_t *channel_definitions;
+    size_t num_channel_definitions;
+    /* Non-zero for H.273 code points (colr method 5). */
+    uint32_t has_colour_params;
+    uint16_t primaries, transfer, matrix, full_range;
+    /* Each channel's pixel format, Table M.35bis codes; none for integers. */
+    const uint16_t *pixel_formats;
+    size_t num_pixel_formats;
+} ej2k_jpx_layer;
+
+/* A compositing instruction: the fields `fields` names. */
+typedef struct ej2k_jpx_instruction {
+    uint32_t fields; /* EJ2K_INSTRUCTION_*, or-ed; every one of a set alike */
+    uint32_t x, y, width, height;
+    uint32_t life, persist, next_use;
+    uint32_t crop_x, crop_y, crop_width, crop_height;
+    uint32_t quarter_turns, flip;
+} ej2k_jpx_instruction;
+
+/* An instruction set: REPT (65535 without end) and milliseconds a tick. */
+typedef struct ej2k_jpx_set {
+    uint32_t repeat;
+    uint32_t tick;
+    const ej2k_jpx_instruction *instructions;
+    size_t num_instructions;
+} ej2k_jpx_set;
+
+/* A compositing group of an extension: its layers, then its sets. */
+typedef struct ej2k_jpx_group {
+    const ej2k_jpx_layer *layers;
+    size_t num_layers;
+    const ej2k_jpx_set *sets;
+    size_t num_sets;
+} ej2k_jpx_group;
+
+/* A compositing layer extensions box: `repeat` replicas of `codestreams`
+ * codestreams (the last ones given) and its groups' layers. */
+typedef struct ej2k_jpx_extension {
+    uint32_t repeat;
+    size_t codestreams;
+    const ej2k_jpx_group *groups;
+    size_t num_groups;
+    uint32_t has_life_start;
+    uint32_t life_start_ms;
+} ej2k_jpx_extension;
+
+/* Options of ej2k_write_jpx_with. */
+typedef struct ej2k_jpx_options {
+    uint32_t struct_size;
+    const uint32_t *color_spaces; /* enumerated, one a layer */
+    size_t num_color_spaces;
+    size_t fragment_size;         /* 0 for contiguous codestreams */
+    const ej2k_jpx_layer *layers; /* none: one a codestream */
+    size_t num_layers;
+    uint32_t has_composition;     /* non-zero: the next five */
+    uint32_t width, height, loops;
+    const ej2k_jpx_set *sets;
+    size_t num_sets;
+    const ej2k_jpx_extension *extensions;
+    size_t num_extensions;
+    uint32_t multiple_codestreams; /* the extensions' codestreams in a j2cx */
+} ej2k_jpx_options;
+
+/* Fill options with the defaults; pass sizeof(*options). */
+ej2k_status ej2k_jpx_options_init(ej2k_jpx_options *options, size_t struct_size);
+
+/* Write codestreams into one JPX file with layers, a composition and
+ * compositing layer extensions, as `options` says. */
+ej2k_status ej2k_write_jpx_with(const uint8_t *const *codestreams,
+                                const size_t *sizes, size_t count,
+                                const ej2k_jpx_options *options,
+                                ej2k_buffer **out);
+
 /* ----------------------------------------------------------- codestreams */
 
 /* One codestream chosen from a buffer, with its file's header information.
@@ -341,6 +443,18 @@ ej2k_status ej2k_image_interleave(const ej2k_image *image,
 #define EJ2K_CINEMA_2K_48 2 /* 2K at 48 frames a second */
 #define EJ2K_CINEMA_4K_24 3 /* 4K at 24 frames a second */
 
+/* The wavelet written as a Part 2 arbitrary kernel (ej2k_encode_options.kernel). */
+#define EJ2K_KERNEL_NONE 0  /* the codestream's own 5-3 or 9-7 */
+#define EJ2K_KERNEL_REV53 1 /* the reversible 5-3 */
+#define EJ2K_KERNEL_IRV53 2 /* an irreversible 5-3 */
+#define EJ2K_KERNEL_IRV97 3 /* the 9-7 */
+
+/* Part 2 non-linear point transforms (ej2k_encode_options.nlt). */
+#define EJ2K_NLT_NONE 0
+#define EJ2K_NLT_GAMMA 1 /* nlt_params: E, S, T, A, B */
+#define EJ2K_NLT_TABLE 2 /* nlt_params: dmin, dmax, then the values */
+#define EJ2K_NLT_BINARY_COMPLEMENT 3 /* Amendment 3, of every signed component */
+
 /* One component to encode. The component's grid is
  * ceil((x0 + width) / dx) - ceil(x0 / dx) samples across and likewise
  * down, x0, y0, width and height being the image's. */
@@ -416,6 +530,44 @@ typedef struct ej2k_encode_options {
      * size is kept within the profile's caps (layer_rates may ask for less).
      * Options the profile does not admit are refused. */
     uint32_t cinema;
+    /* Appended after ABI version 1: Part 2 coding. An arbitrary
+     * decomposition (DFS): each level's split, finest first, 1 both ways,
+     * 2 across, 3 down; it sets the levels. */
+    const uint8_t *decomposition;
+    size_t num_decomposition;
+    /* Sub-level decompositions (ADS): each level's most sub-levels, 1 to 3,
+     * finest first (the last for the levels past it), then each sub-band's
+     * split, 0 whole, 1 both ways, 2 across, 3 down (none: both ways). No
+     * most for no ADS. */
+    const uint8_t *sub_levels_most;
+    size_t num_sub_levels_most;
+    const uint8_t *sub_levels_splits;
+    size_t num_sub_levels_splits;
+    uint32_t kernel; /* EJ2K_KERNEL_*: the wavelet as an arbitrary kernel (ATK) */
+    uint32_t nlt;    /* EJ2K_NLT_* */
+    /* An irreversible array-based component transform over every component
+     * (with reversible 0): its decoding matrix row by row, count * count
+     * values, and each component's offset (none: the level shifts). */
+    const float *array_mct;
+    size_t num_array_mct;
+    const float *array_mct_offsets;
+    size_t num_array_mct_offsets;
+    /* With bypass in code_block_style, 1 to 3 starts the raw passes at an
+     * earlier bit-plane (Annex P); 0 for Part 1's. */
+    uint32_t bypass_extension;
+    /* Variable DC offsets (DCO, Annex B), one a component, subtracted in
+     * place of the level shift; none for the level shifts. */
+    const int32_t *dc_offsets;
+    size_t num_dc_offsets;
+    /* With reversible 0, the dead-zone adjustment, -1 to below 1, of every
+     * sub-band (variable scalar quantization, Annex C); 0 for Part 1's. */
+    float dead_zone;
+    /* EJ2K_NLT_GAMMA's E, S, T, A and B, or EJ2K_NLT_TABLE's dmin, dmax and
+     * values (Annex K); the samples are mapped by the curve's inverse. */
+    const double *nlt_params;
+    size_t num_nlt_params;
+    /* With reversible 0, non-zero for trellis coded quantization (Annex D). */
+    uint32_t tcq;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

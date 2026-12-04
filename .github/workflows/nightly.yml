@@ -30,7 +30,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: never
-  RUST_VERSION: "1.99.0"
+  RUST_VERSION: "1.97.1"
   OPENJPH_TAG: "0.33.0"
 
 jobs:
@@ -40,7 +40,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
       - uses: actions/cache@v6
@@ -70,7 +70,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
       - name: Test the workspace with the facade's general engine
@@ -89,7 +89,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
       - uses: actions/setup-python@v7
@@ -110,7 +110,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
           targets: wasm32-unknown-unknown
@@ -137,7 +137,7 @@ jobs:
         working-directory: fuzz
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
       - name: Replay the saved regressions (stable, no libFuzzer)
@@ -148,7 +148,7 @@ jobs:
           done
       - uses: dtolnay/rust-toolchain@nightly
       - name: Install cargo-fuzz
-        # The repository's rust-toolchain.toml (1.99.0) builds it; the targets run on nightly.
+        # The repository's rust-toolchain.toml (1.97.1) builds it; the targets run on nightly.
         run: cargo install --locked cargo-fuzz
       - uses: actions/cache@v6
         with:
@@ -190,7 +190,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy,rustfmt
       - name: OpenJPEG and FFmpeg

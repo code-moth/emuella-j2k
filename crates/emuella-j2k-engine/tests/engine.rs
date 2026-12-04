@@ -800,8 +800,23 @@ fn part2_round_trips() {
         }
         // A reduction's size follows the decomposition's splits.
         let (cs, _) = emuella_j2k_engine::codestream_of(&bytes).unwrap();
-        // SOC, SIZ's marker and length, then Rsiz.
-        assert_eq!(cs[6] & 0x80, 0x80, "{name}: Rsiz states Part 2");
+        // SOC, SIZ's marker and length, then Rsiz: Part 2, and T.801 Table A.2's bits for
+        // an arbitrary decomposition (0x0020), an ATK kernel (0x0040) that is whole-sample
+        // symmetric (0x0080) and a multiple component transform (0x0100); HT is 0x4000.
+        let expected = 0x8000
+            | if params.decomposition.is_empty() {
+                0
+            } else {
+                0x0020
+            }
+            | if params.kernel.is_some() { 0x00c0 } else { 0 }
+            | if params.array_mct.is_some() {
+                0x0100
+            } else {
+                0
+            }
+            | if params.ht { 0x4000 } else { 0 };
+        assert_eq!(u16::from_be_bytes([cs[6], cs[7]]), expected, "{name}: Rsiz");
         let planes = emuella_j2k_engine::decode(
             &emuella_j2k_engine::parse(cs).unwrap(),
             &DecodeParams {
@@ -819,6 +834,221 @@ fn part2_round_trips() {
         assert_eq!(
             (planes[0].width, planes[0].height),
             (157_u32.div_ceil(1 << sx), 101_u32.div_ceil(1 << sy)),
+            "{name}"
+        );
+    }
+}
+
+/// Part 2's sub-levels (ADS, T.801 Annex F): sub-bands split again within their level, on
+/// their own and with DFS's one-way levels, ATK, HT, precincts, tiles, layers and a region
+/// of interest; lossless exactly, quantized within a bound. The lower resolutions, which no
+/// sub-level touches, decode as without the ADS.
+#[test]
+fn sub_levels_round_trip() {
+    use emuella_j2k_engine::{EncodeParams, Kernel, Progression, Roi, SubLevels};
+    let base = EncodeParams {
+        width: 157,
+        height: 101,
+        levels: 3,
+        x0: 3,
+        y0: 5,
+        ..Default::default()
+    };
+    let lossy = EncodeParams {
+        reversible: false,
+        step: 1.0 / 512.0,
+        ..base.clone()
+    };
+    // Figure F.14's decomposition: dR 1, 2, 3; dθ 3 then 1; dS 3, 2, 0, 3, 0, 0, 2, 0, 3.
+    let figure = SubLevels {
+        most: vec![3, 1],
+        splits: vec![3, 2, 0, 3, 0, 0, 2, 0, 3],
+    };
+    let full = SubLevels {
+        most: vec![2],
+        splits: Vec::new(),
+    };
+    let cases: Vec<(&str, f64, EncodeParams)> = vec![
+        (
+            "figure F.14, 5-3",
+            f64::INFINITY,
+            EncodeParams {
+                decomposition: vec![1, 2, 3],
+                sub_levels: Some(figure.clone()),
+                ..base.clone()
+            },
+        ),
+        (
+            "figure F.14, 9-7",
+            40.0,
+            EncodeParams {
+                decomposition: vec![1, 2, 3],
+                sub_levels: Some(figure.clone()),
+                ..lossy.clone()
+            },
+        ),
+        (
+            "every sub-band split once more, Part 1 levels, tiles",
+            f64::INFINITY,
+            EncodeParams {
+                sub_levels: Some(full.clone()),
+                tile_size: Some((64, 48)),
+                tile_origin: (1, 2),
+                ..base.clone()
+            },
+        ),
+        (
+            "HL split across, HH down, again each level, HT, precincts, RPCL",
+            f64::INFINITY,
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![2],
+                    splits: vec![3, 0, 2],
+                }),
+                ht: true,
+                precincts: vec![(5, 5)],
+                progression: Progression::Rpcl,
+                ..base.clone()
+            },
+        ),
+        (
+            "ATK 9-7, sub-levels, layers",
+            34.0,
+            EncodeParams {
+                kernel: Some(Kernel::irreversible_97()),
+                sub_levels: Some(full.clone()),
+                layers: vec![0.5, 2.0, 8.0],
+                ..lossy.clone()
+            },
+        ),
+        (
+            "region of interest",
+            f64::INFINITY,
+            EncodeParams {
+                sub_levels: Some(figure.clone()),
+                decomposition: vec![1, 2, 3],
+                roi: Some(Roi {
+                    x0: 40,
+                    y0: 30,
+                    x1: 90,
+                    y1: 70,
+                    components: Vec::new(),
+                }),
+                ..base.clone()
+            },
+        ),
+    ];
+    for (name, floor, params) in cases {
+        let (bytes, max, psnr) = round_trip(3, 8, false, &params);
+        if floor.is_infinite() {
+            assert_eq!(max, 0, "{name}");
+        } else {
+            assert!(psnr > floor, "{name}: {psnr} dB");
+        }
+        let (cs, _) = emuella_j2k_engine::codestream_of(&bytes).unwrap();
+        // Rsiz: Part 2's arbitrary decomposition bit (with ATK's and HT's where used).
+        let rsiz = u16::from_be_bytes([cs[6], cs[7]]);
+        assert_eq!(rsiz & 0x80ff & !0x00c0, 0x8020, "{name}: Rsiz {rsiz:#06x}");
+        // ADS 1 in the main header, as given; a DFS beside it; and each tile's first
+        // tile-part naming decomposition style 1 by a COC for each component.
+        let segs = main_segments(cs);
+        let sub = params.sub_levels.as_ref().unwrap();
+        let ads: Vec<_> = segs.iter().filter(|s| s.1 == 0xff73).collect();
+        assert_eq!(ads.len(), 1, "{name}");
+        assert_eq!(ads[0].2[0], 1);
+        assert_eq!(usize::from(ads[0].2[1]), sub.most.len());
+        assert!(segs.iter().any(|s| s.1 == 0xff72), "{name}: DFS");
+        let tiles = cs.windows(2).filter(|w| *w == [0xff, 0x90]).count();
+        let tile_cocs = cs
+            .windows(5)
+            .filter(|w| w[0] == 0xff && w[1] == 0x53)
+            .count();
+        assert!(
+            tile_cocs >= 3 * (tiles + 1),
+            "{name}: {tile_cocs} COCs, {tiles} tiles"
+        );
+        // The lower resolutions match those of the same codestream without sub-levels.
+        if params.reversible && params.roi.is_none() {
+            let plain = EncodeParams {
+                sub_levels: None,
+                decomposition: if params.decomposition.is_empty() {
+                    vec![1; 3]
+                } else {
+                    params.decomposition.clone()
+                },
+                ..params.clone()
+            };
+            let (plain_bytes, _, _) = round_trip(3, 8, false, &plain);
+            for reduce in 1..=3 {
+                let dp = DecodeParams {
+                    reduce,
+                    ..DecodeParams::default()
+                };
+                let a = decode_file(&bytes, &dp).unwrap();
+                let b = decode_file(&plain_bytes, &dp).unwrap();
+                assert_eq!(hash(&a), hash(&b), "{name}: reduced by {reduce}");
+            }
+        }
+    }
+}
+
+/// Sub-levels the encoder cannot write are refused as requests: precincts too small for
+/// their splits, a structure too short, and values out of range.
+#[test]
+fn sub_levels_it_cannot_write_are_refused() {
+    use emuella_j2k_engine::{EncodeComponent, EncodeParams, SubLevels};
+    let samples: Vec<i32> = (0..64 * 64).map(|i| i % 251).collect();
+    let input = [EncodeComponent {
+        samples: &samples,
+        precision: 8,
+        signed: false,
+        dx: 1,
+        dy: 1,
+    }];
+    let base = EncodeParams {
+        width: 64,
+        height: 64,
+        levels: 2,
+        ..Default::default()
+    };
+    for (name, params) in [
+        (
+            "precincts too small",
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![3],
+                    splits: Vec::new(),
+                }),
+                precincts: vec![(2, 2)],
+                ..base.clone()
+            },
+        ),
+        (
+            "a structure too short",
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![2],
+                    splits: vec![1, 1],
+                }),
+                ..base.clone()
+            },
+        ),
+        (
+            "most sub-levels 4",
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![4],
+                    splits: Vec::new(),
+                }),
+                ..base.clone()
+            },
+        ),
+    ] {
+        assert!(
+            matches!(
+                emuella_j2k_engine::encode(&input, &params),
+                Err(Error::Request(_))
+            ),
             "{name}"
         );
     }
@@ -895,7 +1125,8 @@ fn the_binary_complement_round_trips() {
         .map(|s| s.2)
         .collect();
     assert_eq!(nlts, vec![vec![0, 0, 0x87, 3], vec![0, 1, 0x07, 3]]);
-    assert_eq!(cs[6] & 0x80, 0x80, "Rsiz states Part 2");
+    // Rsiz: Part 2 with the non-linear point transform's bit (T.801 Table A.2).
+    assert_eq!(u16::from_be_bytes([cs[6], cs[7]]), 0x8200, "Rsiz");
     let planes = decode_cs(&cs).unwrap();
     assert_eq!(planes[0].data, signed);
     assert_eq!(planes[1].data, unsigned);
@@ -1024,8 +1255,8 @@ fn the_binary_complement_round_trips() {
 }
 
 /// The Part 2 features the engine does not read are refused by name, never misread: NLT's
-/// other styles and malformed NLTs, DCO, VMS, ADS, Part 2's quantization styles, coding-style
-/// bits and regions of interest.
+/// other styles and malformed NLTs, DCO, VMS, Part 2's quantization styles, coding-style bits
+/// and regions of interest; and malformed ADS segments.
 #[test]
 fn part2_features_it_does_not_read_are_refused() {
     use emuella_j2k_engine::{EncodeComponent, EncodeParams};
@@ -1052,18 +1283,25 @@ fn part2_features_it_does_not_read_are_refused() {
     let corrupt = |bytes: &[u8], what: &str| {
         assert!(matches!(decode_cs(bytes), Err(Error::Corrupt(_))), "{what}")
     };
-    // NLT: the gamma and table styles, a depth other than the component's, reserved values,
-    // another length, and two for one component.
-    unsupported(&with_segment(&cs, 0xff76, &[0, 0, 7, 1, 0, 0]), "gamma");
-    unsupported(
+    // NLT: short gamma and table styles; a depth or sign other than the component's (K.2.3),
+    // reserved values, another length, and two for one component, all corrupt.
+    // Gamma and table types are read (tests/nlt.rs): bodies too short for them are corrupt.
+    corrupt(
+        &with_segment(&cs, 0xff76, &[0, 0, 7, 1, 0, 0]),
+        "a short gamma",
+    );
+    corrupt(
         &with_segment(&cs, 0xff76, &[0, 0, 7, 2, 0, 0]),
-        "lookup-table",
+        "a short table",
     );
-    unsupported(
+    corrupt(
         &with_segment(&cs, 0xff76, &[0xff, 0xff, 0x87, 3]),
-        "bit depth",
+        "a sign other than the component's",
     );
-    unsupported(&with_segment(&cs, 0xff76, &[0, 0, 8, 0]), "bit depth");
+    corrupt(
+        &with_segment(&cs, 0xff76, &[0, 0, 8, 0]),
+        "a depth other than the component's",
+    );
     corrupt(
         &with_segment(&cs, 0xff76, &[0x40, 0, 7, 3]),
         "a reserved Cnlt",
@@ -1091,23 +1329,58 @@ fn part2_features_it_does_not_read_are_refused() {
     );
     assert_eq!(decode_cs(&both).unwrap()[0].data, samples);
     // The marker segments of Part 2 the engine knows by name and does not read.
-    unsupported(&with_segment(&cs, 0xff70, &[0, 0]), "DCO");
-    unsupported(&with_segment(&cs, 0xff71, &[0, 0]), "VMS");
-    unsupported(&with_segment(&cs, 0xff73, &[0, 0]), "ADS");
-    unsupported(&with_segment(&cs, 0xff5a, &[0, 0]), "QPD");
+    // DCO is read (tests/dc_offset.rs): a body that does not fit the components is corrupt.
+    corrupt(
+        &with_segment(&cs, 0xff70, &[0, 0, 0]),
+        "a DCO of the wrong length",
+    );
+    // VMS is read (tests/vms.rs): a body of another length is corrupt.
+    corrupt(&with_segment(&cs, 0xff71, &[0, 0]), "a short VMS");
+    // ADS is read: one of index 0, or whose strings run past its length, is corrupt.
+    corrupt(&with_segment(&cs, 0xff73, &[0, 0, 0]), "ADS index 0");
+    corrupt(&with_segment(&cs, 0xff73, &[1, 4, 0x55]), "a short ADS");
+    // QPD and QPC are read (tests/precinct_quant.rs): one cut short is corrupt.
+    corrupt(&with_segment(&cs, 0xff5a, &[0, 0]), "a short QPD");
     // Part 2's quantization styles, a bit of Scod past EPH, Scoc past precincts, and a
     // region of interest of another shape than max-shift's.
     let segs = main_segments(&cs);
     let (cod, _, _) = segs.iter().find(|s| s.1 == 0xff52).unwrap();
     let (qcd, _, _) = segs.iter().find(|s| s.1 == 0xff5c).unwrap();
-    for style in [3_u8, 6, 10] {
+    // T.801 Table A.12: 3 to 5 variable scalar, 9 and 10 trellis coded (both read);
+    // 6 to 8 and 11 up reserved.
+    // Trellis coded quantization is read (tests/tcq.rs): with this reversible codestream's
+    // 5-3 it is corrupt (Annex D: irreversible transforms only).
+    for style in [9_u8, 10] {
         let mut b = cs.clone();
         b[qcd + 4] = (b[qcd + 4] & 0xe0) | style;
-        unsupported(&b, "quantization style");
+        assert!(
+            decode_cs(&b).is_err(),
+            "TCQ style {style} over a reversible codestream"
+        );
     }
-    let mut b = cs.clone();
-    b[qcd + 4] = (b[qcd + 4] & 0xe0) | 11;
-    corrupt(&b, "a reserved quantization style");
+    // Variable dead-zone styles are read (tests/vsq.rs): a reversible codestream's QCD body is
+    // not one of theirs.
+    for style in [3_u8, 5] {
+        let mut b = cs.clone();
+        b[qcd + 4] = (b[qcd + 4] & 0xe0) | style;
+        corrupt(&b, "a variable dead-zone style over a reversible QCD");
+    }
+    for style in [6_u8, 8, 11] {
+        let mut b = cs.clone();
+        b[qcd + 4] = (b[qcd + 4] & 0xe0) | style;
+        corrupt(&b, "a reserved quantization style");
+    }
+    // Single sample overlap, which only Rsiz states (with HT's bit too); Part 1's profile
+    // numbers in the same bits mean nothing of the kind.
+    for (rsiz, refused) in [(0x8010_u16, true), (0xc010, true), (0x0010, false)] {
+        let mut b = cs.clone();
+        b[6..8].copy_from_slice(&rsiz.to_be_bytes());
+        if refused {
+            unsupported(&b, "single sample overlap");
+        } else {
+            assert!(decode_cs(&b).is_ok(), "Rsiz {rsiz:#06x}");
+        }
+    }
     for bit in [0x08_u8, 0x10, 0x80] {
         let mut b = cs.clone();
         b[cod + 4] |= bit;
@@ -1122,8 +1395,30 @@ fn part2_features_it_does_not_read_are_refused() {
         &with_segment(&cs, 0xff5e, &[0, 2, 2, 0, 0, 0, 0]),
         "ellipse",
     );
-    // An NLT in a tile-part header.
+    // Rsiz's arbitrary shaped ROI (T.801 (06/2021) Table A.2), named; the same bit without
+    // Part 2's means nothing of the kind. (Precinct-dependent quantization, 0x0800, is read.)
+    {
+        let mut b = cs.clone();
+        b[6..8].copy_from_slice(&0x8400_u16.to_be_bytes());
+        unsupported(&b, "arbitrary shaped");
+        b[6..8].copy_from_slice(&0x0400_u16.to_be_bytes());
+        assert!(decode_cs(&b).is_ok(), "Rsiz 0x0400");
+    }
+    // An RLT in a tile-part header (A.3.14) is skipped, as PLT is: the same samples.
     let sot = cs.windows(2).position(|w| w == [0xff, 0x90]).unwrap();
+    {
+        let mut b = cs[..sot + 12].to_vec();
+        // Srlt 2^31 (16-bit lengths), one length.
+        b.extend_from_slice(&[0xff, 0x94, 0, 8, 0x80, 0, 0, 0, 0, 1]);
+        b.extend_from_slice(&cs[sot + 12..]);
+        let psot = u32::from_be_bytes(b[sot + 6..sot + 10].try_into().unwrap());
+        if psot != 0 {
+            b[sot + 6..sot + 10].copy_from_slice(&(psot + 10).to_be_bytes());
+        }
+        assert_eq!(decode_cs(&b).unwrap(), decode_cs(&cs).unwrap());
+    }
+    // An NLT in a tile-part header is read (tests/nlt_tiles.rs): the binary complement leaves
+    // an unsigned component be.
     let mut b = cs[..sot + 12].to_vec();
     b.extend_from_slice(&[0xff, 0x76, 0, 6, 0, 0, 7, 3]);
     b.extend_from_slice(&cs[sot + 12..]);
@@ -1131,7 +1426,101 @@ fn part2_features_it_does_not_read_are_refused() {
     if psot != 0 {
         b[sot + 6..sot + 10].copy_from_slice(&(psot + 8).to_be_bytes());
     }
-    unsupported(&b, "tile-part header");
+    assert_eq!(decode_cs(&b).unwrap(), decode_cs(&cs).unwrap());
+}
+
+/// Part 2's block coder extension (T.801 (06/2021) Annex P): bypass's raw passes from the
+/// 2nd, 3rd or 4th significant bit-plane. Lossless exactly, in layers each better than the
+/// one before, written with Scod bit 5 and SXcod, Rsiz 0xC000 and a CAP with Ccap2 bit 15;
+/// refused without bypass, with HT, or past 3.
+#[test]
+fn the_block_coder_extension_round_trips() {
+    use emuella_j2k_engine::EncodeParams;
+    let base = EncodeParams {
+        width: 97,
+        height: 83,
+        code_block: (4, 4),
+        code_block_style: 0x01,
+        layers: vec![0.5, 2.0, f64::INFINITY],
+        ..Default::default()
+    };
+    let mut sizes = Vec::new();
+    for sx in 0..=3_u8 {
+        let params = EncodeParams {
+            bypass_extension: sx,
+            ..base.clone()
+        };
+        let (cs, max, _) = round_trip(3, 10, false, &params);
+        assert_eq!(max, 0, "SXcod {sx}");
+        sizes.push(cs.len());
+        let rsiz = u16::from_be_bytes([cs[6], cs[7]]);
+        let segs = main_segments(&cs);
+        let cap = segs.iter().find(|s| s.1 == 0xff50);
+        let (_, _, cod) = segs.iter().find(|s| s.1 == 0xff52).unwrap();
+        if sx == 0 {
+            assert_eq!((rsiz, cap.is_some(), cod[0] & 0x20), (0, false, 0));
+        } else {
+            assert_eq!(rsiz, 0xc000);
+            assert_eq!(cap.unwrap().2, [0x40, 0, 0, 0, 0x80, 0]);
+            assert_eq!(cod[0] & 0x20, 0x20);
+            assert_eq!(&cod[cod.len() - 2..], &[0, sx]);
+        }
+        // Each layer decodes, each better than the last.
+        let full = decode_cs(&cs).unwrap();
+        let mut last = 0.0;
+        for layers in 1..=2 {
+            let part = decode_file(
+                &cs,
+                &DecodeParams {
+                    layers: Some(layers),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut sum = 0.0;
+            for (a, b) in part.iter().zip(&full) {
+                for (x, y) in a.data.iter().zip(&b.data) {
+                    sum += f64::from(x - y).powi(2);
+                }
+            }
+            let psnr = 10.0 * (1023.0_f64.powi(2) * (3 * 97 * 83) as f64 / sum).log10();
+            assert!(psnr > last, "SXcod {sx}, layer {layers}: {psnr:.2} dB");
+            last = psnr;
+        }
+    }
+    // Fewer coded passes are arithmetic coded the earlier bypass starts: the files differ.
+    assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
+    for bad in [
+        EncodeParams {
+            bypass_extension: 1,
+            code_block_style: 0,
+            ..base.clone()
+        },
+        EncodeParams {
+            bypass_extension: 1,
+            code_block_style: 0x05,
+            ..base.clone()
+        },
+        EncodeParams {
+            bypass_extension: 4,
+            ..base.clone()
+        },
+        EncodeParams {
+            bypass_extension: 1,
+            ht: true,
+            ..base.clone()
+        },
+    ] {
+        let p = pattern(97, 83, 0, 8);
+        let input = [emuella_j2k_engine::EncodeComponent {
+            samples: &p,
+            precision: 8,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        }];
+        assert!(emuella_j2k_engine::encode(&input, &bad).is_err());
+    }
 }
 
 /// The encoder's threads change nothing it writes: transforms, blocks and layers alike.
@@ -2826,7 +3215,9 @@ fn jpx_files_round_trip() {
         assert_eq!(jp2, fragment_size.is_none());
         let r = &read.requirements;
         assert!(r.contains(&5) && r.contains(&2) && r.contains(&23));
-        assert!(r.contains(if fragment_size.is_none() { &12 } else { &13 }));
+        // 13 for fragments; contiguous codestreams have no feature (12 is deprecated).
+        assert_eq!(r.contains(&13), fragment_size.is_some());
+        assert!(!r.contains(&12));
         assert_eq!(read.codestreams.len(), 3);
         for ((c, s), space) in read.codestreams.iter().zip(&streams).zip([16, 17, 18]) {
             assert_eq!(&c.bytes[..], &s[..]);

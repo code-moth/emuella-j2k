@@ -652,6 +652,31 @@ pub struct EncodeOptions {
     /// The colour transform over the first three components.
     pub mct: bool,
     pub comment: Option<String>,
+    /// Part 1's code-block style, comma-separated names: bypass, reset, restart, causal,
+    /// erterm, segmark.
+    pub code_block_style: Option<String>,
+    /// Part 2's arbitrary decomposition (DFS): each level's split, finest first (1 both ways,
+    /// 2 across, 3 down); sets the levels.
+    pub decomposition: Vec<u8>,
+    /// Part 2's sub-level decompositions (ADS): each level's most sub-levels, then the
+    /// sub-bands' splits.
+    pub sub_levels: Option<engine::SubLevels>,
+    /// The wavelet as a Part 2 arbitrary kernel (ATK): rev53, irv53 or irv97.
+    pub kernel: Option<String>,
+    /// An irreversible array-based component transform: its decoding matrix row by row, and
+    /// offsets (empty: the level shifts).
+    pub array_mct: Option<(Vec<f32>, Vec<f32>)>,
+    /// Part 2's non-linear point transform: Amendment 3's binary complement (of signed
+    /// components only; these are unsigned), or the gamma or table styles.
+    pub nlt: Option<engine::NonLinearity>,
+    /// With bypass, raw passes from an earlier bit-plane, 1 to 3 (Annex P).
+    pub bypass_extension: u8,
+    /// Part 2's variable DC offsets (DCO), one a channel, in place of the level shift.
+    pub dc_offsets: Vec<i32>,
+    /// A lossy coding's dead-zone adjustment, -1 to below 1 (Annex C).
+    pub dead_zone: f32,
+    /// Trellis coded quantization of a lossy coding (Annex D).
+    pub tcq: bool,
 }
 
 impl Default for EncodeOptions {
@@ -673,6 +698,16 @@ impl Default for EncodeOptions {
             code_block: None,
             mct: true,
             comment: None,
+            code_block_style: None,
+            decomposition: Vec::new(),
+            sub_levels: None,
+            kernel: None,
+            array_mct: None,
+            nlt: None,
+            bypass_extension: 0,
+            dc_offsets: Vec::new(),
+            dead_zone: 0.0,
+            tcq: false,
         }
     }
 }
@@ -769,7 +804,100 @@ pub fn encode(
     if let Some(cb) = options.code_block {
         params.code_block = cb;
     }
+    if let Some(names) = &options.code_block_style {
+        params.code_block_style = code_block_style(names)?;
+    }
+    if !options.decomposition.is_empty() {
+        params.levels = u8::try_from(options.decomposition.len())
+            .map_err(|_| "a decomposition of more than 255 levels".to_string())?;
+        params.decomposition = options.decomposition.clone();
+    }
+    params.sub_levels = options.sub_levels.clone();
+    if let Some(name) = &options.kernel {
+        params.kernel = Some(match name.to_ascii_lowercase().as_str() {
+            "rev53" => engine::Kernel::reversible_53(),
+            "irv53" => engine::Kernel::irreversible_53(),
+            "irv97" => engine::Kernel::irreversible_97(),
+            other => return Err(format!("no kernel {other} (rev53, irv53, irv97)")),
+        });
+    }
+    if let Some((matrix, offsets)) = &options.array_mct {
+        let offsets = if offsets.is_empty() {
+            vec![(1_u32 << (bits - 1)) as f32; kept]
+        } else {
+            offsets.clone()
+        };
+        params.array_mct = Some(engine::ArrayMct {
+            matrix: matrix.clone(),
+            offsets,
+        });
+    }
+    params.nlt = options.nlt.clone();
+    params.bypass_extension = options.bypass_extension;
+    params.dc_offsets = options.dc_offsets.clone();
+    params.dead_zone = options.dead_zone;
+    params.tcq = options.tcq;
     engine::encode(&components, &params).map_err(|e| e.to_string())
+}
+
+/// Part 1's code-block style from its names, comma-separated.
+pub fn code_block_style(names: &str) -> Result<u8, String> {
+    let mut bits = 0;
+    for name in names.split(',').map(str::trim) {
+        bits |= match name.to_ascii_lowercase().as_str() {
+            "" => 0,
+            "bypass" => 0x01,
+            "reset" => 0x02,
+            "restart" => 0x04,
+            "causal" => 0x08,
+            "erterm" => 0x10,
+            "segmark" => 0x20,
+            other => {
+                return Err(format!(
+                    "no code-block style {other} (bypass, reset, restart, causal, erterm, \
+                     segmark)"
+                ));
+            }
+        };
+    }
+    Ok(bits)
+}
+
+/// A pixel format by name (Table M.35bis): int, mantissa, exponent, fixed:<n>, float:<n>,
+/// half or single.
+pub fn pixel_format(name: &str) -> Result<engine::PixelFormat, String> {
+    let bits = |n: &str| -> Result<u16, String> {
+        n.parse()
+            .ok()
+            .filter(|&b: &u16| b < 0x1000)
+            .ok_or_else(|| format!("`{n}` is not 0 to 4095 bits"))
+    };
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "int" | "integer" => engine::PixelFormat::Integer,
+        "mantissa" => engine::PixelFormat::Mantissa,
+        "exponent" => engine::PixelFormat::Exponent,
+        "half" => engine::PixelFormat::Float { mantissa_bits: 10 },
+        "single" => engine::PixelFormat::Float { mantissa_bits: 23 },
+        other => match other.split_once(':') {
+            Some(("fixed", n)) => engine::PixelFormat::Fixed {
+                fraction_bits: bits(n)?,
+            },
+            Some(("float", n)) => engine::PixelFormat::Float {
+                mantissa_bits: bits(n)?,
+            },
+            _ => {
+                return Err(format!(
+                    "pixel format {name:?} is not int, mantissa, exponent, fixed:<n>, \
+                     float:<n>, half or single"
+                ));
+            }
+        },
+    })
+}
+
+/// A JPX file of `codestreams` by `params` (layers, composition, extensions).
+pub fn jpx_write(codestreams: &[&[u8]], params: &engine::JpxParams) -> Result<Vec<u8>, String> {
+    engine::jpx_file(codestreams, params).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -793,6 +921,118 @@ mod tests {
         assert_eq!(image.samples, Samples::U8(px.clone()));
         let rgba = to_rgba8(&image);
         assert_eq!(&rgba[..4], &[px[0], px[1], px[2], 255]);
+    }
+
+    #[test]
+    fn part2_options_round_trip() {
+        let px = gradient(37, 21, 3);
+        let lossless = [
+            EncodeOptions {
+                code_block_style: Some("reset,causal".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                decomposition: vec![1, 2, 3],
+                kernel: Some("rev53".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                sub_levels: Some(engine::SubLevels {
+                    most: vec![3, 1],
+                    splits: vec![3, 2, 0, 3, 0, 0, 2, 0, 3],
+                }),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                code_block_style: Some("bypass".into()),
+                bypass_extension: 3,
+                nlt: Some(engine::NonLinearity::BinaryComplement),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                dc_offsets: vec![100, 128, 90],
+                ..EncodeOptions::default()
+            },
+        ];
+        for o in &lossless {
+            let file = encode(Pixels::U8(&px), 37, 21, o).unwrap();
+            let image = decode(&file, &DecodeOptions::default()).unwrap();
+            assert_eq!(image.samples, Samples::U8(px.clone()), "{o:?}");
+        }
+        // The array transform, lossy, its offsets the level shifts.
+        let o = EncodeOptions {
+            lossless: false,
+            mct: false,
+            step: Some(1.0 / 1024.0),
+            array_mct: Some((
+                vec![1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0],
+                Vec::new(),
+            )),
+            ..EncodeOptions::default()
+        };
+        let file = encode(Pixels::U8(&px), 37, 21, &o).unwrap();
+        let Samples::U8(back) = decode(&file, &DecodeOptions::default()).unwrap().samples else {
+            panic!("8-bit samples");
+        };
+        assert!(back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 3));
+        // A dead-zone adjustment, lossy.
+        let o = EncodeOptions {
+            lossless: false,
+            step: Some(1.0 / 1024.0),
+            dead_zone: -0.25,
+            ..EncodeOptions::default()
+        };
+        let file = encode(Pixels::U8(&px), 37, 21, &o).unwrap();
+        let Samples::U8(back) = decode(&file, &DecodeOptions::default()).unwrap().samples else {
+            panic!("8-bit samples");
+        };
+        assert!(back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 4));
+        // Trellis coded quantization, and a gamma-style NLT.
+        for o in [
+            EncodeOptions {
+                lossless: false,
+                step: Some(1.0 / 1024.0),
+                tcq: true,
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                nlt: Some(engine::NonLinearity::Gamma {
+                    e: 0.45,
+                    s: 4.5,
+                    t: 0.081,
+                    a: 1.099,
+                    b: 0.099,
+                }),
+                ..EncodeOptions::default()
+            },
+        ] {
+            let file = encode(Pixels::U8(&px), 37, 21, &o).unwrap();
+            let Samples::U8(back) = decode(&file, &DecodeOptions::default()).unwrap().samples
+            else {
+                panic!("8-bit samples");
+            };
+            assert!(
+                back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 4),
+                "{o:?}"
+            );
+        }
+        // Refused: unknown names, an extension without bypass.
+        for o in [
+            EncodeOptions {
+                code_block_style: Some("fast".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                kernel: Some("haar".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                bypass_extension: 1,
+                ..EncodeOptions::default()
+            },
+        ] {
+            assert!(encode(Pixels::U8(&px), 37, 21, &o).is_err(), "{o:?}");
+        }
     }
 
     #[test]
@@ -971,5 +1211,81 @@ mod tests {
         assert_eq!(to_8(127, 8, true), 255);
         assert_eq!(to_8(4095, 12, false), 255);
         assert_eq!(to_8(1, 1, false), 255);
+    }
+
+    #[test]
+    fn jpx_files_are_written() {
+        let one = |v: u8| {
+            let flat = vec![v; 64];
+            encode(
+                Pixels::U8(&flat),
+                8,
+                8,
+                &EncodeOptions {
+                    channels: Some(1),
+                    jp2: false,
+                    ..EncodeOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let streams = [one(1), one(10), one(11)];
+        let refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+        let params = engine::JpxParams {
+            layers: vec![engine::JpxLayerParams {
+                pixel_formats: vec![pixel_format("fixed:4").unwrap()],
+                ..Default::default()
+            }],
+            composition: Some(engine::Composition {
+                width: 8,
+                height: 8,
+                loops: 0,
+                sets: vec![engine::InstructionSet {
+                    tick: 10,
+                    instructions: vec![engine::Instruction {
+                        life: Some(engine::Life {
+                            ticks: 1,
+                            persist: true,
+                            next_use: 0,
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }),
+            extensions: vec![engine::JpxExtensionParams {
+                repeat: 2,
+                codestreams: 1,
+                groups: vec![engine::JpxGroupParams {
+                    layers: vec![engine::JpxLayerParams::default()],
+                    sets: vec![engine::InstructionSet {
+                        repeat: engine::InstructionSet::FOREVER,
+                        tick: 10,
+                        instructions: vec![engine::Instruction {
+                            life: Some(engine::Life {
+                                ticks: 2,
+                                persist: false,
+                                next_use: 0,
+                            }),
+                            ..Default::default()
+                        }],
+                    }],
+                }],
+                life_start_ms: Some(10),
+            }],
+            multiple_codestreams: true,
+            ..Default::default()
+        };
+        let file = jpx_write(&refs, &params).unwrap();
+        assert_eq!(kind(&file).unwrap(), Kind::Jpx);
+        let scene = engine::jpx_scene(&file).unwrap();
+        assert_eq!(scene.layers.len(), 3);
+        assert_eq!(scene.extensions[0].threads[0].layers, vec![1, 2]);
+        assert!(file.windows(4).any(|w| w == b"j2cx"));
+        assert!(pixel_format("octal").is_err());
+        assert_eq!(
+            pixel_format("half").unwrap(),
+            engine::PixelFormat::Float { mantissa_bits: 10 }
+        );
     }
 }

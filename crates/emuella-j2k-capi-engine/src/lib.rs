@@ -57,6 +57,7 @@
 mod decode;
 mod encode;
 mod file;
+mod jpx_write;
 
 use std::cell::RefCell;
 use std::ffi::{CString, c_char};
@@ -66,6 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use decode::*;
 pub use encode::*;
 pub use file::*;
+pub use jpx_write::*;
 
 use emuella_j2k_engine::Error;
 

@@ -39,24 +39,29 @@ engine; "Encode" means `engine::encode`. Clause references are to the ITU-T edit
 
 ## ITU-T T.801 | ISO/IEC 15444-2 — Part 2, extensions
 
+Read from the second edition, T.801 (06/2021), with its amendments and corrigenda. Where the
+text is misprinted or leaves a choice open, the reading taken is listed in
+[`docs/review/unverified-points.md`](../review/unverified-points.md).
+
 | Extension (Annex) | Decode | Encode |
 |---|---|---|
-| Variable DC offset (B) | refused | — |
-| Variable scalar quantization (C) | refused | — |
-| Trellis-coded quantization (D) | refused | — |
-| Visual masking (E) | refused | — |
+| Variable DC offset, DCO (B) | ✓ main and tile-part headers, all four Sdco types | ✓ 16-bit integers, or 32-bit floats past them |
+| Variable scalar quantization (C) | ✓ styles 3–5 | ✓ one adjustment for every band (style 4) |
+| Trellis-coded quantization (D) | ✓ styles 9 and 10, full and approximate reconstruction | ✓ D.3's Viterbi search (style 10) |
+| Visual masking, VMS (E) | ✓ main and tile-part headers | — |
 | Downsampling factor styles, DFS (F) | ✓ (no level of type 0) | ✓ |
-| Arbitrary decomposition styles, ADS (F) | refused | — |
+| Arbitrary decomposition styles, ADS (F) | ✓ (named with a DFS of the same index) | ✓ |
 | Whole-sample symmetric kernels, ATK (G) | ✓ | ✓ (rev53, irv53, irv97) |
 | Arbitrary kernels (H) | refused | — |
 | Single sample overlap, code-block anchors (I) | refused | — |
-| Array-based multi-component transforms, MCT/MCC/MCO/CBD (J) | ✓ irreversible decorrelation, one segment each | ✓ |
-| Dependency and wavelet component transforms (J) | refused | — |
-| Non-linear point transform, NLT (K) | ✓ none, binary complement (main header) | ✓ binary complement |
-| NLT gamma and lookup table (K) | refused | — |
+| Multiple component transforms, MCT/MCC/MCO (J): decorrelation (irreversible and reversible, SERM), dependency (both), wavelet-based (5-3, 9-7, ATK) | ✓ stages and null components; main and tile-part headers (a tile may turn the transform on or off); segments in series | ✓ irreversible decorrelation |
+| Component bit depths, CBD (A.3.6, J.2.1) | ✓ including more or fewer image components than SIZ | ✓ |
+| Non-linear point transform, NLT (K): none, gamma, lookup table, binary complement | ✓ main and tile-part headers | ✓ gamma, table and binary complement (main header) |
 | Arbitrarily shaped ROI (L) | refused | — |
-| JPX file format (M) | ✓ codestreams, fragments, layers, `creg`, `opct`, composition, animation, reader requirements | ✓ |
-| Precinct-dependent quantization (QPD/QPC) | refused | — |
+| JPX file format (M) | ✓ codestreams, fragments, multiple codestream boxes, layers, `creg`, `opct`, H.273 colour (`colr` method 5), pixel formats (rendered), composition with crop and rotation, animation, compositing layer extensions with LIFE-START, reader requirements | ✓ the same |
+| Precinct-dependent quantization, QPD/QPC (A.3.11–12), with the extended SOT | ✓ | — |
+| Block coder extensions, SXcod (P) | ✓ | ✓ |
+| Precinct lengths in tile-part headers, RLT (A.3.14) | skipped, as PLT | — |
 
 ## ITU-T T.802 | ISO/IEC 15444-3 — Motion JPEG 2000
 
@@ -104,7 +109,8 @@ Checked against the 12/2022 edition.
 
 ## Points awaiting a reviewer
 
-Some parts were written without the standards' texts to hand. Each such point is listed in
-[`docs/review/unverified-points.md`](../review/unverified-points.md); JPIP has since been checked
-against its text. The one that could mislabel files the encoder writes is the Rsiz capability
-bits for Part 2 decomposition and kernels.
+Some parts were first written without the standards' texts to hand. Each such point is listed
+in [`docs/review/unverified-points.md`](../review/unverified-points.md). JPIP has since been
+checked against its text, and Part 2 against T.801 (06/2021) and its amendments; what remains
+there are readings of misprints and of places the text leaves open, which no independent
+implementation (such as Kakadu) has yet confirmed.

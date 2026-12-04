@@ -2,7 +2,7 @@
 
 Every format and coding feature this repository reads or writes, how far it goes, and what
 checks it. [Standards coverage](coverage.md) is the clause-by-clause claim; this page adds the
-evidence behind each line and the gaps. It reflects `main` on 3 December 2026.
+evidence behind each line and the gaps. It reflects `main` on 4 December 2026.
 
 ## How to read this page
 
@@ -35,8 +35,10 @@ says otherwise, "Read" below is the engine.
 | HTMIX codestream (HT and Part 1 blocks mixed) | ✓ | ✓ | Self (`htmix_round_trips`); no independent decoder available (OpenJPEG 2.5.0 refuses the header: see the gaps) |
 | JP2 (`.jp2`) | ✓ | ✓ (no palette) | Conf (Part 4 JP2 files 1–9, 27/27); Interop (OpenJPEG reads ours and we read its); CI |
 | JPH (`.jph`) | ✓ | ✓ | Interop (OpenJPEG reads ours); CI |
-| JPX (`.jpx`, `.jpf`): codestreams, fragment tables | ✓ | ✓ | Self (`jpx_codestreams_are_found`, `jpx_files_round_trip`); CI |
-| JPX compositing: layers, `creg`, `opct`, composition, animation | ✓ (rendered to sRGB or grey) | ✓ | Self (12 tests in `tests/compose.rs`, four JPX fixtures); no independent decoder |
+| JPX (`.jpx`, `.jpf`): codestreams, fragment tables, multiple codestream boxes | ✓ | ✓ | Self (`jpx_codestreams_are_found`, `jpx_files_round_trip`, `tests/jpx_extensions.rs`); CI |
+| JPX compositing: layers, `creg`, `opct`, composition with crop and rotation, animation | ✓ (rendered to sRGB or grey) | ✓ | Self (`tests/compose.rs`, `tests/jpx_extensions.rs`, four JPX fixtures); no independent decoder |
+| JPX compositing layer extensions (`jclx`), presentation threads, LIFE-START | ✓ | ✓ | Self (`tests/jpx_extensions.rs`: files built box by box, and the writer's read back) |
+| JPX pixel formats (`pxfm`) and H.273 colour (`colr` method 5) | ✓ (non-integer channels rendered as intensities) | ✓ | Self (`tests/pixel_formats.rs`) |
 | Motion JPEG 2000 (`.mj2`) | ✓ | ✓ | Interop (FFmpeg reads ours); Self (`mj2_files_round_trip`, `movies_of_several_tracks_round_trip`); CI |
 | QuickTime / MP4 with JPEG 2000 (`mjp2`) tracks | ✓ | — | Interop (FFmpeg writes, we read); CI |
 | JPIP JPP-stream | ✓ (server and client) | ✓ | Self (22 tests, `crates/emuella-j2k-jpip`); CI |
@@ -92,13 +94,26 @@ The command-line tool also reads and writes plain images:
 
 ## Part 2 extensions
 
+Read from T.801 (06/2021) and its amendments; the readings of its misprints are in
+[`docs/review/unverified-points.md`](../review/unverified-points.md). No independent
+implementation of Part 2 was at hand, so every row is checked by the engine against itself
+and against values worked by hand from the text's equations.
+
 | Extension | Read | Write | Verified by |
 |---|---|---|---|
-| DFS (downsampling factor styles) | ✓ | ✓ | Self (`part2_round_trips`); no independent implementation |
-| ATK (rev53, irv53, irv97 kernels) | ✓ | ✓ | Self; no independent implementation |
-| Array-based multi-component transforms (MCT/MCC/MCO/CBD) | ✓ (irreversible decorrelation, one segment each) | ✓ | Self; OpenJPEG 2.5.0 rejects ours (see the gaps); no independent writer |
-| NLT binary complement | ✓ | ✓ | Self (`the_binary_complement_round_trips`) |
-| Variable DC offset, variable or trellis quantization, visual masking, ADS, arbitrary kernels, SSO, dependency transforms, NLT gamma and tables, shaped ROI, QPD/QPC | *refused* | — | CI (`part2_features_it_does_not_read_are_refused`) |
+| DFS (downsampling factor styles) | ✓ | ✓ | Self (`part2_round_trips`) |
+| ADS (arbitrary decomposition styles) | ✓ | ✓ | Self; `decomp.rs` against Figure F.14 and Annex O's FBI and SPACL examples |
+| ATK (whole-sample symmetric kernels) | ✓ | ✓ (rev53, irv53, irv97) | Self |
+| Multiple component transforms: decorrelation, SERM, dependency, wavelet-based; tile-part headers, series, a tile turning them on or off | ✓ | ✓ (irreversible decorrelation) | Self; `tests/component_transforms.rs` against J's equations (and O.3.2's SERM example) |
+| CBD with more or fewer image components than SIZ | ✓ | — | Self (`cbd_of_another_number_of_components`) |
+| DCO (variable DC offset) | ✓ | ✓ | Self (`tests/dc_offset.rs`, `tests/part2_encode.rs`) |
+| Variable scalar quantization | ✓ | ✓ (style 4) | Self (`tests/vsq.rs`, `tests/part2_encode.rs`) |
+| Trellis coded quantization | ✓ | ✓ | Self (`tests/tcq.rs`, `tests/part2_encode.rs`) |
+| Visual masking (VMS) | ✓ | — | Self (`tests/vms.rs`, against E.3) |
+| NLT binary complement, gamma, table; in tile-part headers | ✓ | ✓ (main header) | Self (`tests/nlt.rs`, `tests/nlt_tiles.rs`, `tests/part2_encode.rs`) |
+| QPD/QPC (precinct-dependent quantization), extended SOT | ✓ | — | Self (`tests/precinct_quant.rs`) |
+| Block coder extensions (Annex P) | ✓ | ✓ | Self |
+| Shaped ROI (Annex L), arbitrary (non-symmetric) kernels, SSO, code-block anchor points | *refused* | — | CI (`part2_features_it_does_not_read_are_refused`) |
 
 ## JP2, JPH and colour
 
@@ -133,12 +148,12 @@ HTTP-TCP and UDP transports are not implemented.
 
 | Interface | What it offers | Tests | In per-push CI |
 |---|---|---|---|
-| Rust engine (`emuella-j2k-engine`) | Decode any source, encode, JP2/JPX/MJ2, ICC | 71 tests | ✓ |
+| Rust engine (`emuella-j2k-engine`) | Decode any source, encode, JP2/JPX/MJ2, ICC | 140 tests | ✓ |
 | Rust facade (`emuella-j2k`) | Upstream's API; the engine behind it with `general` | Upstream's suite; conformance | Without `general` only |
-| CLI (`emuella-j2k-tool`, the `emuella-j2k` command) | info, decode, encode, mj2, jpx, serve, fetch | 17 tests | ✓ |
-| C API (`emuella-j2k-capi-engine`, `emuella_j2k.h`) | probe, open, decode, encode, write JPX and MJ2 | 19 tests and a C program | ✓ |
-| Python (`python/`, PyO3) | decode, info, encode, MJ2 and JPX reading and writing | 29 tests (76 cases) | Nightly |
-| WebAssembly (`wasm/`) | decode, info, encode, to RGBA | 9 host tests and a Node smoke test | Nightly |
+| CLI (`emuella-j2k-tool`, the `emuella-j2k` command) | info, decode, encode (every Part 2 coding option), mj2, jpx, serve, fetch | 20 tests | ✓ |
+| C API (`emuella-j2k-capi-engine`, `emuella_j2k.h`) | probe, open, decode, encode, write JPX (layers, composition, extensions) and MJ2 | 24 tests and a C program | ✓ |
+| Python (`python/`, PyO3) | decode, info, encode, MJ2 and JPX reading and writing | 50 tests | Nightly |
+| WebAssembly (`wasm/`) | decode, info, encode, JPX writing, to RGBA | 11 host tests and a Node smoke test | Nightly |
 | Fuzz targets (`fuzz/`) | 7 targets, 3 saved regressions | libFuzzer, and a stable replay | Nightly |
 
 ## Gaps and known limitations
@@ -152,8 +167,13 @@ HTTP-TCP and UDP transports are not implemented.
   multiple component transformation"), and its encoder ignores `-m`, so no independent
   implementation has read or written one alongside ours. Which side departs from T.801 is
   unconfirmed.
-- **No independent implementation** of DFS, ATK, NLT, JPX compositing or JPIP was available:
-  these are checked by the engine against itself and by hand-worked values only.
+- **No independent implementation** of any Part 2 extension, JPX compositing or JPIP was
+  available: these are checked by the engine against itself and by hand-worked values only.
+  The readings of T.801's misprints (SERM's example, C-3's sign, K-3's normalization, the
+  QPD/QPC field sizes, the extended SOT's length and others) wait on a check against another
+  implementation such as Kakadu.
+- **Not read:** shaped regions of interest (Annex L), arbitrary non-symmetric kernels, single
+  sample overlap and code-block anchor points; all refused by name.
 - **The `general` feature changes the facade's contract.** With it, 12 of upstream's tests
   fail (`scripts/nightly/known-general-failures.txt`): the engine decodes inputs the native
   routes are specified to refuse, such as damaged entropy data or unusual channel

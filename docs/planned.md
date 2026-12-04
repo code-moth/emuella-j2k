@@ -36,25 +36,32 @@ both affected.
 
 ## Decoder: Part 2 extensions refused today
 
-The engine refuses these Part 2 (ITU-T T.801 | ISO/IEC 15444-2) extensions by name
-rather than guess at them, because they were written without the standard's text at
-hand (see [the reviewer checklist](review/unverified-points.md)). Each needs the text.
+The rest of Part 2 (ITU-T T.801 | ISO/IEC 15444-2) is read, from its second edition
+(T.801 (06/2021), with the amendments and corrigenda folded in). The engine refuses these
+by name (see [the reviewer checklist](review/unverified-points.md)):
 
-- **Arbitrary decomposition styles (ADS, Annex F)** and the **dependency and wavelet
-  multi-component transforms (Annex J).** Kakadu writes both in practice, so these
-  matter most.
-- **DC offset (DCO, Annex B).**
-- **Variable scalar and trellis-coded quantization (Annexes C and D)**, quantization
-  styles 3–10, and the QPD/QPC marker segments.
-- **Visual masking (Annex E).**
-- **Non-linear point transforms of the gamma and lookup-table types (Annex K).** The
-  binary-complement type is already supported.
-- **ROI shapes (rectangles and ellipses, Annex L).**
-- **The code-block anchor and SSO flags** in COD/COC, refused today when set.
+- **ROI shapes (rectangles and ellipses, Annex L).** The mask is traced through each
+  wavelet kernel's lifting steps (L.3.4), and the text leaves several points open (whether
+  XBrgn and YBrgn are a corner or a size, how several regions combine); no file to check
+  against was at hand.
+- **Arbitrary (non-symmetric) wavelet kernels (Annex H).** Whole-sample symmetric kernels
+  (Annex G) are read.
+- **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
+  4, with an extra SPcod/SPcoc field; Annex I), refused today when set.
 
-The same text would settle the open questions in the checklist, in particular which
-`Rsiz` capability bits stand for arbitrary decomposition and arbitrary kernels: the
-encoder may be writing them swapped, which would mis-declare files it writes.
+## Encoder: Part 2
+
+The encoder writes every Part 2 coding feature the decoder reads except visual masking,
+precinct-dependent quantization (QPD/QPC), the dependency, reversible and wavelet-based
+component transforms (it writes the irreversible array decorrelation), CBD of another
+component count than SIZ, and NLT or DCO in tile-part headers.
+
+## JPX on the command line
+
+`jpx pack` writes one layer a codestream, with pixel formats and H.273 colour, but no
+composition (and so no instruction rotation), compositing layer extensions or registration:
+those need a way to describe them on the command line. Rust, the C API, Python and
+WebAssembly write all of them.
 
 ## Speed
 
@@ -63,11 +70,14 @@ encoder may be writing them swapped, which would mis-declare files it writes.
   region or a reduced resolution. Using PLT, where present, to go straight to the packets a
   request needs would save that walk on large tiles.
 
-- **HTJ2K block decoding.** HTJ2K is where the decoder is furthest behind: about
-  220 ms lossless against about 139 ms for OpenJPH without SIMD on the same image. The
-  block decoder's time follows branch mispredictions and its chain of dependent bit
-  reads, not its instruction count. A real gain probably needs a restructured MagSgn
-  decode that reads a quad pair with fewer dependent steps.
+- **HTJ2K block decoding.** The cleanup pass now decodes each quad row in two passes
+  (codewords, MEL and UVLC, then MagSgn), with the UVLC prefixes from one table and the
+  bit readers' stuffing tests made a word at a time. On Bretagne2 lossless that took the
+  whole decode from about 205 to 168 ms on one thread, the blocks from about 120 to 83 ms.
+  What is left is mostly the MagSgn pass's arithmetic on each sample (about 55 ms), which
+  wider lanes would help, and outside the blocks about 85 ms (packet headers, the wavelet,
+  plane zeroing, the colour transform and output). OpenJPH without SIMD took about 139 ms
+  on a different machine; it has not been measured beside this.
 - **Tile-component planes built without zeroing.** Each decode zeroes the whole plane
   before the blocks fill it, though the blocks cover it exactly. Building it row by row,
   with a coverage check and a fallback, would save a few milliseconds per decode.

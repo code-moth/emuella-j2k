@@ -277,11 +277,13 @@ fn jpx(out: &mut String, bytes: &[u8]) -> Res<()> {
     Ok(())
 }
 
+/// GREPT (`copt`): how many more times the whole sequence is shown after the first.
 fn loops(n: u8) -> String {
     match n {
         0 => String::new(),
         255 => ", looping without end".into(),
-        n => format!(", loop {n}"),
+        1 => ", shown twice".into(),
+        n => format!(", shown {} times", u32::from(n) + 1),
     }
 }
 
@@ -323,7 +325,34 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
                 engine::color_space_name(s).unwrap_or("unknown").to_string()
             }
             engine::LayerColour::Icc => "ICC".into(),
+            engine::LayerColour::Parameterized(p) => format!(
+                "H.273 primaries {}, transfer {}, matrix {}{}",
+                p.primaries,
+                p.transfer,
+                p.matrix,
+                if p.full_range { ", full range" } else { "" }
+            ),
             engine::LayerColour::Unknown => "-".into(),
+        };
+        let formats: Vec<String> = l
+            .pixel_formats
+            .iter()
+            .filter_map(|(c, f)| match f {
+                engine::PixelFormat::Fixed { fraction_bits } => Some(format!(
+                    "channel {c} fixed point ({fraction_bits} fractional bits)"
+                )),
+                engine::PixelFormat::Float { mantissa_bits } => Some(format!(
+                    "channel {c} floating point ({mantissa_bits} mantissa bits)"
+                )),
+                engine::PixelFormat::Mantissa => Some(format!("channel {c} mantissa")),
+                engine::PixelFormat::Exponent => Some(format!("channel {c} exponent")),
+                engine::PixelFormat::Integer => None,
+            })
+            .collect();
+        let formats = if formats.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", formats.join(", "))
         };
         let opacity = match &l.opacity {
             None if l.channel_definitions.iter().any(|d| matches!(d.1, 1 | 2)) => {
@@ -340,7 +369,7 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
             out,
             &format!("  {i}"),
             format!(
-                "{size}, codestreams {}{grid}, {colour}{opacity}",
+                "{size}, codestreams {}{grid}, {colour}{opacity}{formats}",
                 streams.join(", ")
             ),
         );
@@ -392,6 +421,14 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
         if let Some((x, y, w, h)) = i.crop {
             let _ = write!(text, ", crop {w}x{h} at {x},{y}");
         }
+        if let Some(r) = i.rotation {
+            let _ = write!(
+                text,
+                ", turned {}° clockwise{}",
+                90 * u32::from(r.quarter_turns),
+                if r.flip { " and flipped" } else { "" }
+            );
+        }
         if let Some((w, h)) = i.size {
             let _ = write!(text, ", scaled to {w}x{h}");
         }
@@ -441,6 +478,35 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
             "endless",
             format!("frames {}..{} repeat without end", r.start, r.end),
         );
+    }
+    for (e, x) in scene.extensions.iter().enumerate() {
+        line(
+            out,
+            &format!("extension {e}"),
+            format!(
+                "{} codestream and {} layer headers, {} times; {} threads{}",
+                x.codestream_headers,
+                x.layers,
+                x.repeat,
+                x.threads.len(),
+                x.life_start_ms
+                    .map_or_else(String::new, |s| format!(" from {s} ms"))
+            ),
+        );
+        for (t, th) in x.threads.iter().enumerate() {
+            line(
+                out,
+                &format!("  thread {t}"),
+                format!(
+                    "layers {}, {} frames",
+                    match (th.layers.first(), th.layers.last()) {
+                        (Some(a), Some(b)) => format!("{a}..={b} ({})", th.layers.len()),
+                        _ => "none".into(),
+                    },
+                    th.frames.len()
+                ),
+            );
+        }
     }
     Ok(std::mem::take(out))
 }

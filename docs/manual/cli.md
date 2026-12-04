@@ -225,6 +225,14 @@ previews. A 5-3 file cut short of `inf` is lossy.
 | `--decomposition <list>` | each level's split, finest first: `1` both ways, `2` across, `3` down (sets `--levels`) |
 | `--kernel <rev53\|irv53\|irv97>` | an arbitrary wavelet kernel (ATK) |
 | `--array-mct <matrix>[;<offsets>]` | an array-based component transform: the decoding matrix row by row, and offsets |
+| `--sub-levels <most>[;<splits>]` | sub-level decompositions (ADS): each level's most sub-levels (1–3, finest first), then each sub-band's split (`0` whole, `1` both ways, `2` across, `3` down) |
+| `--nlt binary-complement` | the binary-complement non-linear point transform (Amendment 3) of every signed component |
+| `--nlt gamma:<E>,<S>,<T>,<A>,<B>` | the gamma-style NLT (Tnlt 1): the samples mapped by the inverse of the curve the decoder applies |
+| `--nlt table:<dmin>,<dmax>:<v0>,<v1>,...` | the table-style NLT (Tnlt 2), values 0 to 1 running one way |
+| `--bypass-extension <1-3>` | with `--style bypass`, raw passes from an earlier bit-plane (Annex P) |
+| `--dc-offsets <o,...>` | variable DC offsets (DCO), one a component, in place of the level shift (Annex B) |
+| `--dead-zone <nz>` | with a lossy coding, the dead-zone adjustment, -1 to below 1 (Annex C) |
+| `--tcq` | with a lossy coding, trellis coded quantization (Annex D) |
 
 **JP2 and JPH boxes**
 
@@ -284,7 +292,8 @@ emuella-j2k mj2 info movie.mj2
 ## `jpx`
 
 ```
-emuella-j2k jpx pack <input>... -o <out.jpx> [--fragment <bytes>] [--color-space <list>] [coding options]
+emuella-j2k jpx pack <input>... -o <out.jpx> [--fragment <bytes>] [--color-space <list>]
+    [--pixel-format <list>] [--colour-params <P,T,M[,full|narrow]>] [coding options]
 emuella-j2k jpx list <in.jpx>
 emuella-j2k jpx info <in.jpx>
 emuella-j2k jpx extract <in.jpx> -o <dir>
@@ -294,6 +303,9 @@ emuella-j2k jpx extract <in.jpx> --codestream <n> -o <file>
 - **pack**: each input becomes a codestream and a compositing layer. `--fragment` splits each
   codestream into fragments listed by fragment tables at the file's end. `--color-space` gives
   each codestream's enumerated space by number or name (`sRGB`, `greyscale`, `sYCC`, …).
+  `--pixel-format` gives every layer's channels' pixel formats (`pxfm`), one a channel: `int`,
+  `fixed:<fraction bits>`, `float:<mantissa bits>`, `half` or `single`. `--colour-params`
+  gives every layer H.273 code points (`colr` method 5, before the enumerated space).
 - **list**: codestreams, sizes and colour spaces. **info**: layers, registration, colour,
   opacity, the composition's instruction sets, the instructions as carried out, and the frames.
 - **extract**: codestreams as `<dir>/<name>_<n>.j2c`, or one to a file.

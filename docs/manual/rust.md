@@ -5,7 +5,7 @@ The `emuella-j2k` crate offers two APIs over one codec:
 | | The **facade** (`emuella_j2k::*`) | The **engine** (`emuella_j2k::engine`) |
 |---|---|---|
 | Shape | Typed options, caller-owned output, `inspect` before decode, structured `J2kError` | Plain parameters and `Vec<Plane>` of `i32` samples |
-| Decodes | Every codestream the engine decodes (with `general`) | Every Part 1 and HTJ2K codestream, HTMIX, Part 2 DFS/ATK/array MCT |
+| Decodes | Every codestream the engine decodes (with `general`) | Every Part 1 and HTJ2K codestream, HTMIX, and Part 2 but shaped ROI, non-symmetric kernels and SSO |
 | Extras | Decode into your own buffers, reusable workspaces, prepared requests, resource-bounded encode | Any `Source`, reductions, layers, stop flags, JP2/JPX/MJ2, ICC, JPX rendering, the full encoder |
 | Best for | Applications that want a stable, typed contract | Anything else, and everything the facade does not expose |
 
@@ -159,9 +159,10 @@ let jp2 = engine::encode(&comps, &params)?;
 |---|---|
 | Image | `width`, `height`, `x0`, `y0` [0] |
 | Tiles | `tile_size` [one tile], `tile_origin` [(0, 0)], `tile_parts` [`TileParts::One`; `ByResolution`, `ByComponent`] |
-| Wavelet | `reversible` [true], `step` [1/256 of the range], `levels` [5], `decomposition` [none: Part 2 DFS, one entry per level], `kernel` [none: Part 2 ATK, `Kernel::reversible_53()`, `irreversible_53()`, `irreversible_97()`] |
-| Components | `mct` [true], `array_mct` [none: Part 2 matrix and offsets], `nlt` [none: `NonLinearity::BinaryComplement`] |
-| Blocks | `code_block` [(6, 6) exponents: 64×64], `code_block_style` [0], `ht` [false], `mixed` [false], `guard_bits` [2] |
+| Wavelet | `reversible` [true], `step` [1/256 of the range], `levels` [5], `decomposition` [none: Part 2 DFS, one entry per level], `sub_levels` [none: Part 2 ADS, `SubLevels { most, splits }`], `kernel` [none: Part 2 ATK, `Kernel::reversible_53()`, `irreversible_53()`, `irreversible_97()`] |
+| Quantization | `dead_zone` [0: Part 2 variable scalar quantization, -1 to below 1], `tcq` [false: Part 2 trellis coded quantization], `guard_bits` [2] |
+| Components | `mct` [true], `array_mct` [none: Part 2 matrix and offsets], `dc_offsets` [none: Part 2 DCO, one a component], `nlt` [none: `NonLinearity::BinaryComplement`, `Gamma { e, s, t, a, b }` or `Lut { dmin, dmax, values }`, the samples mapped by the curve's inverse] |
+| Blocks | `code_block` [(6, 6) exponents: 64×64], `code_block_style` [0], `bypass_extension` [0: Part 2 Annex P, with bypass, 1–3 start raw passes at the 2nd–4th bit-plane], `ht` [false], `mixed` [false] |
 | Packets | `precincts` [none: maximal], `progression` [`Lrcp`], `progression_changes` [none], `sop`, `eph`, `tlm` [false], `plt` [false], `packed_headers` [`Inline`; `Main` for PPM, `TileParts` for PPT] |
 | Rate | `layers` [one layer, every pass; bits per pixel, rising, `f64::INFINITY` for every pass], `layer_psnr` [none; dB, rising] |
 | ROI | `roi` [none: `Roi { x0, y0, x1, y1, components }`, max-shift] |
@@ -194,8 +195,10 @@ See [Limits, untrusted input and errors](limits-and-errors.md).
 |---|---|
 | `codestream_of(bytes)` | the codestream of a bare codestream, JP2 or JPH file, and its `Jp2Info` |
 | `jpx(bytes)` | a JPX file's `codestreams` (fragments joined), each with its `Jp2Info`, and its reader `requirements` |
-| `jpx_file(&[codestreams], &JpxParams)` | writes a JPX file: `color_spaces`, `fragment_size`, `layers`, `composition` |
+| `jpx_file(&[codestreams], &JpxParams)` | writes a JPX file: `color_spaces`, `fragment_size`, `layers` (registration, opacity, channel definitions, H.273 colour, pixel formats), `composition`, `extensions` (`JpxExtensionParams`, `JpxGroupParams`), `multiple_codestreams` |
 | `jpx_scene(bytes)`, `jpx_render(bytes, frame, &RenderOptions)` | reads a composition and renders frame *n* as RGB(A) or grey(+alpha) planes |
+| `JpxScene::presentation(t)`, `render_frame(FrameRef, …)` | a presentation thread's frames, compositing layer extensions included, and one of them rendered (durations cut short at LIFE-START) |
+| `Codestream::codestream_components()` | SIZ's components, where Part 2's component transform makes the image's (`header.components`) from them |
 | `mj2_frames(bytes)` | the first Motion JPEG 2000 track: `width`, `height`, `timescale`, `fields`, `frames` (each `codestream`, `second_field`, `time`, `duration`, `presentation`) |
 | `mj2_tracks`, `mj2_track_frames`, `mj2_track_samples` | every track of a movie; frames of any MJ2 track; samples of any track as stored |
 | `weave_fields(first, second, top_first)` | two decoded fields woven into a frame |

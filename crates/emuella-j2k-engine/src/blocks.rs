@@ -5,14 +5,16 @@
 
 use emuella_j2k_tier1 as tier1;
 
-use crate::tile::{Band, Block};
+use crate::tile::{Band, BandQuant, Block};
 use crate::{Error, Result, Stop, unsupported};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub(crate) struct BlockInput<'a> {
     pub block: &'a Block,
     pub band: &'a Band,
-    pub cb_style: u8,
+    /// The quantization of its band, or of its precinct where QPD or QPC gives one.
+    pub q: BandQuant,
+    pub cb_style: u16,
     pub ht: bool,
     pub roi: u8,
 }
@@ -91,7 +93,7 @@ fn decode_one(job: &BlockInput<'_>, scratch: &mut Scratch) -> Result<Vec<i32>> {
     let (w, h) = (block.x1 - block.x0, block.y1 - block.y0);
     let n = (w * h) as usize;
     let mut out = Vec::new();
-    let available = u32::from(job.band.mb) + u32::from(job.roi);
+    let available = u32::from(job.q.mb) + u32::from(job.roi);
     if available > 30 {
         return unsupported(format!(
             "{available} bit-planes in a code-block, more than 30"

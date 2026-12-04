@@ -13533,6 +13533,7 @@ fn encode_no_decomp_component_block_parallel(
             subband: tier1::Subband::LowLow,
             available_bitplanes: component.available_bitplanes,
             code_block_style: 0,
+            bypass_extension: 0,
         },
         &mut block_segments,
         tier1_encode_scratch,
@@ -15080,6 +15081,7 @@ fn encode_decomp_subband_with_output_limit<const PROFILE: bool>(
                     subband: spec.kind.tier1_subband(),
                     available_bitplanes,
                     code_block_style: 0,
+                    bypass_extension: 0,
                 },
                 if output_limit.is_some() {
                     &mut block_segment
@@ -15271,6 +15273,7 @@ fn encode_quality_layer_decomp_subband(
                     subband: spec.kind.tier1_subband(),
                     available_bitplanes,
                     code_block_style: tier1::CodeBlockStyle::TERMINATE_EACH_PASS,
+                    bypass_extension: 0,
                 },
                 segments,
                 &mut segment_lengths,
@@ -15566,6 +15569,7 @@ fn encode_no_decomp_component_blocks(
                     subband: tier1::Subband::LowLow,
                     available_bitplanes: component.available_bitplanes,
                     code_block_style: 0,
+                    bypass_extension: 0,
                 },
                 segments,
                 tier1_encode_scratch,

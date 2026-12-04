@@ -595,6 +595,137 @@ fn motion_jpeg_2000_and_jpx() {
     }
 }
 
+/// `ej2k_write_jpx_with`: layers with pixel formats and opacity, a composition, and a
+/// compositing layer extensions box in a multiple codestream box, read back by the engine.
+#[test]
+fn jpx_files_with_layers_composition_and_extensions() {
+    let streams: Vec<Buffer> = (0..5)
+        .map(|k| {
+            let mut o = encode_options();
+            (o.width, o.height) = (8, 8);
+            encode(&[vec![k * 3; 64]], 8, &o)
+        })
+        .collect();
+    let ptrs: Vec<*const u8> = streams.iter().map(|b| b.bytes().as_ptr()).collect();
+    let sizes: Vec<usize> = streams.iter().map(|b| b.bytes().len()).collect();
+    let reg = |codestream: u16| ej2k_jpx_registration {
+        codestream,
+        xr: 1,
+        yr: 1,
+        xo: 0,
+        yo: 0,
+    };
+    let layer = |r: &ej2k_jpx_registration| ej2k_jpx_layer {
+        codestreams: r,
+        num_codestreams: 1,
+        grid_x: 1,
+        grid_y: 1,
+        opacity: EJ2K_OPACITY_NONE,
+        chroma_key: null(),
+        num_chroma_key: 0,
+        channel_definitions: null(),
+        num_channel_definitions: 0,
+        has_colour_params: 0,
+        primaries: 0,
+        transfer: 0,
+        matrix: 0,
+        full_range: 0,
+        pixel_formats: null(),
+        num_pixel_formats: 0,
+    };
+    let life = |ticks: u32, persist: u32| ej2k_jpx_instruction {
+        fields: EJ2K_INSTRUCTION_LIFE,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        life: ticks,
+        persist,
+        next_use: 0,
+        crop_x: 0,
+        crop_y: 0,
+        crop_width: 0,
+        crop_height: 0,
+        quarter_turns: 0,
+        flip: 0,
+    };
+    let regs = [reg(0), reg(1), reg(2)];
+    let formats = [0x3004_u16];
+    let mut top = layer(&regs[0]);
+    top.pixel_formats = formats.as_ptr();
+    top.num_pixel_formats = 1;
+    let top_inst = [life(1, 1)];
+    let top_set = ej2k_jpx_set {
+        repeat: 0,
+        tick: 10,
+        instructions: top_inst.as_ptr(),
+        num_instructions: 1,
+    };
+    let thread_inst = [life(2, 0)];
+    let thread_set = ej2k_jpx_set {
+        repeat: 65_535,
+        tick: 10,
+        instructions: thread_inst.as_ptr(),
+        num_instructions: 1,
+    };
+    let group_layers = [layer(&regs[1]), layer(&regs[2])];
+    let groups = [
+        ej2k_jpx_group {
+            layers: &group_layers[0],
+            num_layers: 1,
+            sets: &thread_set,
+            num_sets: 1,
+        },
+        ej2k_jpx_group {
+            layers: &group_layers[1],
+            num_layers: 1,
+            sets: null(),
+            num_sets: 0,
+        },
+    ];
+    let extension = ej2k_jpx_extension {
+        repeat: 2,
+        codestreams: 2,
+        groups: groups.as_ptr(),
+        num_groups: 2,
+        has_life_start: 1,
+        life_start_ms: 10,
+    };
+    let mut o = ej2k_jpx_options::default();
+    // SAFETY: a live local of its own size.
+    check(unsafe { ej2k_jpx_options_init(&mut o, size_of::<ej2k_jpx_options>()) });
+    o.layers = &top;
+    o.num_layers = 1;
+    o.has_composition = 1;
+    (o.width, o.height) = (8, 8);
+    o.sets = &top_set;
+    o.num_sets = 1;
+    o.extensions = &extension;
+    o.num_extensions = 1;
+    o.multiple_codestreams = 1;
+    let mut out = null_mut();
+    // SAFETY: live locals, each pointer valid for its count.
+    check(unsafe { ej2k_write_jpx_with(ptrs.as_ptr(), sizes.as_ptr(), 5, &o, &mut out) });
+    let file = Buffer(out);
+    let scene = emuella_j2k_engine::jpx_scene(file.bytes()).unwrap();
+    assert_eq!(scene.layers.len(), 5);
+    assert_eq!(scene.extensions[0].threads[0].layers, vec![1, 3]);
+    assert_eq!(
+        scene.layers[0].pixel_formats,
+        vec![(
+            0,
+            emuella_j2k_engine::PixelFormat::Fixed { fraction_bits: 4 }
+        )]
+    );
+    assert!(file.bytes().windows(4).any(|w| w == b"j2cx"));
+    // A bad opacity is refused.
+    let bad = ej2k_jpx_layer { opacity: 9, ..top };
+    o.layers = &bad;
+    // SAFETY: as above.
+    let status = unsafe { ej2k_write_jpx_with(ptrs.as_ptr(), sizes.as_ptr(), 5, &o, &mut out) };
+    assert_eq!(status, EJ2K_ERR_ARGUMENT);
+}
+
 /// Every fixture of the engine's tests decodes through the C API to the engine's samples.
 #[test]
 fn mj2_fields_are_woven() {
@@ -861,4 +992,154 @@ fn cinema_profiles_are_written_when_asked() {
         let status = unsafe { ej2k_encode(c.as_ptr(), c.len(), &o, &mut out) };
         assert_ne!(status, EJ2K_OK);
     }
+}
+
+/// The Part 2 options: lossless round trips of signed 12-bit samples through each, the
+/// array transform, refusals, and an older caller's options without them.
+#[test]
+fn part2_options_are_written_when_asked() {
+    let (w, h) = (33_u32, 27_u32);
+    let samples: Vec<i32> = (0..w * h)
+        .map(|i| (i.wrapping_mul(2654435761) >> 20) as i32 % 4096 - 2048)
+        .collect();
+    let comp = ej2k_component {
+        samples: samples.as_ptr(),
+        stride: 0,
+        precision: 12,
+        is_signed: 1,
+        dx: 1,
+        dy: 1,
+    };
+    let err = |r: Result<Buffer, String>| r.err().unwrap_or_default();
+    let run = |o: &ej2k_encode_options| -> Result<Buffer, String> {
+        let mut out = null_mut();
+        // SAFETY: the component, its samples and the options are live locals.
+        let status = unsafe { ej2k_encode(&comp, 1, o, &mut out) };
+        if status == EJ2K_OK {
+            Ok(Buffer(out))
+        } else {
+            Err(last_error())
+        }
+    };
+    let base = || {
+        let mut o = encode_options();
+        (o.width, o.height) = (w, h);
+        o
+    };
+    let decomposition = [1_u8, 2, 3];
+    let (most, splits) = ([3_u8, 1], [3_u8, 2, 0, 3, 0, 0, 2, 0, 3]);
+    let mut cases = Vec::new();
+    let mut o = base();
+    o.decomposition = decomposition.as_ptr();
+    o.num_decomposition = decomposition.len();
+    o.kernel = EJ2K_KERNEL_REV53;
+    cases.push(o);
+    let mut o = base();
+    o.sub_levels_most = most.as_ptr();
+    o.num_sub_levels_most = most.len();
+    o.sub_levels_splits = splits.as_ptr();
+    o.num_sub_levels_splits = splits.len();
+    cases.push(o);
+    let mut o = base();
+    o.nlt = EJ2K_NLT_BINARY_COMPLEMENT;
+    o.code_block_style = 0x01;
+    o.bypass_extension = 2;
+    cases.push(o);
+    let offsets = [-100_i32];
+    let mut o = base();
+    o.dc_offsets = offsets.as_ptr();
+    o.num_dc_offsets = offsets.len();
+    cases.push(o);
+    for o in &cases {
+        let coded = run(o).unwrap();
+        assert_eq!(
+            decode(coded.bytes(), 0, None).unwrap().planes(),
+            vec![samples.clone()]
+        );
+    }
+    // The NLT and the bypass extension are written: NLT, and Rsiz's Part 2 bit.
+    let coded = run(&cases[2]).unwrap();
+    assert!(coded.bytes().windows(2).any(|m| m == [0xff, 0x76]));
+    assert_ne!(coded.bytes()[6] & 0x80, 0);
+    // An older caller's options end at cinema: none of these apply.
+    let mut old = cases[2];
+    old.struct_size = std::mem::offset_of!(ej2k_encode_options, decomposition) as u32;
+    let coded = run(&old).unwrap();
+    assert!(!coded.bytes().windows(2).any(|m| m == [0xff, 0x76]));
+    // Refusals: unknown kernel or NLT, an extension without bypass, splits without most.
+    let mut bad = base();
+    bad.kernel = 9;
+    assert!(err(run(&bad)).contains("EJ2K_KERNEL_"));
+    let mut bad = base();
+    bad.nlt = 9;
+    assert!(err(run(&bad)).contains("EJ2K_NLT_"));
+    let mut bad = base();
+    bad.bypass_extension = 1;
+    assert!(run(&bad).is_err());
+    let mut bad = base();
+    bad.sub_levels_splits = splits.as_ptr();
+    bad.num_sub_levels_splits = splits.len();
+    assert!(err(run(&bad)).contains("sub_levels_most"));
+
+    // The array transform, irreversible: three components, offsets by default.
+    let planes = pattern(32, 24, 3, 255);
+    let matrix = [1.0_f32, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut o = encode_options();
+    (o.width, o.height) = (32, 24);
+    o.reversible = 0;
+    o.mct = 0;
+    o.step = 1.0 / 1024.0;
+    o.array_mct = matrix.as_ptr();
+    o.num_array_mct = matrix.len();
+    let coded = encode(&planes, 8, &o);
+    assert!(coded.bytes().windows(2).any(|m| m == [0xff, 0x74]));
+    let back = decode(coded.bytes(), 0, None).unwrap().planes();
+    for (b, p) in back.iter().zip(&planes) {
+        assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 3));
+    }
+    // The dead-zone adjustment, written as quantization style 4 and Rsiz 0x8002.
+    o.array_mct = std::ptr::null();
+    o.num_array_mct = 0;
+    o.dead_zone = -0.25;
+    let coded = encode(&planes, 8, &o);
+    assert_eq!(coded.bytes()[6..8], [0x80, 0x02]);
+    let back = decode(coded.bytes(), 0, None).unwrap().planes();
+    for (b, p) in back.iter().zip(&planes) {
+        assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 4));
+    }
+    // Refused with a lossless coding.
+    o.reversible = 1;
+    assert!(run(&o).is_err());
+    // Trellis coded quantization: style 10 and Rsiz 0x8004.
+    o.reversible = 0;
+    o.dead_zone = 0.0;
+    o.tcq = 1;
+    let coded = encode(&planes, 8, &o);
+    assert_eq!(coded.bytes()[6..8], [0x80, 0x04]);
+    let back = decode(coded.bytes(), 0, None).unwrap().planes();
+    for (b, p) in back.iter().zip(&planes) {
+        assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 4));
+    }
+    // Gamma- and table-style NLTs, lossless: within the curves' rounding.
+    let mut o = encode_options();
+    (o.width, o.height) = (32, 24);
+    let gamma = [0.45, 4.5, 0.081, 1.099, 0.099];
+    let table = [0.0, 1.0, 0.0, 0.5, 0.75, 1.0];
+    for (kind, params, within) in [
+        (EJ2K_NLT_GAMMA, &gamma[..], 2),
+        (EJ2K_NLT_TABLE, &table[..], 1),
+    ] {
+        o.nlt = kind;
+        o.nlt_params = params.as_ptr();
+        o.num_nlt_params = params.len();
+        let coded = encode(&planes, 8, &o);
+        assert!(coded.bytes().windows(2).any(|m| m == [0xff, 0x76]));
+        let back = decode(coded.bytes(), 0, None).unwrap().planes();
+        for (b, p) in back.iter().zip(&planes) {
+            assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= within));
+        }
+    }
+    o.num_nlt_params = 4;
+    o.nlt = EJ2K_NLT_GAMMA;
+    assert!(err(run(&o)).contains("nlt_params"));
 }

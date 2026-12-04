@@ -54,7 +54,7 @@ The header compiles as C89 and as C++ (`extern "C"`).
 | Results | `ej2k_image_plane_count`, `ej2k_image_plane` (int32 samples with size, origin, precision, sign, subsampling), `ej2k_image_interleave` (8- or 16-bit interleaved, scaled or clamped, with a row stride) |
 | Cancelling | `ej2k_stop_new`, `ej2k_stop_raise`, `ej2k_stop_reset`, `ej2k_stop_free` |
 | Encoding | `ej2k_encode_options_init`, `ej2k_encode` |
-| Files | `ej2k_write_mj2`, `ej2k_write_mj2_fields`, `ej2k_write_jpx` |
+| Files | `ej2k_write_mj2`, `ej2k_write_mj2_fields`, `ej2k_write_jpx`, `ej2k_jpx_options_init`, `ej2k_write_jpx_with` |
 | Buffers | `ej2k_buffer_get`, `ej2k_buffer_free` |
 
 ### Decode options (`ej2k_decode_options`)
@@ -103,6 +103,16 @@ For an MJ2 frame of two fields, `ej2k_open` with no flags decodes both fields wo
 | `alpha` | JP2: `EJ2K_ALPHA_AUTO`, `_NONE`, `_STRAIGHT`, `_PREMULTIPLIED` | auto |
 | `color_space` | JP2: the enumerated space named, 16 sRGB, 17 grey, 18 sYCC or 12 CMYK (appended after ABI version 1) | 0: by colours |
 | `cinema` | `EJ2K_CINEMA_2K_24`, `_2K_48`, `_4K_24`: a digital-cinema codestream; options left at their defaults take the profile's settings (appended after ABI version 1) | `EJ2K_CINEMA_NONE` |
+| `decomposition`, `num_decomposition` | Part 2 DFS: each level's split, finest first (1 both ways, 2 across, 3 down); sets the levels (appended after ABI version 1, as are the rows below) | none |
+| `sub_levels_most`, `sub_levels_splits` (+ counts) | Part 2 ADS: each level's most sub-levels (1–3, finest first), then each sub-band's split (0 whole, 1 both ways, 2 across, 3 down) | none |
+| `kernel` | `EJ2K_KERNEL_REV53`, `_IRV53`, `_IRV97`: the wavelet as a Part 2 arbitrary kernel (ATK) | `EJ2K_KERNEL_NONE` |
+| `nlt` | `EJ2K_NLT_BINARY_COMPLEMENT`: Amendment 3's NLT of every signed component; `EJ2K_NLT_GAMMA` or `EJ2K_NLT_TABLE` with `nlt_params` | `EJ2K_NLT_NONE` |
+| `array_mct`, `array_mct_offsets` (+ counts) | an irreversible array-based component transform (with `reversible` 0): decoding matrix row by row, and offsets (none: the level shifts) | none |
+| `bypass_extension` | 1 to 3 with bypass in `code_block_style`: raw passes from an earlier bit-plane (Annex P) | 0 |
+| `dc_offsets`, `num_dc_offsets` | variable DC offsets (DCO, Annex B), one a component, in place of the level shift | none |
+| `dead_zone` | with `reversible` 0, the dead-zone adjustment, -1 to below 1 (Annex C) | 0 |
+| `nlt_params`, `num_nlt_params` | `EJ2K_NLT_GAMMA`'s E, S, T, A, B, or `EJ2K_NLT_TABLE`'s dmin, dmax and values (Annex K) | none |
+| `tcq` | with `reversible` 0, non-zero for trellis coded quantization (Annex D) | 0 |
 
 Each `ej2k_component` gives `samples` (int32, row by row), `stride` (0: the width), `precision`
 (1–31), `is_signed`, `dx`, `dy`. A subsampled component holds
@@ -282,6 +292,32 @@ ej2k_write_mj2(frames, sizes, 100, 30000, 1001, &mj2);   /* 29.97 frames a secon
 `ej2k_write_mj2_fields` writes interlaced frames from first and second fields;
 `ej2k_write_jpx` writes codestreams as one JPX file, one compositing layer each, with optional
 enumerated colour spaces and fragmenting.
+
+`ej2k_write_jpx_with` takes an `ej2k_jpx_options` (prepared with `ej2k_jpx_options_init`):
+`layers` (`ej2k_jpx_layer`: registered codestreams, grid, `EJ2K_OPACITY_*` with a chroma
+key, channel definition triples, H.273 code points, Table M.35bis pixel format codes), a
+composition (`has_composition`, `width`, `height`, `loops` and `ej2k_jpx_set`s of
+`ej2k_jpx_instruction`s, their `fields` `EJ2K_INSTRUCTION_*` bits), compositing layer
+extensions (`ej2k_jpx_extension`, each of `ej2k_jpx_group`s: layers then sets, with its
+LIFE-START) and `multiple_codestreams` (the extensions' codestreams in a `j2cx` box).
+
+```c
+ej2k_jpx_registration regs[2] = {{0, 1, 1, 0, 0}, {1, 1, 1, 0, 0}};
+ej2k_jpx_layer layers[2] = {{0}};
+ej2k_jpx_instruction at[2] = {{0}};
+ej2k_jpx_set set = {0, 0, at, 2};
+ej2k_jpx_options o;
+ej2k_jpx_options_init(&o, sizeof o);
+layers[0].codestreams = &regs[0]; layers[0].num_codestreams = 1;
+layers[1].codestreams = &regs[1]; layers[1].num_codestreams = 1;
+layers[1].opacity = EJ2K_OPACITY_LAST;
+at[0].fields = at[1].fields = EJ2K_INSTRUCTION_OFFSET;
+at[1].x = at[1].y = 16;
+o.layers = layers; o.num_layers = 2;
+o.has_composition = 1; o.width = 640; o.height = 480;
+o.sets = &set; o.num_sets = 1;
+ej2k_write_jpx_with(ptrs, sizes, 2, &o, &out);
+```
 
 ## Tests
 

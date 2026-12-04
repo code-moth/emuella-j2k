@@ -162,16 +162,21 @@ impl CodeBlockDimensions {
     }
 }
 
-/// Raw classic Part 1 code-block style byte.
+/// Raw classic Part 1 code-block style byte, and where selective arithmetic bypass starts
+/// (T.801 Annex P's block coder extension; Part 1's coding pass 10 by default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeBlockStyle {
     bits: u8,
+    raw_from: u8,
 }
 
 impl CodeBlockStyle {
     /// No selective arithmetic bypass, resets, terminations, vertical causal
     /// mode, predictable termination, or segmentation symbols.
-    pub const NONE: Self = Self { bits: 0 };
+    pub const NONE: Self = Self {
+        bits: 0,
+        raw_from: 10,
+    };
 
     /// Selective arithmetic coding bypass.
     pub const SELECTIVE_ARITHMETIC_BYPASS: u8 = 0x01;
@@ -188,7 +193,24 @@ impl CodeBlockStyle {
 
     /// Create a style wrapper from the COD/COC style byte.
     pub fn from_bits(bits: u8) -> Self {
-        Self { bits }
+        Self { bits, raw_from: 10 }
+    }
+
+    /// This style with T.801 (06/2021) Annex P's block coder extension: SXcod's low two bits
+    /// (Table A.11bis) make selective arithmetic bypass start at the 2nd (1), 3rd (2) or 4th
+    /// (3) significant bit-plane instead of Part 1's 5th (0). It changes nothing without
+    /// bypass. Higher bits are ignored.
+    pub fn with_bypass_extension(self, sxcod: u8) -> Self {
+        Self {
+            raw_from: [10, 1, 4, 7][usize::from(sxcod & 3)],
+            ..self
+        }
+    }
+
+    /// The first coding pass bypass leaves raw (a significance pass), Part 1's 10 unless
+    /// [`CodeBlockStyle::with_bypass_extension`] moved it.
+    pub fn bypass_start(self) -> u16 {
+        u16::from(self.raw_from)
     }
 
     /// Raw style bits.
@@ -307,12 +329,20 @@ pub struct CodeBlockEncodeSpec {
     pub available_bitplanes: u8,
     /// Raw JPEG 2000 code-block style byte.
     pub code_block_style: u8,
+    /// T.801 Annex P's SXcod (0 to 3): with bypass, where its raw passes start; 0 is Part 1's.
+    pub bypass_extension: u8,
 }
 
 impl CodeBlockEncodeSpec {
     /// Validate dimensions, style, and basic encoder fields.
     pub fn validate(self) -> Result<()> {
         CodeBlockStyle::from_bits(self.code_block_style).validate_baseline()?;
+        if self.bypass_extension > 3 {
+            return Err(Tier1Error::UnsupportedCodingStyle {
+                style: self.code_block_style,
+                unsupported_bits: 0,
+            });
+        }
         if self.available_bitplanes == 0 {
             return Err(Tier1Error::MalformedBitstream {
                 reason: "code-block encode requires at least one available bit-plane",
@@ -1887,7 +1917,8 @@ fn encode_prepared_with_pass_ends(
     let coded_bitplanes = significant_bitplanes;
     let missing_bitplanes = spec.available_bitplanes - significant_bitplanes;
     let pass_count = 1 + 3 * u16::from(coded_bitplanes - 1);
-    let style = CodeBlockStyle::from_bits(spec.code_block_style);
+    let style = CodeBlockStyle::from_bits(spec.code_block_style)
+        .with_bypass_extension(spec.bypass_extension);
 
     let start_len = output.len();
     let byte_len = {
@@ -2064,9 +2095,10 @@ fn coding_segment_ends_after(style: CodeBlockStyle, coding_pass: u16, pass_count
     if coding_pass + 1 == pass_count || style.terminates_each_pass() {
         return true;
     }
+    let raw_from = style.bypass_start();
     style.uses_selective_arithmetic_bypass()
-        && (coding_pass == 9
-            || (coding_pass >= 10
+        && (coding_pass + 1 == raw_from
+            || (coding_pass >= raw_from
                 && matches!(
                     coding_pass_for_index(coding_pass),
                     CodingPass::Cleanup | CodingPass::MagnitudeRefinement
@@ -2192,7 +2224,7 @@ fn validate_code_block_segments(
     } else if spec.style.uses_selective_arithmetic_bypass() {
         let mut coding_pass = 0u16;
         for (index, entry) in coding_segments.iter().enumerate() {
-            let capacity = bypass_segment_pass_capacity(coding_pass);
+            let capacity = bypass_segment_pass_capacity(spec.style, coding_pass);
             if entry.coding_passes > capacity
                 || (entry.coding_passes < capacity && index + 1 != coding_segments.len())
             {
@@ -2240,11 +2272,12 @@ fn validate_code_block_segments(
     Ok(())
 }
 
-fn bypass_segment_pass_capacity(coding_pass: u16) -> u16 {
-    if coding_pass < 10 {
-        return 10 - coding_pass;
+fn bypass_segment_pass_capacity(style: CodeBlockStyle, coding_pass: u16) -> u16 {
+    let raw_from = style.bypass_start();
+    if coding_pass < raw_from {
+        return raw_from - coding_pass;
     }
-    match (coding_pass - 10) % 3 {
+    match (coding_pass - raw_from) % 3 {
         0 => 2,
         1 | 2 => 1,
         _ => unreachable!(),
@@ -2252,7 +2285,9 @@ fn bypass_segment_pass_capacity(coding_pass: u16) -> u16 {
 }
 
 fn is_raw_coding_pass(style: CodeBlockStyle, coding_pass: u16) -> bool {
-    style.uses_selective_arithmetic_bypass() && coding_pass >= 10 && !coding_pass.is_multiple_of(3)
+    style.uses_selective_arithmetic_bypass()
+        && coding_pass >= style.bypass_start()
+        && !coding_pass.is_multiple_of(3)
 }
 
 /// Attribute validated terminated-segment bytes to MQ or raw BYPASS coding.
@@ -4188,7 +4223,7 @@ mod tests {
                     1
                 } else if style.uses_selective_arithmetic_bypass() {
                     let remaining = pass_count - coding_pass;
-                    bypass_segment_pass_capacity(coding_pass).min(remaining)
+                    bypass_segment_pass_capacity(style, coding_pass).min(remaining)
                 } else {
                     assert_eq!(index, 0);
                     pass_count
@@ -4351,6 +4386,7 @@ mod tests {
                     subband,
                     available_bitplanes: 9,
                     code_block_style: style_bits,
+                    bypass_extension: 0,
                 };
                 let mut encoded_bytes = Vec::new();
                 let mut segment_lengths = Vec::new();
@@ -4453,6 +4489,7 @@ mod tests {
                             subband: Subband::HighLow,
                             available_bitplanes: 9,
                             code_block_style: style.bits(),
+                            bypass_extension: 0,
                         },
                         &mut bytes,
                         &mut lengths,
@@ -4545,6 +4582,7 @@ mod tests {
                         subband,
                         available_bitplanes: 10,
                         code_block_style: 0,
+                        bypass_extension: 0,
                     },
                     &mut bytes,
                 )
@@ -4671,6 +4709,7 @@ mod tests {
                 subband,
                 available_bitplanes: 10,
                 code_block_style: CodeBlockStyle::TERMINATE_EACH_PASS,
+                bypass_extension: 0,
             };
             let mut complete_codeword = Vec::new();
             let mut complete_segment_lengths = Vec::new();
@@ -4894,6 +4933,7 @@ mod tests {
             subband: Subband::LowLow,
             available_bitplanes: 8,
             code_block_style: CodeBlockStyle::NONE.bits(),
+            bypass_extension: 0,
         };
         let mut output = Vec::new();
         let encoded = encode_baseline_code_block(&[0; 15], encode_spec, &mut output).unwrap();

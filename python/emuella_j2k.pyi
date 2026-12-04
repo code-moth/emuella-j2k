@@ -146,6 +146,19 @@ def encode(
     display_resolution: tuple[float, float] | None = None,
     color_space: int | Literal["srgb", "grey", "gray", "sycc", "cmyk"] | None = None,
     cinema_mode: Literal["cinema2k-24", "cinema2k-48", "cinema4k-24"] | None = None,
+    codeblock_style: str | None = None,
+    decomposition: Sequence[int] | None = None,
+    sub_levels: Sequence[int] | tuple[Sequence[int], Sequence[int]] | None = None,
+    kernel: Literal["rev53", "irv53", "irv97"] | None = None,
+    array_mct: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
+    nlt: Literal["binary-complement"]
+    | tuple[Literal["gamma"], float, float, float, float, float]
+    | tuple[Literal["table"], float, float, Sequence[float]]
+    | None = None,
+    bypass_extension: int = 0,
+    dc_offsets: Sequence[int] | None = None,
+    dead_zone: float = 0.0,
+    tcq: bool = False,
 ) -> bytes:
     """Encode an image.
 
@@ -184,6 +197,23 @@ def encode(
     the arguments keep their defaults: ``step`` 1/4096, 5 levels (4K: 6), 32x32 code-blocks,
     its precincts, CPRL, a tile-part a component, TLM, and its size caps (one value in
     ``rates`` may ask for less). What the profile does not admit is refused.
+
+    ``codeblock_style`` is Part 1's code-block style, comma-separated: 'bypass', 'reset',
+    'restart', 'causal', 'erterm', 'segmark'. The Part 2 options: ``decomposition``, each
+    level's split, finest first (1 both ways, 2 across, 3 down; DFS; sets the levels); ``sub_levels``, each
+    level's most sub-levels (1 to 3), or ``(most, splits)`` with each sub-band's split (0
+    whole, 1 both ways, 2 across, 3 down; ADS); ``kernel``, the wavelet written as an
+    arbitrary kernel ('rev53', 'irv53', 'irv97'; ATK); ``array_mct``, an irreversible
+    component transform's decoding matrix row by row, or ``(matrix, offsets)`` (offsets
+    default to the level shifts; needs ``lossless=False``); ``nlt='binary-complement'``,
+    Amendment 3's transform of signed components (for floats stored as integers); and
+    ``bypass_extension`` 1 to 3, with 'bypass', raw passes from an earlier bit-plane
+    (Annex P); ``dc_offsets``, one a component, subtracted in place of the level shift (DCO,
+    Annex B); and ``dead_zone``, the dead-zone adjustment -1 to below 1 of a lossy coding
+    (variable scalar quantization, Annex C); ``tcq``, trellis coded quantization of a lossy
+    coding (Annex D). ``nlt`` may also be ``('gamma', E, S, T, A, B)`` or ``('table', dmin,
+    dmax, values)`` (Annex K): the samples are mapped by the inverse of the curve the decoder
+    applies.
     """
 
 class Mj2FrameInfo(TypedDict):
@@ -276,8 +306,25 @@ def jpx_write(
     *,
     color_spaces: Sequence[int] | None = None,
     fragment_size: int | None = None,
+    layers: Sequence[dict[str, Any]] | None = None,
+    composition: dict[str, Any] | None = None,
+    extensions: Sequence[dict[str, Any]] | None = None,
+    multiple_codestreams: bool = False,
 ) -> bytes:
     """A JPX file of codestreams, one compositing layer each. ``color_spaces`` are
     enumerated colour spaces (16 sRGB, 17 greyscale, 18 sYCC, ...), by default sRGB for
     three components or more and greyscale for fewer; ``fragment_size`` splits each
-    codestream into fragments of at most that many bytes."""
+    codestream into fragments of at most that many bytes.
+
+    ``layers`` are dicts: ``codestreams`` (numbers, or ``(codestream, xr, yr, xo, yo)``
+    registrations), ``grid`` ``(xs, ys)``, ``opacity`` ('last', 'last-premultiplied' or a
+    chroma key's values), ``channel_definitions`` ``(channel, type, association)`` triples,
+    ``colour_params`` ``(primaries, transfer, matrix[, full_range])`` (H.273) and
+    ``pixel_formats`` (int, mantissa, exponent, 'fixed:<n>', 'float:<n>', half, single, or
+    codes). ``composition`` is a dict of ``width``, ``height``, ``loops`` and ``sets``, each
+    set ``repeat`` (65535 without end), ``tick`` (ms) and ``instructions``, each any of
+    ``offset`` ``(x, y)``, ``size`` ``(w, h)``, ``life`` ``(ticks, persist[, next_use])``,
+    ``crop`` ``(x, y, w, h)`` and ``rotation`` ``(quarter_turns, flip)``. ``extensions`` are
+    compositing layer extensions boxes: ``repeat``, ``codestreams`` (a replica's; the last
+    ones given), ``groups`` (``layers`` and ``sets``) and ``life_start_ms``;
+    ``multiple_codestreams`` puts their codestreams in a multiple codestream box."""

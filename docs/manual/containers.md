@@ -38,26 +38,72 @@ enumerated spaces.
 into frames; `jpx_render` (or `JpxScene::render`) renders frame *n*:
 
 1. each layer's codestreams decoded and registered (`creg`);
-2. brought to sRGB (from sRGB, greyscale or sYCC; other colour through a `ColourConvert` hook);
-3. cropped, scaled (nearest or bilinear) and placed;
+2. brought to sRGB (from sRGB, greyscale or sYCC, named by enumerated space or by H.273 code
+   points in a `colr` method 5 box; other colour through a `ColourConvert` hook);
+3. cropped, turned and flipped (ROT), scaled (nearest or bilinear) and placed;
 4. composited over the transparent render area with straight, premultiplied or chroma-key
    opacity (`opct`), persisting layers kept for later frames.
 
 Without a composition box the first layer is shown. LIFE 0x7FFFFFFF shows a frame forever,
 REPT 65535 repeats a set until it settles into a cycle (`JpxScene::endless`) or `MAX_STEPS`, and
-LOOP 255 loops forever. `max_samples` and `max_work` in `RenderOptions` bound what a hostile file
+`copt`'s GREPT (T.801 Cor. 3; `Composition::loops`) shows the whole sequence that many more
+times after the first, each from a cleared area (`Composition::repeats`), and 255 loops
+forever; the scene holds one showing, which a player repeats. `max_samples` and `max_work` in `RenderOptions` bound what a hostile file
 can make the renderer do.
 
 > The layouts of `opct`, `creg` and the LIFE persistence bit were written without the standard's
 > text to hand; see [`docs/review/unverified-points.md`](../review/unverified-points.md).
+
+### Compositing layer extensions and multiple codestream boxes
+
+Codestreams in multiple codestream boxes (`j2cx`) follow the top-level ones. A compositing
+layer extensions box (`jclx`) repeats its codestream and compositing layer headers Mjclx times;
+`JpxScene::layers` holds those layers after the top-level ones, each replica's registered
+codestreams renumbered, and `JpxScene::extensions` their presentation threads. A global
+presentation thread is the composition's frames, then each extension's thread
+(`JpxScene::presentation(t)`, `presentation_threads`); `render_frame` draws one, over what
+the composition left in the background, its duration cut short where a later extension's
+LIFE-START begins (M.11.22). At most 65,535 codestreams and layers.
 
 ### Writing
 
 `jpx_file(&codestreams, &JpxParams)` writes one compositing layer per codestream, contiguous or
 in fragments (`fragment_size`), each with its own image header and enumerated colour space where
 they differ from the first's, and a reader requirements box naming the features used.
+
+`JpxParams::extensions` writes compositing layer extensions boxes after the composition: each
+`JpxExtensionParams` takes `repeat` replicas of `codestreams` codestreams (the last ones given,
+after the top level's) and its compositing groups' layers, each group but the last with
+instruction sets (a presentation thread) and the box with its LIFE-START. A layer's registered
+codestreams are numbered as a reader takes them: the top level's as they are, the extension's
+first replica's from the top level's count on. `multiple_codestreams` puts the extensions'
+codestreams in one multiple codestream box (`j2cx`).
+
+The same parameters are in the C API (`ej2k_write_jpx_with`), Python (`jpx_write`) and
+WebAssembly (`jpxWrite`); the command line's `jpx pack` writes one layer a codestream, with
+pixel formats and H.273 colour.
+
+### Pixel formats and parameterized colour
+
+A pixel format box (`pxfm`, T.801 M.11.7.8) says how a channel's decoded integers are read:
+as fixed point numbers (`PixelFormat::Fixed`), as ISO/IEC/IEEE 60559 floats with a sign bit, the
+channel's remaining bits split into exponent and mantissa (`Float`, half floats being 16-bit
+channels with 10 mantissa bits), or as RGBE-style mantissa and exponent channels paired through
+`cdef` (`Mantissa`, `Exponent`; `mantissa_exponent` joins them). `JpxLayer::pixel_formats`
+gives a layer's, and `PixelFormat::value` turns a decoded sample into its number. Floats code
+best as signed integers with NLT type 3 (`NonLinearity::BinaryComplement`), which makes their
+sign and magnitude two's complement. The renderer draws non-integer channels (fixed point,
+floats, and mantissas with the exponent channel associated with their colour, else with the
+whole image) as intensities with 1.0 the full one (Table M.24bis's MAXᵢ), clamped to 0 to 1,
+NaN as 0. `JpxLayerParams::pixel_formats` writes the box, with features 80 to 82.
+
+`colr` method 5 names a colour space by Rec. ITU-T H.273 code points (`ColourParams`). The
+renderer takes BT.709 primaries with the sRGB transfer at full range as sRGB, with the
+identity matrix, or sYCC, with BT.601's; others come back as `LayerColour::Parameterized` for a
+colour hook. `JpxLayerParams::colour_params` writes one in the layer's colour group, ahead of its
+enumerated space. Both are in the Rust API only.
 `JpxParams::layers` builds layers of several registered codestreams with opacity and channel
-definitions; `JpxParams::composition` adds a render area, loop count and instruction sets
+definitions; `JpxParams::composition` adds a render area, repeat count (GREPT) and instruction sets
 (offsets, sizes, crops, lives, persistence, reuse).
 
 OpenJPEG decodes the first codestream of a contiguous JPX file exactly (it does not read

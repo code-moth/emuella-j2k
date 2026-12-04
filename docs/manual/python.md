@@ -100,6 +100,19 @@ j2k.encode(rgb, origin=(16, 16), tiles=(256, 256), tile_origin=(0, 0))
 j2k.encode(rgb, precincts=(128, 128))                     # or a list, lowest resolution first
 j2k.encode(rgb, format="jp2", icc_profile=icc, xml="<meta/>", xmp=xmp_packet,
            capture_resolution=(300 / 0.0254, 300 / 0.0254))  # 300 dpi, in pixels per metre
+j2k.encode(img, codeblock_style="bypass,reset")          # Part 1 code-block style
+# Part 2 (JPEG 2000 extensions):
+j2k.encode(img, decomposition=[1, 2, 3])                 # each level's split (DFS); sets levels
+j2k.encode(img, sub_levels=([3, 1], [3, 2, 0, 3]))       # sub-level decompositions (ADS)
+j2k.encode(img, kernel="rev53")                          # the wavelet as an ATK kernel
+j2k.encode(rgb, lossless=False, array_mct=matrix9)       # array transform (+ offsets as a pair)
+j2k.encode(half_floats_as_int16, nlt="binary-complement")  # Amendment 3's NLT
+j2k.encode(img, codeblock_style="bypass", bypass_extension=2)  # Annex P
+j2k.encode(img, dc_offsets=[100])                        # DC offsets (DCO), one a component
+j2k.encode(img, lossless=False, dead_zone=-0.25)         # dead-zone adjustment (Annex C)
+j2k.encode(img, lossless=False, tcq=True)                # trellis coded quantization (Annex D)
+j2k.encode(img, nlt=("gamma", 0.45, 4.5, 0.081, 1.099, 0.099))  # gamma-style NLT (Annex K)
+j2k.encode(img, nlt=("table", 0.0, 1.0, [0, 0.5, 0.75, 1]))   # table-style NLT
 ```
 
 Arrays may be uint8, uint16, uint32, int8, int16 or int32. The output does not depend on
@@ -118,7 +131,19 @@ data = j2k.mj2_write(frames, timescale=30000, frame_duration=1001)
 streams = j2k.jpx_codestreams(open("pages.jpx", "rb").read())
 page2 = j2k.decode("pages.jpx", codestream=1)
 data = j2k.jpx_write([j2k.encode(p) for p in pages], fragment_size=1 << 16)
+data = j2k.jpx_write(
+    [background, logo],
+    layers=[{"codestreams": [0]}, {"codestreams": [(1, 1, 1, 0, 0)], "opacity": "last"}],
+    composition={"width": 640, "height": 480, "sets": [
+        {"instructions": [{"offset": (0, 0)}, {"offset": (16, 16)}]},
+    ]},
+)
 ```
+
+`jpx_write`'s `layers` and `composition` are dicts as the stub describes (registration,
+opacity, channel definitions, H.273 colour, pixel formats; offsets, sizes, lives, crops and
+rotations); `extensions` writes compositing layer extensions boxes, and
+`multiple_codestreams` a multiple codestream box.
 
 `mj2_tracks` lists every track; `mj2_track_samples` reads a track's samples as stored;
 `mj2_write(..., audio=[...])` copies audio tracks from other ISO media files.
@@ -146,8 +171,8 @@ options map to `encode` like this:
 | `xml`, `xmp` (newer Pillow) | `xml`, `xmp` |
 | `info["dpi"]` | `info()["jp2"]["capture_resolution"]` × 0.0254 |
 
-Pillow's `cinema_mode` and `plt`, and JP2 files labelled CMYK or YCbCr, have no equivalent yet;
-they are [planned](../planned.md).
+Pillow's `cinema_mode`, `plt` and JP2 files labelled CMYK or YCbCr have their equivalents
+above (`cinema_mode`, `plt`, `color_space`).
 
 ## Tests
 

@@ -154,9 +154,17 @@ you control the decoders.
 | Option | Does |
 |---|---|
 | `--decomposition 1,1,2,3,…` | per-level split: both directions (1), horizontal only (2), vertical only (3); for very wide or tall images |
+| `--sub-levels <most>[;<splits>]` | sub-level decompositions (ADS): sub-bands split again |
 | `--kernel rev53\|irv53\|irv97` | writes the wavelet as an arbitrary kernel (ATK) |
 | `--array-mct <matrix>[;<offsets>]` | an array-based component transform |
-| (Rust) `nlt: Some(NonLinearity::BinaryComplement)` | the non-linear binary complement |
+| `--dc-offsets <o,…>` | variable DC offsets (DCO), one a component, in place of the level shift |
+| `--dead-zone <nz>` | with a lossy coding, a wider (negative) or narrower (positive) dead zone (Annex C) |
+| `--tcq` | with a lossy coding, trellis coded quantization (Annex D) |
+| `--nlt binary-complement\|gamma:…\|table:…` | a non-linear point transform: the samples are mapped by the curve's inverse, and the decoder applies the curve |
+| `--style bypass --bypass-extension 1–3` | raw passes from an earlier bit-plane (Annex P) |
+
+The same options are in Rust (`EncodeParams`), the C API (`ej2k_encode_options`), Python
+(`encode`) and WebAssembly (`encode`); see each manual for their names.
 
 ## Compatibility checklist
 
