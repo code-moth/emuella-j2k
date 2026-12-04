@@ -781,10 +781,13 @@ fn cleanup_alone(
         // Pass two: MagSgn, quad by quad: each quad's word and u, the exponents of the four
         // columns above it from x - 1, and its two columns in the rows it fills.
         let quads = words.iter().zip(&us).zip(
-            above_exp
-                .windows(4)
-                .step_by(2)
-                .zip(upper.chunks_exact_mut(2).zip(lower.chunks_exact_mut(2))),
+            above_exp.windows(4).step_by(2).zip(
+                upper
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(lower.as_chunks_mut::<2>().0.iter_mut()),
+            ),
         );
         for (q, ((&word, &u), (above, (up, lo)))) in quads.enumerate() {
             let word = u32::from(word);
