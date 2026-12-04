@@ -316,7 +316,11 @@ Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and 
         as M.5.3.2.2's "next unused layer" does.
       - **Backgrounds.** A thread's frame is drawn over what the composition's frames
         persist ("inherits") and its own earlier frames', no other thread's. Fjclx is
-        reported, not enforced; LIFE-START is reported, earlier frames not cut short.
+        reported, not enforced. **LIFE-START** (M.11.22) cuts short the duration
+        `render` and `render_frame` give: the composition's frames end at the first
+        extension with threads' LIFE-START, an extension's thread frames (starting at its
+        own) at the next one's; frames starting at or after it are given 0 ms; a frame without
+        end is given what is left. The composition's loops are not unrolled against it.
 
 ## ITU-T T.808 | ISO/IEC 15444-9 (JPIP) — `crates/emuella-j2k-jpip` — **checked against the text**
 

@@ -481,6 +481,27 @@ pub struct JpxScene<'a> {
     pub endless: Option<std::ops::Range<usize>>,
 }
 
+/// Milliseconds `frames` take, those without end counted as none.
+fn elapsed(frames: &[JpxFrame]) -> u64 {
+    frames
+        .iter()
+        .map(|f| f.duration_ms.unwrap_or(0))
+        .fold(0, u64::saturating_add)
+}
+
+/// A frame starting at `start` ms shown no later than `end` (M.11.22: frames before a later
+/// extension's LIFE-START are truncated so they are not presented beyond it); one starting
+/// at or after it is shown for 0 ms.
+fn cut_short(start: u64, duration: Option<u64>, end: Option<u64>) -> Option<u64> {
+    match end {
+        None => duration,
+        Some(end) => {
+            let left = end.saturating_sub(start);
+            Some(duration.map_or(left, |d| d.min(left)))
+        }
+    }
+}
+
 /// A compositing layer extensions box (`jclx`, T.801 M.11.21) as the scene takes it.
 #[derive(Debug, Clone)]
 pub struct JpxExtension {
@@ -1548,7 +1569,21 @@ impl<'a> JpxScene<'a> {
         let sets = self.composition.as_ref().map(|c| &c.sets[..]);
         let mut todo = drawn(sets, &self.steps, &self.frames[..frame], true);
         todo.extend(drawn(sets, &self.steps, std::slice::from_ref(f), false));
-        self.compose(&todo, f.duration_ms, o)
+        let start = elapsed(&self.frames[..frame]);
+        let duration = cut_short(start, f.duration_ms, self.life_start_after(None));
+        self.compose(&todo, duration, o)
+    }
+
+    /// The LIFE-START of the first compositing layer extensions box with threads after
+    /// extension `after` (all of them for `None`): where earlier frames end (M.11.22).
+    fn life_start_after(&self, after: Option<usize>) -> Option<u64> {
+        let first = after.map_or(0, |e| e + 1);
+        self.extensions
+            .iter()
+            .skip(first)
+            .find(|x| !x.threads.is_empty())
+            .and_then(|x| x.life_start_ms)
+            .map(u64::from)
     }
 
     /// The frames a global presentation thread shows (M.5.3), `thread` counted from 0: the
@@ -1605,7 +1640,10 @@ impl<'a> JpxScene<'a> {
         let own = Some(&thread.sets[..]);
         todo.extend(drawn(own, &thread.steps, &thread.frames[..at.frame], true));
         todo.extend(drawn(own, &thread.steps, std::slice::from_ref(f), false));
-        self.compose(&todo, f.duration_ms, o)
+        let begin = self.extensions[e].life_start_ms.map_or(0, u64::from);
+        let start = begin.saturating_add(elapsed(&thread.frames[..at.frame]));
+        let duration = cut_short(start, f.duration_ms, self.life_start_after(Some(e)));
+        self.compose(&todo, duration, o)
     }
 
     /// Draws `todo`'s layers by their instructions, in order, on a cleared render area.

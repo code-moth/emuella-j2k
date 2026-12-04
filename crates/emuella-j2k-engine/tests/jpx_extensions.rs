@@ -304,6 +304,43 @@ fn compositing_layer_extensions_without_registration() {
     );
 }
 
+/// M.11.22: frames before an extension's LIFE-START are cut short there.
+#[test]
+fn life_start_cuts_earlier_frames_short() {
+    let jclx = |life_start: u32| {
+        boxed(
+            b"jclx",
+            &[
+                jlxi(0, 2, 2, 1, 3, Some(life_start)),
+                boxed(b"jpch", &[]),
+                boxed(b"jpch", &[]),
+                boxed(b"jplh", &[]),
+                life_set(65_535, 2, false),
+                boxed(b"jplh", &[]),
+            ]
+            .concat(),
+        )
+    };
+    // The composition's frame is 10 ms long; the thread's 20 ms each.
+    let durations = |life_start: u32| -> Vec<Option<u64>> {
+        let file = extended(&jclx(life_start), 6);
+        let scene = jpx_scene(&file).unwrap();
+        scene
+            .presentation(0)
+            .iter()
+            .map(|&f| scene.render_frame(f, &opts()).unwrap().duration_ms)
+            .collect()
+    };
+    assert_eq!(durations(10), [Some(10), Some(20), Some(20), Some(20)]);
+    assert_eq!(durations(250), [Some(10), Some(20), Some(20), Some(20)]);
+    assert_eq!(durations(4), [Some(4), Some(20), Some(20), Some(20)]);
+    assert_eq!(durations(0), [Some(0), Some(20), Some(20), Some(20)]);
+    // `render` takes the composition's frames alike.
+    let file = extended(&jclx(4), 6);
+    let scene = jpx_scene(&file).unwrap();
+    assert_eq!(scene.render(0, &opts()).unwrap().duration_ms, Some(4));
+}
+
 /// A `creg` box: grid (1, 1), one codestream at sampling 1.
 fn creg(codestream: u16) -> Vec<u8> {
     let mut b = [1_u16.to_be_bytes(), 1_u16.to_be_bytes()].concat();

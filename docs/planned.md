@@ -49,8 +49,7 @@ can be implemented from it.
 ## JPX file format (Annex M)
 
 - **Writing compositing layer extensions and multiple codestream boxes.** `jclx`, `jlxi`,
-  `j2cx` and `j2ci` are read, not written; LIFE-START is reported but earlier frames are not
-  cut short at it.
+  `j2cx` and `j2ci` are read, not written.
 - **Rendering non-integer pixel formats.** `pxfm` is read and written, but the renderer
   draws only integer channels.
 

@@ -13,6 +13,8 @@ brackets are pull requests in the original development repository, which is not 
   C (`tcq`, `EJ2K_NLT_GAMMA` and `EJ2K_NLT_TABLE` with `nlt_params`, appended to
   `ej2k_encode_options`) and WebAssembly (`tcq`, `nlt: "gamma"` or `"table"` with
   `nltParams`).
+- JPX: LIFE-START (T.801 M.11.22) cuts short the frames before it: `JpxScene::render`
+  and `render_frame` give their durations truncated there.
 - Encoder: Part 2's trellis coded quantization (`EncodeParams::tcq`, T.801 Annex D): each
   code-block's indices chosen by D.3's Viterbi search against the decoder's reconstruction,
   written as quantization style 10 with Rsiz 0x0004.
