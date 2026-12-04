@@ -652,6 +652,24 @@ pub struct EncodeOptions {
     /// The colour transform over the first three components.
     pub mct: bool,
     pub comment: Option<String>,
+    /// Part 1's code-block style, comma-separated names: bypass, reset, restart, causal,
+    /// erterm, segmark.
+    pub code_block_style: Option<String>,
+    /// Part 2's arbitrary decomposition (DFS): each level's split, finest first (1 both ways,
+    /// 2 across, 3 down); sets the levels.
+    pub decomposition: Vec<u8>,
+    /// Part 2's sub-level decompositions (ADS): each level's most sub-levels, then the
+    /// sub-bands' splits.
+    pub sub_levels: Option<engine::SubLevels>,
+    /// The wavelet as a Part 2 arbitrary kernel (ATK): rev53, irv53 or irv97.
+    pub kernel: Option<String>,
+    /// An irreversible array-based component transform: its decoding matrix row by row, and
+    /// offsets (empty: the level shifts).
+    pub array_mct: Option<(Vec<f32>, Vec<f32>)>,
+    /// Amendment 3's binary-complement NLT (signed components only; these are unsigned).
+    pub nlt: bool,
+    /// With bypass, raw passes from an earlier bit-plane, 1 to 3 (Annex P).
+    pub bypass_extension: u8,
 }
 
 impl Default for EncodeOptions {
@@ -673,6 +691,13 @@ impl Default for EncodeOptions {
             code_block: None,
             mct: true,
             comment: None,
+            code_block_style: None,
+            decomposition: Vec::new(),
+            sub_levels: None,
+            kernel: None,
+            array_mct: None,
+            nlt: false,
+            bypass_extension: 0,
         }
     }
 }
@@ -769,7 +794,62 @@ pub fn encode(
     if let Some(cb) = options.code_block {
         params.code_block = cb;
     }
+    if let Some(names) = &options.code_block_style {
+        params.code_block_style = code_block_style(names)?;
+    }
+    if !options.decomposition.is_empty() {
+        params.levels = u8::try_from(options.decomposition.len())
+            .map_err(|_| "a decomposition of more than 255 levels".to_string())?;
+        params.decomposition = options.decomposition.clone();
+    }
+    params.sub_levels = options.sub_levels.clone();
+    if let Some(name) = &options.kernel {
+        params.kernel = Some(match name.to_ascii_lowercase().as_str() {
+            "rev53" => engine::Kernel::reversible_53(),
+            "irv53" => engine::Kernel::irreversible_53(),
+            "irv97" => engine::Kernel::irreversible_97(),
+            other => return Err(format!("no kernel {other} (rev53, irv53, irv97)")),
+        });
+    }
+    if let Some((matrix, offsets)) = &options.array_mct {
+        let offsets = if offsets.is_empty() {
+            vec![(1_u32 << (bits - 1)) as f32; kept]
+        } else {
+            offsets.clone()
+        };
+        params.array_mct = Some(engine::ArrayMct {
+            matrix: matrix.clone(),
+            offsets,
+        });
+    }
+    if options.nlt {
+        params.nlt = Some(engine::NonLinearity::BinaryComplement);
+    }
+    params.bypass_extension = options.bypass_extension;
     engine::encode(&components, &params).map_err(|e| e.to_string())
+}
+
+/// Part 1's code-block style from its names, comma-separated.
+pub fn code_block_style(names: &str) -> Result<u8, String> {
+    let mut bits = 0;
+    for name in names.split(',').map(str::trim) {
+        bits |= match name.to_ascii_lowercase().as_str() {
+            "" => 0,
+            "bypass" => 0x01,
+            "reset" => 0x02,
+            "restart" => 0x04,
+            "causal" => 0x08,
+            "erterm" => 0x10,
+            "segmark" => 0x20,
+            other => {
+                return Err(format!(
+                    "no code-block style {other} (bypass, reset, restart, causal, erterm, \
+                     segmark)"
+                ));
+            }
+        };
+    }
+    Ok(bits)
 }
 
 #[cfg(test)]
@@ -793,6 +873,73 @@ mod tests {
         assert_eq!(image.samples, Samples::U8(px.clone()));
         let rgba = to_rgba8(&image);
         assert_eq!(&rgba[..4], &[px[0], px[1], px[2], 255]);
+    }
+
+    #[test]
+    fn part2_options_round_trip() {
+        let px = gradient(37, 21, 3);
+        let lossless = [
+            EncodeOptions {
+                code_block_style: Some("reset,causal".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                decomposition: vec![1, 2, 3],
+                kernel: Some("rev53".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                sub_levels: Some(engine::SubLevels {
+                    most: vec![3, 1],
+                    splits: vec![3, 2, 0, 3, 0, 0, 2, 0, 3],
+                }),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                code_block_style: Some("bypass".into()),
+                bypass_extension: 3,
+                nlt: true,
+                ..EncodeOptions::default()
+            },
+        ];
+        for o in &lossless {
+            let file = encode(Pixels::U8(&px), 37, 21, o).unwrap();
+            let image = decode(&file, &DecodeOptions::default()).unwrap();
+            assert_eq!(image.samples, Samples::U8(px.clone()), "{o:?}");
+        }
+        // The array transform, lossy, its offsets the level shifts.
+        let o = EncodeOptions {
+            lossless: false,
+            mct: false,
+            step: Some(1.0 / 1024.0),
+            array_mct: Some((
+                vec![1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0],
+                Vec::new(),
+            )),
+            ..EncodeOptions::default()
+        };
+        let file = encode(Pixels::U8(&px), 37, 21, &o).unwrap();
+        let Samples::U8(back) = decode(&file, &DecodeOptions::default()).unwrap().samples else {
+            panic!("8-bit samples");
+        };
+        assert!(back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 3));
+        // Refused: unknown names, an extension without bypass.
+        for o in [
+            EncodeOptions {
+                code_block_style: Some("fast".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                kernel: Some("haar".into()),
+                ..EncodeOptions::default()
+            },
+            EncodeOptions {
+                bypass_extension: 1,
+                ..EncodeOptions::default()
+            },
+        ] {
+            assert!(encode(Pixels::U8(&px), 37, 21, &o).is_err(), "{o:?}");
+        }
     }
 
     #[test]

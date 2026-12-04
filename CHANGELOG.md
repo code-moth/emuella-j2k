@@ -8,6 +8,8 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- WebAssembly: `encode()` takes `codeBlockStyle`, `decomposition`, `subLevels`/`subLevelSplits`,
+  `kernel`, `arrayMct`/`arrayMctOffsets`, `nlt` and `bypassExtension`.
 - C API: `ej2k_encode_options` gains the Part 2 options, appended: `decomposition`,
   `sub_levels_most`/`sub_levels_splits`, `kernel` (`EJ2K_KERNEL_*`), `nlt` (`EJ2K_NLT_*`),
   `array_mct`/`array_mct_offsets` and `bypass_extension`. Callers built against the older

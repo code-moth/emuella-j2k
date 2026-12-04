@@ -117,6 +117,13 @@ CMYK. Samples are scaled to 8 bits, signed ones offset by half their range.
 | `codeBlock` | `[6, 6]` | code-block width and height exponents |
 | `mct` | true | the colour transform over three or more channels |
 | `comment` | none | a COM marker's text |
+| `codeBlockStyle` | none | Part 1 code-block style, comma-separated: `"bypass,reset,restart,causal,erterm,segmark"` |
+| `decomposition` | none | Part 2 DFS: each level's split, finest first (1 both ways, 2 across, 3 down); sets `levels` |
+| `subLevels`, `subLevelSplits` | none | Part 2 ADS: each level's most sub-levels (1–3), then each sub-band's split (0–3) |
+| `kernel` | none | the wavelet as a Part 2 arbitrary kernel: `"rev53"`, `"irv53"`, `"irv97"` |
+| `arrayMct`, `arrayMctOffsets` | none | an irreversible array component transform (with `lossless: false`): decoding matrix row by row, and offsets (default: the level shifts) |
+| `nlt` | none | `"binary-complement"` (Amendment 3; changes nothing on these unsigned samples) |
+| `bypassExtension` | 0 | 1 to 3 with bypass: raw passes from an earlier bit-plane (Annex P) |
 
 A kept opacity channel is written as a fourth (or second) component, and the JP2 file's channel
 definition box marks it as straight or premultiplied opacity, as `alpha` says.

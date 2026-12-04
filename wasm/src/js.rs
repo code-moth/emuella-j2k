@@ -208,7 +208,12 @@ pub fn info(bytes: &[u8], options: JsValue) -> Result<JsValue, JsError> {
 /// multiplied by it, as the file then says; `false`, the default, drops it), `lossless` (true), `step` (the 9-7 step as a
 /// fraction of the range), `ht`, `levels`, `layers` (bits per pixel, rising), `psnr`
 /// (decibels, rising), `jp2` (true), `progression` (`"LRCP"`...), `tileSize` (`[w, h]`),
-/// `codeBlock` (`[xcb, ycb]` exponents), `mct` (true) and `comment`.
+/// `codeBlock` (`[xcb, ycb]` exponents), `mct` (true) and `comment`. Code-block style and Part 2:
+/// `codeBlockStyle` (`"bypass,reset"`...), `decomposition` (each level's split, finest first;
+/// sets the levels), `subLevels` (each level's most sub-levels) with `subLevelSplits`,
+/// `kernel` (`"rev53"`, `"irv53"`, `"irv97"`), `arrayMct` (a decoding matrix, row by row,
+/// with `lossless: false`) with `arrayMctOffsets`, `nlt` (`"binary-complement"`) and
+/// `bypassExtension` (1 to 3, with bypass).
 #[wasm_bindgen]
 pub fn encode(
     pixels: JsValue,
@@ -251,6 +256,56 @@ pub fn encode(
             .ok_or_else(|| JsError::new("option progression must be a string"))?;
         o.progression = crate::progression(&p).map_err(|e| JsError::new(&e))?;
     }
+    let text = |name: &str| -> Result<Option<String>, JsError> {
+        field(&options, name)?
+            .map(|v| {
+                v.as_string()
+                    .ok_or_else(|| JsError::new(&format!("option {name} must be a string")))
+            })
+            .transpose()
+    };
+    let bytes = |name: &str| -> Result<Vec<u8>, JsError> {
+        numbers(&options, name)?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| {
+                if (0.0..=255.0).contains(&v) && v.fract() == 0.0 {
+                    Ok(v as u8)
+                } else {
+                    Err(JsError::new(&format!(
+                        "option {name} holds {v}, not 0 to 255"
+                    )))
+                }
+            })
+            .collect()
+    };
+    o.code_block_style = text("codeBlockStyle")?;
+    o.decomposition = bytes("decomposition")?;
+    let most = bytes("subLevels")?;
+    let splits = bytes("subLevelSplits")?;
+    if !most.is_empty() {
+        o.sub_levels = Some(emuella_j2k_engine::SubLevels { most, splits });
+    } else if !splits.is_empty() {
+        return Err(JsError::new("option subLevelSplits needs subLevels"));
+    }
+    o.kernel = text("kernel")?;
+    if let Some(matrix) = numbers(&options, "arrayMct")? {
+        let offsets = numbers(&options, "arrayMctOffsets")?.unwrap_or_default();
+        o.array_mct = Some((
+            matrix.into_iter().map(|v| v as f32).collect(),
+            offsets.into_iter().map(|v| v as f32).collect(),
+        ));
+    }
+    o.nlt = match text("nlt")?.as_deref() {
+        None | Some("none") => false,
+        Some("binary-complement") => true,
+        Some(other) => {
+            return Err(JsError::new(&format!(
+                "option nlt {other} is not \"binary-complement\""
+            )));
+        }
+    };
+    o.bypass_extension = whole(&options, "bypassExtension", 3.0)?.unwrap_or(0) as u8;
     if let Some(c) = field(&options, "comment")? {
         o.comment = Some(
             c.as_string()
