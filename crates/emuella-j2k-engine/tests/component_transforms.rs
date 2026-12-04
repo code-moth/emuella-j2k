@@ -835,3 +835,15 @@ fn cbd_of_another_number_of_components() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
+
+/// A.3.1: a DCO "shall not be used with the multiple component transform".
+#[test]
+fn dco_with_the_component_transform_is_corrupt() {
+    let cs = codestream(&components(3));
+    let mut added = serm_segments(None);
+    added.insert(0, (0xff70, vec![0, 128, 128, 128]));
+    assert!(matches!(
+        decoded(&with_transform(&cs, &added, 2)),
+        Err(Error::Corrupt(_))
+    ));
+}

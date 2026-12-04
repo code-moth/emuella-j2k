@@ -141,10 +141,16 @@ unless Annex O's examples settle them.
       - CBD with another count than SIZ (A.3.6: the components "in the order in which they
         are created") is allowed; now refused as unsupported (it was corrupt), since output
         components SIZ does not describe are not made.
-- [ ] Not implemented yet: DCO (Annex B), variable scalar and TCQ quantization (C, D),
-      visual masking (E), NLT gamma and table types (K), ROI shapes (L). Notes from 2021:
-      - DCO values that are IEEE floats are big-endian (Cor. 4, Table A.21). DCO shall not be
-        used with the multiple component transform (Table A.2, note b).
+- [x] ✓ **DCO (A.3.1, Tables A.20–A.21, Annex B). Decoded.** Sdco 0 to 3: 8-bit unsigned,
+      16-bit signed, big-endian IEEE 32- and 64-bit floats (Cor. 4); one offset a component;
+      one DCO a header; a tile's first tile-part DCO outranks the main header's. B-1: each
+      sample I' = I + Oᵢ in place of Part 1's level shift, after Part 1's colour transform
+      (Figure B.1). A fractional offset is added before rounding to the nearest, ties to even,
+      then the output range clamps (B.2's note allows rounding and clipping). DCO with Part
+      2's multiple component transform is corrupt (A.3.1 "shall not"). Not written by the
+      encoder. Reading: the Rsiz DCO bit is not required, as for the other Part 2 markers.
+- [ ] Not implemented yet: variable scalar and TCQ quantization (C, D), visual masking (E),
+      NLT gamma and table types (K), ROI shapes (L).
 - [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though

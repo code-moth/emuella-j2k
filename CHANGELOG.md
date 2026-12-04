@@ -8,6 +8,9 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's variable DC offset (DCO, T.801 Annex B), decoded: offsets of each type (8-bit,
+  16-bit, 32- and 64-bit floats) in place of the level shift, from the main header or a
+  tile's first tile-part header. Such codestreams were refused.
 - WebAssembly: `encode()` takes `codeBlockStyle`, `decomposition`, `subLevels`/`subLevelSplits`,
   `kernel`, `arrayMct`/`arrayMctOffsets`, `nlt` and `bypassExtension`.
 - C API: `ej2k_encode_options` gains the Part 2 options, appended: `decomposition`,

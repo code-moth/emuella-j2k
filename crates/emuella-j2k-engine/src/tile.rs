@@ -857,6 +857,9 @@ fn ht_cleanup(
     })
 }
 
+/// A tile's decoded components, those not wanted `None`.
+type DecodedTile = Vec<Option<(TileComp, Samples)>>;
+
 /// A tile-component's samples at the resolution asked.
 pub(crate) enum Samples {
     Int(Vec<i32>),
@@ -874,12 +877,16 @@ fn decode_tile(
     threads: usize,
     max_samples: Option<u64>,
     stop: &Stop<'_>,
-) -> Result<Vec<Option<(TileComp, Samples)>>> {
+) -> Result<(DecodedTile, Option<Vec<f64>>)> {
     if !cs.tile_parts.iter().any(|p| p.tile == t) {
         // A tile the codestream leaves out: its samples stay zero, as OpenJPEG leaves them.
-        return Ok((0..cs.header.components.len()).map(|_| None).collect());
+        return Ok((
+            (0..cs.header.components.len()).map(|_| None).collect(),
+            None,
+        ));
     }
     let params = markers::tile_params(cs, t)?;
+    let dco = params.dco.clone();
     let rect = cs.header.tile_rect(t);
     let mut comps = (0..cs.header.components.len())
         .map(|c| {
@@ -1087,7 +1094,7 @@ fn decode_tile(
             }
         }
     }
-    Ok(out)
+    Ok((out, dco))
 }
 
 /// One intermediate component of Part 2's multiple component transform: its samples, or
@@ -1514,7 +1521,7 @@ pub(crate) fn decode(
         for p in p0..=p1 {
             stop.check()?;
             let t = q * h.tiles_across + p;
-            let comps = decode_tile(
+            let (comps, dco) = decode_tile(
                 cs,
                 t,
                 &wanted,
@@ -1532,11 +1539,19 @@ pub(crate) fn decode(
                 let top = &tc.res[tc.res.len() - 1 - params.reduce as usize];
                 let tw = (top.x1 - top.x0) as usize;
                 let comp = h.components[c];
-                let shift = level[c].unwrap_or(if comp.signed {
-                    0
-                } else {
-                    1_i64 << (comp.precision - 1)
-                });
+                // Part 2's DC offset (B.2) in place of the level shift: a whole number takes
+                // the shift's paths; a fraction is added before rounding.
+                let offset = dco.as_ref().map(|o| o[c]);
+                let fraction = offset.filter(|o| o.fract() != 0.0);
+                let shift = match offset {
+                    Some(o) if fraction.is_none() => o as i64,
+                    Some(_) => 0,
+                    None => level[c].unwrap_or(if comp.signed {
+                        0
+                    } else {
+                        1_i64 << (comp.precision - 1)
+                    }),
+                };
                 let (lo, hi) = if comp.signed {
                     (
                         -(1_i64 << (comp.precision - 1)),
@@ -1579,6 +1594,21 @@ pub(crate) fn decode(
                     // Up to 24 bits a sample, the bounds less the shift are exact in f32 and
                     // i32, so the clamp is made before the shift, over lanes.
                     let narrow = comp.precision <= 24;
+                    if let Some(f) = fraction {
+                        let near = |v: f64| (v + f).round_ties_even().clamp(lo as f64, hi as f64);
+                        match samples {
+                            Samples::Int(v) => {
+                                out.put(&v[src..src + n], |s| near(f64::from(s)) as i32);
+                            }
+                            Samples::Float(v) => {
+                                out.put(&v[src..src + n], |s| {
+                                    let s = if s.is_nan() { 0.0 } else { f64::from(s) };
+                                    near(s) as i32
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     match samples {
                         Samples::Int(v) if narrow => {
                             let (l, h, k) =

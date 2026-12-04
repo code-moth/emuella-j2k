@@ -49,7 +49,6 @@ const EOC: u16 = 0xffd9;
 /// The Part 2 feature a marker the engine refuses stands for, where it is one.
 fn part2_refused(marker: u16) -> Option<&'static str> {
     Some(match marker {
-        DCO => "Part 2's variable DC offset (DCO)",
         VMS => "Part 2's visual masking (VMS)",
         QPD | QPC => "Part 2's precinct-dependent quantization (QPD or QPC)",
         _ => return None,
@@ -63,6 +62,42 @@ fn refuse_marker<T>(marker: u16, place: &str) -> Result<T> {
         Some(feature) => unsupported(format!("{feature}, marker {marker:04X} in {place}")),
         None => unsupported(format!("marker {marker:04X} in {place}")),
     }
+}
+
+/// A DCO marker segment (T.801 A.3.1, Table A.21): Sdco, then one offset a component, 8-bit
+/// unsigned, 16-bit signed, or a big-endian 32- or 64-bit float.
+fn parse_dco(seg: &[u8], count: usize) -> Result<Vec<f64>> {
+    let sdco = byte(seg, 0)?;
+    let size = match sdco {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => return corrupt(format!("DCO type {sdco}, a reserved value")),
+    };
+    let data = &seg[1..];
+    if data.len() != size * count {
+        return corrupt(format!(
+            "a DCO of {} bytes for {count} components of {size} bytes",
+            data.len()
+        ));
+    }
+    let values: Vec<f64> = data
+        .chunks_exact(size)
+        .map(|b| match sdco {
+            0 => f64::from(b[0]),
+            1 => f64::from(i16::from_be_bytes([b[0], b[1]])),
+            2 => f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+            _ => f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        })
+        .collect();
+    if values
+        .iter()
+        .any(|v| !v.is_finite() || v.abs() > 2_147_483_647.0)
+    {
+        return corrupt("a DC offset not finite or past 31 bits");
+    }
+    Ok(values)
 }
 
 /// A region of interest's style, Srgn: 0 the implicit (max-shift) style of Part 1; Part 2's
@@ -301,6 +336,9 @@ pub(crate) struct MainParams {
     pub mct_arrays: Vec<(u8, u8, Vec<f64>)>,
     pub mcc_stages: Vec<(u8, Vec<RawCollection>)>,
     pub mco: Option<Vec<u8>>,
+    /// Part 2's variable DC offsets (DCO, Annex B): one a component, in place of the level
+    /// shifts; a tile's own outrank them.
+    pub dco: Option<Vec<f64>>,
     /// Part 2's decompositions and kernels.
     pub tables: Tables,
     /// Part 2's non-linear point transform of each component.
@@ -330,6 +368,8 @@ pub(crate) struct TileParams {
     /// Part 2's component transform stages, where the tile's first tile-part header has MCT,
     /// MCC or MCO overriding the main header's; else the main header's stand.
     pub part2_mct: Option<Vec<Vec<Collection>>>,
+    /// The DC offsets in force for the tile: its first tile-part's DCO, else the main header's.
+    pub dco: Option<Vec<f64>>,
 }
 
 fn be16(b: &[u8], at: usize) -> Result<u16> {
@@ -1267,6 +1307,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     let mut ppm: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut mct_parts: Vec<SeriesPart> = Vec::new();
     let mut mcc_parts: Vec<SeriesPart> = Vec::new();
+    let mut dco_seg: Option<Vec<u8>> = None;
     let mut tables = Tables::default();
     let mut cod_seg: Option<Vec<u8>> = None;
     let mut coc_segs: Vec<Vec<u8>> = Vec::new();
@@ -1354,6 +1395,8 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             }
             CAP | TLM | PLM | CRG | COM => {}
             NLT => nlt_segs.push(parse_nlt(&seg)?),
+            DCO if dco_seg.is_some() => return corrupt("two DCOs in the main header"),
+            DCO => dco_seg = Some(seg.to_vec()),
             _ => return refuse_marker(marker, "the main header"),
         }
         at += 2 + len;
@@ -1395,6 +1438,13 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         .transpose()?;
     if global.part2_mct && part2_mct.is_none() {
         return corrupt("COD asks for Part 2's component transform with no MCO");
+    }
+    let dco = dco_seg
+        .map(|s| parse_dco(&s, header.components.len()))
+        .transpose()?;
+    // A.3.1: DCO "shall not be used with the multiple component transform" (Part 2's).
+    if dco.is_some() && part2_mct.as_ref().is_some_and(|s| !s.is_empty()) {
+        return corrupt("a DCO with Part 2's multiple component transform");
     }
     let main_end = at;
     let qcd = qcd.ok_or_else(|| Error::Corrupt("the main header has no QCD".into()))?;
@@ -1491,6 +1541,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             mct_arrays: arrays,
             mcc_stages: stages,
             mco: stage_order,
+            dco,
             tables,
             nlt,
         },
@@ -1520,6 +1571,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     let mut data = Vec::new();
     let mut parts = 0;
     let (mut mct_parts, mut mcc_parts, mut tile_mco) = (Vec::new(), Vec::new(), None);
+    let mut tile_dco: Option<Vec<f64>> = None;
     for (index, place) in cs.tile_parts.iter().enumerate() {
         if place.tile != tile {
             continue;
@@ -1552,6 +1604,9 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 COD => cod_seg = Some(seg.to_vec()),
                 COC => coc_segs.push(seg.to_vec()),
                 ADS if !first => return corrupt("an ADS in a tile's later tile-part"),
+                DCO if !first => return corrupt("a DCO in a tile's later tile-part"),
+                DCO if tile_dco.is_some() => return corrupt("two DCOs in a tile-part header"),
+                DCO => tile_dco = Some(parse_dco(seg, count)?),
                 MCT | MCC | MCO if !first => {
                     return corrupt("a component transform segment in a tile's later tile-part");
                 }
@@ -1677,6 +1732,16 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         }
         Some(tile_stages)
     };
+    let tile_has_dco = tile_dco.is_some();
+    let dco = tile_dco.or_else(|| main.dco.clone());
+    if tile_has_dco
+        && part2_mct
+            .as_ref()
+            .or(main.part2_mct.as_ref())
+            .is_some_and(|s| !s.is_empty())
+    {
+        return corrupt("a DCO with Part 2's multiple component transform");
+    }
     let headers = if !ppt.is_empty() {
         if packed_ppm.is_some() {
             return corrupt("both PPM and PPT");
@@ -1695,5 +1760,6 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         headers,
         data,
         part2_mct,
+        dco,
     })
 }

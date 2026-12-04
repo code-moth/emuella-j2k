@@ -1325,7 +1325,11 @@ fn part2_features_it_does_not_read_are_refused() {
     );
     assert_eq!(decode_cs(&both).unwrap()[0].data, samples);
     // The marker segments of Part 2 the engine knows by name and does not read.
-    unsupported(&with_segment(&cs, 0xff70, &[0, 0]), "DCO");
+    // DCO is read (tests/dc_offset.rs): a body that does not fit the components is corrupt.
+    corrupt(
+        &with_segment(&cs, 0xff70, &[0, 0, 0]),
+        "a DCO of the wrong length",
+    );
     unsupported(&with_segment(&cs, 0xff71, &[0, 0]), "VMS");
     // ADS is read: one of index 0, or whose strings run past its length, is corrupt.
     corrupt(&with_segment(&cs, 0xff73, &[0, 0, 0]), "ADS index 0");

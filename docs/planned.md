@@ -47,7 +47,6 @@ can be implemented from it.
   decorrelation (SERM) component transforms, and MCT/MCC/MCO in tile-part headers and in
   series of segments are now read.)
 - **A tile whose MCO turns the component transform on or off** against the main header's.
-- **DC offset (DCO, Annex B).**
 - **Variable scalar and trellis-coded quantization (Annexes C and D)**, quantization
   styles 3–5, 9 and 10, and the QPD/QPC marker segments.
 - **Visual masking (Annex E).**
