@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: Fuzzing
 
-# By hand only, on PelionForge's own Linux runner: each target under libFuzzer for `seconds`,
+# By hand only, on a self-hosted Linux runner: each target under libFuzzer for `seconds`,
 # seeded from the test data, the corpus kept in the Actions cache. A finding is raised as an
 # annotation and kept as an artifact for a week.
 on:

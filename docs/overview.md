@@ -169,8 +169,8 @@ hand to compare with, and the readings taken where the text is misprinted are li
 ## Where it came from
 
 The workspace began as a copy of the emuella-j2k project's library crates
-(github.com/emuella/emuella-j2k), taken on 4 November 2026, and has been developed by PelionForge
-since. Its source is project-authored except the HTJ2K block-decoding files derived from OpenJPH,
+(github.com/emuella/emuella-j2k), taken on 4 November 2026, and has been developed
+separately since. Its source is project-authored except the HTJ2K block-decoding files derived from OpenJPH,
 which keep their BSD-2-Clause notices. OpenJPEG, OpenJPH, FFmpeg and littleCMS were used only as
 black-box references to compare outputs; no code was copied from them. See
 [`PROVENANCE.md`](../PROVENANCE.md).

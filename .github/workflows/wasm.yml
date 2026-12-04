@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 name: WebAssembly
 
-# By hand only, on PelionForge's own Linux runner, as ci.yml is: `gh workflow run wasm.yml
+# By hand only, on a self-hosted Linux runner: `gh workflow run wasm.yml
 # --ref <branch>`. Checks and tests `wasm/` on the host, builds it for wasm32-unknown-unknown,
 # runs wasm-bindgen, checks the module in Node.js where the runner has it, and keeps the demo
 # page with the module (`www/` with `pkg/`) as the artifact `emuella-j2k-wasm`. It is not part

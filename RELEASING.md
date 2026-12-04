@@ -1,6 +1,6 @@
 # Releasing emuella-j2k
 
-The packages are built by `.github/workflows/release.yml` on PelionForge's self-hosted Linux
+The packages are built by `.github/workflows/release.yml` on self-hosted Linux
 and Windows runners (there is no macOS runner), started by hand only. Run on a tag's ref it makes
 a **draft** GitHub release; nothing goes to PyPI or crates.io.
 
