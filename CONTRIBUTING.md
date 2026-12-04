@@ -22,8 +22,8 @@ The virtual workspace explicitly selects [Cargo resolver
 3](https://doc.rust-lang.org/cargo/reference/resolver.html#resolver-versions).
 Its default `resolver.incompatible-rust-versions = "fallback"` prefers dependency
 versions compatible with the packages' declared `rust-version` when generating
-or updating a lockfile. The compatibility floor is Rust 1.97.1, and development
-and canonical verification use the same Rust 1.97.1 toolchain pin. The
+or updating a lockfile. The compatibility floor remains Rust 1.97.1; development
+and canonical verification use the separate Rust 1.99.0 toolchain pin. The
 excluded fuzz workspace has an edition-2024 root package, so it already selects
 resolver 3 implicitly.
 

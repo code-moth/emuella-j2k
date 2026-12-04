@@ -21,7 +21,7 @@ jobs:
         with:
           path: checkout
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@1.99.0
         with:
           components: clippy,rustfmt
       # This audits the sibling export before cache restore.
@@ -41,7 +41,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: ./ci-verification/source/Cargo.toml
-          rust-version: 1.97.1
+          rust-version: 1.99.0
           command: check
           arguments: --config ci-verification/source/deny.toml
       - name: Check fuzz dependency policy and licences
@@ -50,7 +50,7 @@ jobs:
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           manifest-path: ./ci-verification/source/crates/emuella-j2k-codestream/fuzz/Cargo.toml
-          rust-version: 1.97.1
+          rust-version: 1.99.0
           command: check
           arguments: --locked --config ci-verification/source/crates/emuella-j2k-codestream/fuzz/deny.toml
       - name: Restore Rust build cache
