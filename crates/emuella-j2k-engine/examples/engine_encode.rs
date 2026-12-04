@@ -4,7 +4,7 @@
 //! [--style n] [--levels n] [--order lrcp|rlcp|rpcl|pcrl|cprl]
 //! [--precincts n] [--tile n] [--threads n] [--poc rs,cs,layers,re,ce,order/...]
 //! [--psnr 30,40,inf] [--roi x0,y0,x1,y1[,component...]] [--no-mct]
-//! [--packed ppm|ppt] [--sop] [--eph] [--tlm] [--by-resolution] [--icc profile] [--dpi n]
+//! [--packed ppm|ppt] [--sop] [--eph] [--tlm] [--plt] [--by-resolution] [--icc profile] [--dpi n]
 //! [--xml text]`.
 
 use emuella_j2k_engine::{EncodeComponent, EncodeParams, Kernel, Progression, encode};
@@ -149,11 +149,12 @@ fn main() {
                     emuella_j2k_engine::PackedHeaders::TileParts
                 };
             }
-            flag @ ("--sop" | "--eph" | "--tlm" | "--by-resolution") => {
+            flag @ ("--sop" | "--eph" | "--tlm" | "--plt" | "--by-resolution") => {
                 match flag {
                     "--sop" => params.sop = true,
                     "--eph" => params.eph = true,
                     "--tlm" => params.tlm = true,
+                    "--plt" => params.plt = true,
                     _ => params.tile_parts = emuella_j2k_engine::TileParts::ByResolution,
                 }
                 i += 1;

@@ -76,6 +76,7 @@ Packets and tiles:
       --packed-headers <at>  Packet headers packed in the main header (ppm) or in each
                              tile-part's header (ppt)
       --tlm                  A TLM marker listing every tile-part's length
+      --plt                  PLT markers listing every packet's length in each tile-part
       --guard-bits <n>       Guard bits, 0 to 7 (default 2)
       --roi <x0,y0,x1,y1>[:<c,...>]  A region of interest, coded first by max-shift, over
                              the components listed (default every one); Part 1 blocks only
@@ -207,6 +208,7 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
             }
         }
         "--tlm" => p.tlm = true,
+        "--plt" => p.plt = true,
         "--guard-bits" => p.guard_bits = a.parse(flag)?,
         "--roi" => c.roi = Some(a.value(flag)?),
         "--comment" => p.comment = Some(a.value(flag)?),

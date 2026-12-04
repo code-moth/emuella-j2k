@@ -538,6 +538,7 @@ fn encoded(data: &[u8]) -> Option<EncodeParams> {
         sop: more & 0x80 != 0,
         eph: more & 0x80 != 0,
         tlm: flags & 0x40 != 0,
+        plt: flags & 0x40 != 0,
         jp2: flags & 0x20 != 0 || extra & 0x20 != 0,
         layers,
         layer_psnr,

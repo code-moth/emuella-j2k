@@ -132,6 +132,7 @@ def encode(
     sop: bool = False,
     eph: bool = False,
     tlm: bool = False,
+    plt: bool = False,
     comment: str | None = None,
     threads: int | None = None,
     alpha: bool | Literal["auto", "straight", "premultiplied", "none"] | None = None,

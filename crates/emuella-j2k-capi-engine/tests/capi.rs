@@ -771,3 +771,19 @@ fn alpha_is_defined_as_asked() {
         straight
     );
 }
+
+#[test]
+fn plt_is_written_when_asked() {
+    let planes = pattern(40, 30, 3, 255);
+    let mut o = encode_options();
+    (o.width, o.height) = (40, 30);
+    let has_plt = |bytes: &[u8]| bytes.windows(2).any(|w| w == [0xff, 0x58]);
+    assert!(!has_plt(encode(&planes, 8, &o).bytes()));
+    o.plt = 1;
+    let with = encode(&planes, 8, &o);
+    assert!(has_plt(with.bytes()));
+    assert_eq!(decode(with.bytes(), 0, None).unwrap().planes(), planes);
+    // A caller built before `plt` was appended passes the smaller size and gets none.
+    o.struct_size = std::mem::offset_of!(ej2k_encode_options, plt) as u32;
+    assert!(!has_plt(encode(&planes, 8, &o).bytes()));
+}

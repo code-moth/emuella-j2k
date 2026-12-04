@@ -872,7 +872,7 @@ fn exponent(size: u32) -> PyResult<u8> {
 #[pyfunction]
 #[pyo3(signature = (array, *, lossless=true, step=None, rates=None, psnr=None, levels=5,
     ht=None, mixed=false, tiles=None, progression="LRCP", codeblock=(64, 64), precision=None,
-    mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, comment=None, threads=None, alpha=None,
+    mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, plt=false, comment=None, threads=None, alpha=None,
     origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
     capture_resolution=None, display_resolution=None))]
 #[allow(clippy::too_many_arguments)]
@@ -896,6 +896,7 @@ fn encode<'py>(
     sop: bool,
     eph: bool,
     tlm: bool,
+    plt: bool,
     comment: Option<String>,
     threads: Option<usize>,
     alpha: Option<&Bound<'py, PyAny>>,
@@ -1047,6 +1048,7 @@ fn encode<'py>(
         sop,
         eph,
         tlm,
+        plt,
         comment,
         jp2: format == "jp2" || format == "jph",
         jp2_boxes: engine::Jp2Boxes {

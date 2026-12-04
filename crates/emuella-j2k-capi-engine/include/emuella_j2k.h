@@ -394,6 +394,9 @@ typedef struct ej2k_encode_options {
     /* Appended after ABI version 1. With format EJ2K_FORMAT_JP2: EJ2K_ALPHA_*,
      * what the last component is; default EJ2K_ALPHA_AUTO. */
     uint32_t alpha;
+    /* Appended after ABI version 1: PLT markers listing the length of each
+     * packet in each tile-part. */
+    uint32_t plt;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

@@ -72,7 +72,7 @@ bits and the bits the samples need for 32; `precision=` states fewer.
 - `ht=True` writes HTJ2K code-blocks (the default for `format="jph"`); `mixed=True` HTMIX.
 - `tiles=(w, h)`, `progression` (LRCP, RLCP, RPCL, PCRL, CPRL), `codeblock=(w, h)` (powers of
   two), `levels`, `mct` (default on for three or more alike components), `sop`, `eph`, `tlm`,
-  `comment`.
+  `plt` (PLT packet lengths, as Pillow's `plt=True`), `comment`.
 - `origin=(x0, y0)`: the image's offset on the reference grid; `tile_origin=(x, y)`: the tile
   grid's, at or before the image's (Pillow's `offset` and `tile_offset`).
 - `precincts`: `(w, h)` for every resolution, or a list of them, lowest resolution first (the
