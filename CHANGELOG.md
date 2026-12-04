@@ -30,6 +30,11 @@ brackets are pull requests in the original development repository, which is not 
   small tiles, settings per component, ROI per tile, refinement in later HT layers), the Part 2
   extensions the decoder refuses, speed work and the crates.io release.
 
+### Fixed
+- The native multi-tile partial route admits tile-parts carrying PLT segments (as the encoder's
+  `plt` and OpenJPEG write them), checking them against the payload and the parsed packets;
+  it refused such codestreams outright before.
+
 ## [0.1.0] — not yet tagged
 
 The first release. Detailed notes: [`docs/release-notes/0.1.0.md`](docs/release-notes/0.1.0.md).
