@@ -225,6 +225,9 @@ previews. A 5-3 file cut short of `inf` is lossy.
 | `--decomposition <list>` | each level's split, finest first: `1` both ways, `2` across, `3` down (sets `--levels`) |
 | `--kernel <rev53\|irv53\|irv97>` | an arbitrary wavelet kernel (ATK) |
 | `--array-mct <matrix>[;<offsets>]` | an array-based component transform: the decoding matrix row by row, and offsets |
+| `--sub-levels <most>[;<splits>]` | sub-level decompositions (ADS): each level's most sub-levels (1–3, finest first), then each sub-band's split (`0` whole, `1` both ways, `2` across, `3` down) |
+| `--nlt binary-complement` | the binary-complement non-linear point transform (Amendment 3) of every signed component |
+| `--bypass-extension <1-3>` | with `--style bypass`, raw passes from an earlier bit-plane (Annex P) |
 
 **JP2 and JPH boxes**
 

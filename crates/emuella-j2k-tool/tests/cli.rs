@@ -325,6 +325,59 @@ fn cinema_codestreams_are_written() {
     }
 }
 
+/// Part 2 coding options that keep the samples exact: sub-level decompositions, the binary
+/// complement on signed components, the bypass extension, with an arbitrary decomposition.
+#[test]
+fn part2_options_round_trip_losslessly() {
+    let dir = folder("part2");
+    let (w, h) = (33, 27);
+    let values: Vec<i32> = samples(w, h, 1, 4095, 9)
+        .iter()
+        .map(|&v| v as i32 - 2048)
+        .collect();
+    let input = write(&dir.join("s_0.pgx"), &pgx(true, 12, w, h, &values));
+    for opts in [
+        &["--sub-levels", "3,1;3,2,0,3,0,0,2,0,3"][..],
+        &["--sub-levels", "2;3,0,2"],
+        &["--sub-levels", "3", "--decomposition", "1,1,2"],
+        &["--nlt", "binary-complement"],
+        &["--style", "bypass", "--bypass-extension", "2"],
+        &[
+            "--style",
+            "bypass",
+            "--bypass-extension",
+            "3",
+            "--nlt",
+            "complement",
+        ],
+    ] {
+        let coded = dir.join("x.j2k");
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"encode", &input, &"-o", &coded, &"-q"];
+        for o in opts {
+            args.push(o);
+        }
+        ok(&args);
+        ok(&[&"info", &coded]);
+        ok(&[&"decode", &coded, &"-o", &dir.join("d.pgx"), &"-q"]);
+        assert_eq!(read(&dir.join("d.pgx")), read(&input), "{opts:?}");
+    }
+    // Refused: an extension without bypass, a type of NLT not written, a bad split.
+    let bad = dir.join("bad.j2k");
+    for opts in [
+        &["--bypass-extension", "1"][..],
+        &["--nlt", "gamma"],
+        &["--sub-levels", "4"],
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"encode", &input, &"-o", &bad, &"-q"];
+        for o in opts {
+            args.push(o);
+        }
+        assert_ne!(run(&args).status.code(), Some(0), "{opts:?}");
+    }
+}
+
 #[test]
 fn pgx_components_keep_sign_and_subsampling() {
     let dir = folder("pgx");

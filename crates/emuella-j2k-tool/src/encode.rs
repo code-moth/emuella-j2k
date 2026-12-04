@@ -97,6 +97,14 @@ Part 2 (JPEG 2000 extensions):
       --array-mct <matrix>[;<offsets>]  An array-based component transform over every
                              component: its decoding matrix, row by row, comma-separated,
                              and each component's offset (default: the level shifts)
+      --sub-levels <most>[;<splits>]  Sub-level decompositions (ADS): each level's most
+                             sub-levels, 1 to 3, finest first (the last for the levels
+                             past it), then the splits sub-band by sub-band: 0 whole, 1 both
+                             ways, 2 across only, 3 down only (default: both ways)
+      --nlt <type>           A non-linear point transform of every component; only
+                             binary-complement (Amendment 3), for signed components
+      --bypass-extension <n> With --style bypass, raw passes from the (n+1)th significant
+                             bit-plane, n 1 to 3, instead of the 5th (Annex P)
 
 JP2 and JPH boxes:
       --icc <file>           An ICC profile in place of the enumerated colour space
@@ -248,6 +256,27 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
         "--decomposition" => p.decomposition = args::list(flag, &a.value(flag)?)?,
         "--kernel" => c.kernel = Some(a.value(flag)?),
         "--array-mct" => c.array_mct = Some(a.value(flag)?),
+        "--sub-levels" => {
+            let v = a.value(flag)?;
+            let (most, splits) = match v.split_once(';') {
+                Some((m, s)) => (m, args::list(flag, s)?),
+                None => (v.as_str(), Vec::new()),
+            };
+            p.sub_levels = Some(engine::SubLevels {
+                most: args::list(flag, most)?,
+                splits,
+            });
+        }
+        "--nlt" => {
+            p.nlt = match a.value(flag)?.to_ascii_lowercase().as_str() {
+                "binary-complement" | "complement" | "3" => {
+                    Some(engine::NonLinearity::BinaryComplement)
+                }
+                "none" | "0" => None,
+                other => return usage(format!("{flag}: `{other}` is not binary-complement")),
+            }
+        }
+        "--bypass-extension" => p.bypass_extension = a.parse(flag)?,
         "--icc" => p.jp2_boxes.icc_profile = Some(read_file(&a.path(flag)?)?),
         "--capture-dpi" => p.jp2_boxes.capture_resolution = Some(dpi(flag, &a.value(flag)?)?),
         "--display-dpi" => p.jp2_boxes.display_resolution = Some(dpi(flag, &a.value(flag)?)?),
