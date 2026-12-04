@@ -56,8 +56,10 @@ unless Annex O's examples settle them.
         Table A.46's count.
       - An input at Dmax (no D_(k+1) above it) takes the last value. Results are rounded to
         the nearest, ties to even, and clamped to BDnlt's range (no rounding is stated).
-      - NLT in tile-part headers (A.3.10 allows them) stays refused: the transform is
-        applied to whole planes after the tiles.
+      - NLT in tile-part headers (A.3.10) is read from a tile's first tile-part only (a
+        later one is corrupt, as for the other Part 2 segments), with A.3.10's precedence:
+        tile per component, tile all, main per component, main all. A tile's NLT that would
+        give another depth or sign than the main header's is refused: a plane has one.
 - [x] ✗ Quantization style numbers (Table A.12): variable deadzone is 3 to 5 and trellis-coded
       9 and 10; 6 to 8 are reserved, not Part 2 styles. **Fixed:** 6 to 8 are now refused as
       corrupt, the others still as unsupported.

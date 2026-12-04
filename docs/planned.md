@@ -49,8 +49,6 @@ can be implemented from it.
 - **A tile whose MCO turns the component transform on or off** against the main header's.
 - **The QPD and QPC marker segments** (precinct-dependent quantization). (Variable scalar
   and trellis-coded quantization, styles 3 to 5, 9 and 10, are now read.)
-- **NLT in tile-part headers.** The gamma, table and binary-complement types are read from
-  the main header; a tile's own NLT is refused.
 - **ROI shapes (rectangles and ellipses, Annex L).**
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
   4, with an extra SPcod/SPcoc field; Annex I), refused today when set.

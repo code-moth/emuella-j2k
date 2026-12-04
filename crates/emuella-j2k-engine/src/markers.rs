@@ -497,6 +497,9 @@ pub(crate) struct TileParams {
     /// Each component's visual masking for the tile: its first tile-part's VMS, else the main
     /// header's.
     pub vms: Vec<Option<Vms>>,
+    /// Each component's NLT for the tile where its first tile-part header has NLT segments
+    /// (over the main header's); `None` where it has none.
+    pub nlt: Option<Vec<Nlt>>,
 }
 
 fn be16(b: &[u8], at: usize) -> Result<u16> {
@@ -938,6 +941,16 @@ fn parse_nlt(seg: &[u8]) -> Result<(u16, u8, Nlt)> {
 /// (CBD's, where there is one, else SIZ's), which the two styles read keep. K.2.3 requires
 /// it, so a file that states another is corrupt.
 fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<Nlt>> {
+    resolve_nlt_over(segs, components, &vec![Nlt::None; components.len()])
+}
+
+/// As [`resolve_nlt`], over `base` where no segment names a component (a tile's segments over
+/// the main header's; A.3.10: tile per component, tile all, main per component, main all).
+fn resolve_nlt_over(
+    segs: &[(u16, u8, Nlt)],
+    components: &[Component],
+    base: &[Nlt],
+) -> Result<Vec<Nlt>> {
     let mut out: Vec<Option<(u8, &Nlt)>> = vec![None; components.len()];
     let mut all = None;
     for (c, bd, kind) in segs {
@@ -957,9 +970,10 @@ fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<
     components
         .iter()
         .zip(out)
-        .map(|(comp, own)| {
+        .zip(base)
+        .map(|((comp, own), base)| {
             let Some((bd, kind)) = own.or(all) else {
-                return Ok(Nlt::None);
+                return Ok(base.clone());
             };
             // Types 0 and 3 keep the depth and sign (K.1.3, K.2.3); gamma and table types
             // give BDnlt's.
@@ -1808,6 +1822,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     let (mut mct_parts, mut mcc_parts, mut tile_mco) = (Vec::new(), Vec::new(), None);
     let mut tile_dco: Option<Vec<f64>> = None;
     let mut tile_vms: Vec<(u16, Vms)> = Vec::new();
+    let mut tile_nlt: Vec<(u16, u8, Nlt)> = Vec::new();
     for (index, place) in cs.tile_parts.iter().enumerate() {
         if place.tile != tile {
             continue;
@@ -1885,7 +1900,8 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 PPT => ppt.push((byte(seg, 0)?, seg[1..].to_vec())),
                 // RLT, like PLT, only locates packets; the engine walks the headers instead.
                 PLT | RLT | COM => {}
-                NLT => return unsupported("Part 2's NLT in a tile-part header"),
+                NLT if !first => return corrupt("an NLT in a tile's later tile-part"),
+                NLT => tile_nlt.push(parse_nlt(seg)?),
                 _ => return refuse_marker(marker, "a tile-part header"),
             }
             at += 2 + len;
@@ -2000,5 +2016,14 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         part2_mct,
         dco,
         vms: resolve_vms(&tile_vms, &main.vms, "a tile-part header")?,
+        nlt: if tile_nlt.is_empty() {
+            None
+        } else {
+            Some(resolve_nlt_over(
+                &tile_nlt,
+                &cs.header.components,
+                &main.nlt,
+            )?)
+        },
     })
 }

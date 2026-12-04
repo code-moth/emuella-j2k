@@ -1419,7 +1419,8 @@ fn part2_features_it_does_not_read_are_refused() {
         }
         assert_eq!(decode_cs(&b).unwrap(), decode_cs(&cs).unwrap());
     }
-    // An NLT in a tile-part header.
+    // An NLT in a tile-part header is read (tests/nlt_tiles.rs): the binary complement leaves
+    // an unsigned component be.
     let mut b = cs[..sot + 12].to_vec();
     b.extend_from_slice(&[0xff, 0x76, 0, 6, 0, 0, 7, 3]);
     b.extend_from_slice(&cs[sot + 12..]);
@@ -1427,7 +1428,7 @@ fn part2_features_it_does_not_read_are_refused() {
     if psot != 0 {
         b[sot + 6..sot + 10].copy_from_slice(&(psot + 8).to_be_bytes());
     }
-    unsupported(&b, "tile-part header");
+    assert_eq!(decode_cs(&b).unwrap(), decode_cs(&cs).unwrap());
 }
 
 /// Part 2's block coder extension (T.801 (06/2021) Annex P): bypass's raw passes from the

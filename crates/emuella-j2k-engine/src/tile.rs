@@ -1047,6 +1047,9 @@ fn apply_vms(plane: &mut [f32], w: usize, res: &[Res], v: &markers::Vms, precisi
 /// A tile's decoded components, those not wanted `None`.
 type DecodedTile = Vec<Option<(TileComp, Samples)>>;
 
+/// A decoded tile with the DC offsets and NLTs its header puts in force, where it has them.
+type TileOut = (DecodedTile, Option<Vec<f64>>, Option<Vec<markers::Nlt>>);
+
 /// A tile-component's samples at the resolution asked.
 pub(crate) enum Samples {
     Int(Vec<i32>),
@@ -1064,11 +1067,12 @@ fn decode_tile(
     threads: usize,
     max_samples: Option<u64>,
     stop: &Stop<'_>,
-) -> Result<(DecodedTile, Option<Vec<f64>>)> {
+) -> Result<TileOut> {
     if !cs.tile_parts.iter().any(|p| p.tile == t) {
         // A tile the codestream leaves out: its samples stay zero, as OpenJPEG leaves them.
         return Ok((
             (0..cs.header.components.len()).map(|_| None).collect(),
+            None,
             None,
         ));
     }
@@ -1320,7 +1324,7 @@ fn decode_tile(
             }
         }
     }
-    Ok((out, dco))
+    Ok((out, dco, params.nlt))
 }
 
 /// One intermediate component of Part 2's multiple component transform: its samples, or
@@ -1747,7 +1751,7 @@ pub(crate) fn decode(
         for p in p0..=p1 {
             stop.check()?;
             let t = q * h.tiles_across + p;
-            let (comps, dco) = decode_tile(
+            let (comps, dco, tile_nlt) = decode_tile(
                 cs,
                 t,
                 &wanted,
@@ -1881,6 +1885,27 @@ pub(crate) fn decode(
                         }
                     }
                 }
+                // Part 2's NLT, last of all: the tile's own where its header has one (A.3.10).
+                let nlt = tile_nlt.as_ref().map_or(&cs.main.nlt[c], |t| &t[c]);
+                if nlt_depth(nlt, comp) != nlt_depth(&cs.main.nlt[c], comp) {
+                    return unsupported(
+                        "a tile's NLT giving samples of another depth or sign than the main \
+                         header's",
+                    );
+                }
+                if !matches!(nlt, markers::Nlt::None) {
+                    let n = (xe - xs) as usize;
+                    for y in ys..ye {
+                        let dst = (y - plane.y0) as usize * plane.width as usize
+                            + (xs - plane.x0) as usize;
+                        apply_nlt(
+                            nlt,
+                            comp.precision,
+                            comp.signed,
+                            &mut plane.data[dst..dst + n],
+                        );
+                    }
+                }
             }
         }
     }
@@ -1890,9 +1915,10 @@ pub(crate) fn decode(
             .data
             .resize(plane.width as usize * plane.height as usize, 0);
     }
-    // Part 2's non-linear point transform, last of all.
+    // The depth and sign Part 2's NLT gives (applied tile by tile above).
     for plane in &mut planes {
-        apply_nlt(&cs.main.nlt[plane.component], plane);
+        (plane.precision, plane.signed) =
+            nlt_depth(&cs.main.nlt[plane.component], h.components[plane.component]);
     }
     Ok(planes)
 }
@@ -1925,8 +1951,19 @@ impl Out<'_> {
     }
 }
 
-/// Part 2's non-linear point transform of one delivered plane (Annex K).
-fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
+/// The depth and sign of the samples an NLT gives a component (its own for types 0 and 3).
+fn nlt_depth(nlt: &markers::Nlt, comp: markers::Component) -> (u32, bool) {
+    match nlt {
+        markers::Nlt::Gamma { depth, signed, .. } | markers::Nlt::Lut { depth, signed, .. } => {
+            (*depth, *signed)
+        }
+        _ => (comp.precision, comp.signed),
+    }
+}
+
+/// Part 2's non-linear point transform (Annex K) of `data`, samples of a `precision`-bit
+/// component, signed or not.
+fn apply_nlt(nlt: &markers::Nlt, precision: u32, signed_in: bool, data: &mut [i32]) {
     // A b-bit component's largest value, which normalization takes to 1 (K.2.1: f_y and f_z
     // of K-3, read as 2^(b-1) - 1 for signed components; K-3 prints 2^b - 1 for both).
     let most = |bits: u32, signed: bool| {
@@ -1959,10 +1996,10 @@ fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
         } => {
             // K-4 (with Cor. 4's A_S = f_y / f_z^E · A), then K-5 on the samples, rounded to
             // the nearest and clamped to BDnlt's range.
-            let (fy, fz) = (most(plane.precision, plane.signed), most(depth, signed));
+            let (fy, fz) = (most(precision, signed_in), most(depth, signed));
             let (ts, ss, as_, bs) = (fy * t, fy / fz * s, fy / fz.powf(e) * a, fy * b);
             let (lo, hi) = bounds(depth, signed);
-            for v in &mut plane.data {
+            for v in data.iter_mut() {
                 let y = f64::from(*v);
                 let z = if y < -ts {
                     -((y.abs() + bs) / as_).powf(1.0 / e)
@@ -1973,8 +2010,6 @@ fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
                 };
                 *v = z.round_ties_even().clamp(lo, hi) as i32;
             }
-            plane.precision = depth;
-            plane.signed = signed;
         }
         markers::Nlt::Lut {
             dmin,
@@ -1985,9 +2020,9 @@ fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
         } => {
             // K-7 to K-9: the input normalized to 0..1 (signed ones shifted), clipped to Dmin
             // to Dmax, interpolated between the table's points, then scaled to BDnlt's range.
-            let by = plane.precision;
+            let by = precision;
             let span = ((1_u64 << by) - 1) as f64;
-            let shift = if plane.signed {
+            let shift = if signed_in {
                 (1_u64 << (by - 1)) as f64
             } else {
                 0.0
@@ -2001,7 +2036,7 @@ fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
             };
             let (lo, hi) = bounds(*depth, *signed);
             let last = values.len() - 1;
-            for v in &mut plane.data {
+            for v in data.iter_mut() {
                 let y = ((f64::from(*v) + shift) / span).clamp(*dmin, *dmax);
                 let at = (y - dmin) / delta;
                 let k = (at.floor() as usize).min(last);
@@ -2012,17 +2047,15 @@ fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
                 };
                 *v = (z * scale - offset).round_ties_even().clamp(lo, hi) as i32;
             }
-            plane.precision = *depth;
-            plane.signed = *signed;
         }
         markers::Nlt::BinaryComplement => {
             // Amendment 3's binary complement: each negative `z` of a `b`-bit signed
             // component becomes min(-2^(b-1) - z - 1, -1). It leaves unsigned components be.
-            if !plane.signed {
+            if !signed_in {
                 return;
             }
-            let low = -(1_i64 << (plane.precision - 1));
-            for v in &mut plane.data {
+            let low = -(1_i64 << (precision - 1));
+            for v in data.iter_mut() {
                 if *v < 0 {
                     *v = (low - i64::from(*v) - 1).min(-1) as i32;
                 }
