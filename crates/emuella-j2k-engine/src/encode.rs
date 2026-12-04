@@ -215,6 +215,13 @@ pub struct Jp2Boxes {
     /// An ICC profile (a restricted one, as JP2 allows), in place of the enumerated colour
     /// space.
     pub icc_profile: Option<Vec<u8>>,
+    /// The enumerated colour space the `colr` box names, in place of greyscale or sRGB by the
+    /// number of colours: 16 sRGB, 17 greyscale or 18 sYCC (the three JP2 defines), or 12
+    /// CMYK (from JPX's list, as OpenJPEG 2.5.3 and later write it). The colours must be the
+    /// space's: three, one, three or four, and with `channels` left at `Auto`, one more
+    /// component is taken for straight opacity. The samples are written as given: sYCC's are
+    /// Y, Cb and Cr. Not with `icc_profile`.
+    pub color_space: Option<u32>,
     /// The capture and the display resolution, in pixels per metre across then down.
     pub capture_resolution: Option<(f64, f64)>,
     pub display_resolution: Option<(f64, f64)>,
@@ -257,22 +264,39 @@ impl ChannelDefinitions {
     /// The (channel, type, association) entries written for `channels` channels, empty where
     /// no box is; as a JPX layer's [`crate::JpxLayerParams::channel_definitions`] takes them.
     pub fn definitions(&self, channels: usize) -> Result<Vec<(u16, u16, u16)>> {
-        self.resolve(channels)
+        self.resolve(channels, None)
+            .map(|(defs, _)| defs)
+            .map_err(Error::Request)
+    }
+
+    /// The entries written for `channels` channels of the enumerated colour space `space`:
+    /// with `Auto`, opacity only where one channel follows the space's colours (four for
+    /// CMYK, say), where the space is one a JP2 file may name; as
+    /// [`definitions`](Self::definitions) otherwise.
+    pub fn definitions_in(&self, channels: usize, space: u32) -> Result<Vec<(u16, u16, u16)>> {
+        self.resolve(channels, enumerated_colours(space))
             .map(|(defs, _)| defs)
             .map_err(Error::Request)
     }
 
     /// The definitions written for `n` channels, and how many colours they name; an error for
-    /// definitions that do not fit `n`.
+    /// definitions that do not fit `n`. Where the colour space is known to have `space`
+    /// colours, opacity follows that many; else one or three.
     pub(crate) fn resolve(
         &self,
         n: usize,
+        space: Option<usize>,
     ) -> std::result::Result<(Vec<Definition>, usize), String> {
+        let with_opacity = match space {
+            Some(k) => n == k + 1,
+            None => n == 2 || n == 4,
+        };
         let last = |kind: u16| -> std::result::Result<_, String> {
-            if n != 2 && n != 4 {
-                return Err(format!(
-                    "opacity as the last of {n} channels; it needs 2 or 4"
-                ));
+            if !with_opacity {
+                return Err(match space {
+                    Some(k) => format!("opacity as the last of {n} channels; it needs {}", k + 1),
+                    None => format!("opacity as the last of {n} channels; it needs 2 or 4"),
+                });
             }
             let colours = n as u16 - 1;
             let defs = (0..n as u16)
@@ -287,7 +311,7 @@ impl ChannelDefinitions {
             Ok((defs, n - 1))
         };
         match self {
-            Self::Auto if n == 2 || n == 4 => last(1),
+            Self::Auto if with_opacity => last(1),
             Self::Auto | Self::None => Ok((Vec::new(), n)),
             Self::Opacity => last(1),
             Self::PremultipliedOpacity => last(2),
@@ -314,11 +338,14 @@ impl ChannelDefinitions {
                         .iter()
                         .enumerate()
                         .any(|(i, &a)| usize::from(a) != i + 1)
-                    || (count != 1 && count != 3)
+                    || space.map_or(count != 1 && count != 3, |k| count != k)
                 {
-                    return Err(
-                        "colour channels that are not one or three colours, each once".into(),
-                    );
+                    return Err(match space {
+                        Some(k) => format!("colour channels that are not {k} colours, each once"),
+                        None => {
+                            "colour channels that are not one or three colours, each once".into()
+                        }
+                    });
                 }
                 for &(c, t, a) in defs {
                     let fits = match t {
@@ -1063,8 +1090,33 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     if boxes.icc_profile.as_ref().is_some_and(|p| p.len() < 128) {
         return request("an ICC profile shorter than its own header");
     }
-    if let Err(e) = boxes.channels.resolve(n) {
-        return request(e);
+    let space_colours = match boxes.color_space {
+        None => None,
+        Some(_) if boxes.icc_profile.is_some() => {
+            return request("an enumerated colour space and an ICC profile both");
+        }
+        Some(space) => match enumerated_colours(space) {
+            Some(k) => Some(k),
+            None => {
+                return request(format!(
+                    "enumerated colour space {space}; a JP2 or JPH file takes 16 (sRGB), 17 \
+                     (greyscale), 18 (sYCC) or 12 (CMYK)"
+                ));
+            }
+        },
+    };
+    match boxes.channels.resolve(n, space_colours) {
+        Err(e) => return request(e),
+        Ok((_, colours)) => {
+            if let Some(k) = space_colours
+                && colours != k
+            {
+                return request(format!(
+                    "{colours} colour channels for {}, which has {k}",
+                    crate::color_space_name(boxes.color_space.unwrap_or(0)).unwrap_or("?")
+                ));
+            }
+        }
     }
     let mut comps = Vec::with_capacity(n);
     for (c, e) in components.iter().enumerate() {
@@ -2564,7 +2616,8 @@ fn jp2_file(codestream: &[u8], comps: &[Component], params: &EncodeParams) -> Ve
         ));
     }
     let boxes = &params.jp2_boxes;
-    let (defs, colours) = boxes.channels.resolve(n).expect("checked");
+    let space_colours = boxes.color_space.and_then(enumerated_colours);
+    let (defs, colours) = boxes.channels.resolve(n, space_colours).expect("checked");
     let colr = match &boxes.icc_profile {
         // Method 2, a restricted ICC profile; no precedence or approximation.
         Some(profile) => {
@@ -2573,7 +2626,9 @@ fn jp2_file(codestream: &[u8], comps: &[Component], params: &EncodeParams) -> Ve
             colr
         }
         None => {
-            let space: u32 = if colours >= 3 { 16 } else { 17 };
+            let space = boxes
+                .color_space
+                .unwrap_or(if colours >= 3 { 16 } else { 17 });
             let mut colr = vec![1, 0, 0];
             colr.extend_from_slice(&space.to_be_bytes());
             colr
@@ -2620,6 +2675,17 @@ fn jp2_file(codestream: &[u8], comps: &[Component], params: &EncodeParams) -> Ve
     }
     out.extend(boxed(b"jp2c", codestream));
     out
+}
+
+/// The colours of an enumerated colour space a JP2 or JPH file may name: JP2's three (I.5.3.3)
+/// and CMYK.
+fn enumerated_colours(space: u32) -> Option<usize> {
+    match space {
+        16 | 18 => Some(3),
+        17 => Some(1),
+        12 => Some(4),
+        _ => None,
+    }
 }
 
 /// A resolution as a res box states it, numerator, denominator and exponent: below 65,536 as

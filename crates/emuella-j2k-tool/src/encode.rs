@@ -96,6 +96,11 @@ JP2 and JPH boxes:
       --display-dpi <x[,y]>  The display resolution, in pixels per inch
       --xml <file>           An XML box holding the file (may repeat)
       --uuid <hex>:<file>    A UUID box: 32 hex digits, then the file it holds (may repeat)
+      --color-space <name>   The enumerated colour space named (JP2, JPH and JPX): srgb,
+                             grey, sycc or cmyk, or for JPX any number (default: sRGB for
+                             three colours or more, else grey). The samples are written as
+                             they are: sycc takes Y, Cb and Cr; with --alpha auto, one
+                             component past the space's colours is straight alpha
       --alpha <kind>         What the last component is (JP2, JPH and JPX): auto (the
                              default: straight alpha of gray+alpha or RGBA, as PAM and PNG
                              give them), straight, premultiplied, or none (all colour)
@@ -232,6 +237,20 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
                 .ok_or_else(|| Error::Usage(format!("{flag}: expected <hex>:<file>")))?;
             let id = uuid(flag, hex)?;
             p.jp2_boxes.uuid.push((id, read_file(Path::new(file))?));
+        }
+        "--color-space" | "--colour-space" => {
+            let v = a.value(flag)?;
+            p.jp2_boxes.color_space = Some(match v.to_ascii_lowercase().as_str() {
+                "srgb" | "rgb" => 16,
+                "grey" | "gray" | "greyscale" | "grayscale" => 17,
+                "sycc" | "ycc" | "ycbcr" => 18,
+                "cmyk" => 12,
+                other => other.parse().map_err(|_| {
+                    Error::Usage(format!(
+                        "{flag}: `{v}` is not srgb, grey, sycc, cmyk or a number"
+                    ))
+                })?,
+            });
         }
         "--alpha" => {
             p.jp2_boxes.channels = match a.value(flag)?.to_ascii_lowercase().as_str() {
@@ -437,17 +456,24 @@ pub fn run(items: Vec<String>) -> Res<()> {
     let (mut params, sampling) = params_for(&c, &channels)?;
     // A JPX file's channel definitions are its compositing layer's, not the codestream's.
     let layer_channels = std::mem::take(&mut params.jp2_boxes.channels);
-    if out != Out::Jpx {
+    let layer_space = params.jp2_boxes.color_space;
+    if out == Out::Jpx {
+        params.jp2_boxes.color_space = None;
+    } else {
         params.jp2_boxes.channels = layer_channels.clone();
     }
     let coded = encode_channels(&channels, &params, &sampling)?;
     let bytes = match out {
         Out::Jpx => {
             let layer = engine::JpxLayerParams {
-                channel_definitions: layer_channels.definitions(channels.len())?,
+                channel_definitions: match layer_space {
+                    Some(space) => layer_channels.definitions_in(channels.len(), space)?,
+                    None => layer_channels.definitions(channels.len())?,
+                },
                 ..Default::default()
             };
             let jpx = JpxParams {
+                color_spaces: layer_space.into_iter().collect(),
                 layers: vec![layer],
                 ..Default::default()
             };

@@ -92,6 +92,9 @@ j2k.encode(rgb, format="jp2", tiles=(512, 512), progression="RPCL", tlm=True)
 j2k.encode(rgba, format="jp2", alpha="premultiplied")
 j2k.encode(depth16, precision=12)                         # uint16 holding 12-bit data
 j2k.encode([y, cb, cr], subsampling=[(1, 1), (2, 2), (2, 2)], mct=False)  # 4:2:0
+j2k.encode([y, cb, cr], subsampling=[(1, 1), (2, 2), (2, 2)], format="jp2",
+           color_space="sycc")                    # a JP2 file labelled sYCC
+j2k.encode(cmyk, format="jp2", color_space="cmyk")  # four colours, labelled CMYK
 j2k.encode(rgb, origin=(16, 16), tiles=(256, 256), tile_origin=(0, 0))
 j2k.encode(rgb, precincts=(128, 128))                     # or a list, lowest resolution first
 j2k.encode(rgb, format="jp2", icc_profile=icc, xml="<meta/>", xmp=xmp_packet,

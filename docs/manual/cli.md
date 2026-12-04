@@ -230,6 +230,7 @@ previews. A 5-3 file cut short of `inf` is lossy.
 | Option | Effect |
 |---|---|
 | `--icc <file>` | an ICC profile instead of an enumerated colour space |
+| `--color-space <srgb\|grey\|sycc\|cmyk>` | the enumerated colour space named (JPX: any number); the samples are written as they are |
 | `--capture-dpi <x[,y]>`, `--display-dpi <x[,y]>` | resolution boxes, pixels per inch |
 | `--xml <file>` | an XML box (repeatable) |
 | `--uuid <32 hex>:<file>` | a UUID box (repeatable) |

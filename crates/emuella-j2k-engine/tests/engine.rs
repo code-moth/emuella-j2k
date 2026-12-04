@@ -1839,6 +1839,119 @@ fn jp2_boxes_are_written() {
     }
 }
 
+/// Enumerated colour spaces: the `colr` box names the one asked, opacity follows the space's
+/// colours, the samples are unchanged; spaces a JP2 file cannot name, colour counts that do
+/// not fit and a space with an ICC profile are refused.
+#[test]
+fn jp2_colour_spaces_are_named() {
+    use emuella_j2k_engine::{ChannelDefinitions, EncodeParams, Jp2Boxes, codestream_of};
+    let file = |comps: u32, ht: bool, space: Option<u32>, channels: ChannelDefinitions| {
+        let p = EncodeParams {
+            width: 41,
+            height: 29,
+            jp2: true,
+            ht,
+            mct: false,
+            jp2_boxes: Jp2Boxes {
+                color_space: space,
+                channels,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        (comps, p)
+    };
+    let cases = [
+        // (components, space, the space named, the channel definitions written)
+        (4, Some(12), 12, vec![]),
+        (
+            5,
+            Some(12),
+            12,
+            vec![(0, 0, 1), (1, 0, 2), (2, 0, 3), (3, 0, 4), (4, 1, 0)],
+        ),
+        (3, Some(18), 18, vec![]),
+        (
+            4,
+            Some(18),
+            18,
+            vec![(0, 0, 1), (1, 0, 2), (2, 0, 3), (3, 1, 0)],
+        ),
+        (1, Some(17), 17, vec![]),
+        (2, Some(17), 17, vec![(0, 0, 1), (1, 1, 0)]),
+        (3, Some(16), 16, vec![]),
+        // Without a space, as before: RGBA's alpha, sRGB.
+        (
+            4,
+            None,
+            16,
+            vec![(0, 0, 1), (1, 0, 2), (2, 0, 3), (3, 1, 0)],
+        ),
+    ];
+    for ht in [false, true] {
+        for (comps, space, named, defs) in &cases {
+            let (n, p) = file(*comps, ht, *space, ChannelDefinitions::Auto);
+            let (bytes, max, _) = round_trip(n, 8, false, &p);
+            assert_eq!(max, 0);
+            let (_, info) = codestream_of(&bytes).unwrap();
+            let info = info.unwrap();
+            assert_eq!(info.color_space, Some(*named), "{comps} {space:?}");
+            assert_eq!(&info.channel_definitions, defs, "{comps} {space:?}");
+        }
+    }
+    // CMYK with premultiplied alpha, named.
+    let (n, p) = file(5, false, Some(12), ChannelDefinitions::PremultipliedOpacity);
+    let (bytes, _, _) = round_trip(n, 8, false, &p);
+    let info = codestream_of(&bytes).unwrap().1.unwrap();
+    assert_eq!(info.channel_definitions[4], (4, 2, 0));
+    let mut profile = vec![0_u8; 200];
+    profile[..4].copy_from_slice(&200_u32.to_be_bytes());
+    profile[36..40].copy_from_slice(b"acsp");
+    for (comps, space, channels, icc) in [
+        (3, 12, ChannelDefinitions::Auto, false),    // CMYK of three
+        (4, 16, ChannelDefinitions::None, false),    // sRGB of four colours
+        (3, 17, ChannelDefinitions::Auto, false),    // grey of three
+        (4, 12, ChannelDefinitions::Opacity, false), // CMY and alpha named CMYK
+        (3, 14, ChannelDefinitions::Auto, false),    // CIELab: not for JP2
+        (3, 16, ChannelDefinitions::Auto, true),     // with an ICC profile
+    ] {
+        let (n, mut p) = file(comps, false, Some(space), channels);
+        if icc {
+            p.jp2_boxes.icc_profile = Some(profile.clone());
+        }
+        let planes: Vec<Vec<i32>> = (0..n).map(|c| pattern(41, 29, c, 8)).collect();
+        let input: Vec<_> = planes
+            .iter()
+            .map(|s| emuella_j2k_engine::EncodeComponent {
+                samples: s,
+                precision: 8,
+                signed: false,
+                dx: 1,
+                dy: 1,
+            })
+            .collect();
+        assert!(
+            emuella_j2k_engine::encode(&input, &p).is_err(),
+            "{comps} components named {space}"
+        );
+    }
+    // Only in a file.
+    let (n, mut p) = file(3, false, Some(18), ChannelDefinitions::Auto);
+    p.jp2 = false;
+    let planes: Vec<Vec<i32>> = (0..n).map(|c| pattern(41, 29, c, 8)).collect();
+    let input: Vec<_> = planes
+        .iter()
+        .map(|s| emuella_j2k_engine::EncodeComponent {
+            samples: s,
+            precision: 8,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        })
+        .collect();
+    assert!(emuella_j2k_engine::encode(&input, &p).is_err());
+}
+
 /// Irreversible tiles whose origin is no multiple of 2^levels leave a line of one sample at
 /// an odd place somewhere: a high-pass coefficient twice the sample, as the decoders read it.
 /// Every such tile comes back as finely as the step allows, in every irreversible path.

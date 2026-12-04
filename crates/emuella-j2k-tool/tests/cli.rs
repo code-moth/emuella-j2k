@@ -233,6 +233,55 @@ fn alpha_is_defined_as_asked() {
 }
 
 #[test]
+fn colour_spaces_are_named_as_asked() {
+    use emuella_j2k_engine::codestream_of;
+    let dir = folder("colour-space");
+    let four = write(
+        &dir.join("cmyk.pam"),
+        &pam(7, 5, 4, 255, "CMYK", &samples(7, 5, 4, 255, 4)),
+    );
+    let three = write(
+        &dir.join("ycc.ppm"),
+        &pnm("P6", 7, 5, 255, &samples(7, 5, 3, 255, 5)),
+    );
+    for ext in ["jp2", "jph", "jpx"] {
+        let coded = dir.join(format!("a.{ext}"));
+        for (input, name, space) in [
+            (&four, "cmyk", 12),
+            (&three, "sycc", 18),
+            (&three, "16", 16),
+        ] {
+            ok(&[
+                &"encode",
+                input,
+                &"-o",
+                &coded,
+                &"--color-space",
+                &name,
+                &"-q",
+            ]);
+            let info = codestream_of(&read(&coded)).unwrap().1.unwrap();
+            assert_eq!(info.color_space, Some(space), "{ext} {name}");
+            assert!(info.channel_definitions.is_empty(), "{ext} {name}");
+            let back = dir.join("back.pam");
+            ok(&[&"decode", &coded, &"-o", &back, &"--raw-components", &"-q"]);
+        }
+    }
+    // CMYK of three components, and an unknown name.
+    for (input, name) in [(&three, "cmyk"), (&three, "lab-ish")] {
+        let out = run(&[
+            &"encode",
+            input,
+            &"-o",
+            &dir.join("a.jp2"),
+            &"--color-space",
+            &name,
+        ]);
+        assert_ne!(out.status.code(), Some(0), "{name}");
+    }
+}
+
+#[test]
 fn pgx_components_keep_sign_and_subsampling() {
     let dir = folder("pgx");
     let (w, h) = (24, 18);

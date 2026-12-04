@@ -79,7 +79,10 @@ bits and the bits the samples need for 32; `precision=` states fewer.
   last repeated for the rest); powers of two (Pillow's `precinct_size`, though OpenJPEG halves
   one size for each lower resolution where this repeats it).
 - `format`: `"j2k"` a bare codestream (HTJ2K too when `ht`), `"jp2"`, `"jph"`, or `"jpx"`.
-  JP2 and JPH files are grey or sRGB by the component count, or `icc_profile`'s.
+  JP2 and JPH files are grey or sRGB by the component count, or `icc_profile`'s, or
+  `color_space`'s: `"srgb"`, `"grey"`, `"sycc"` or `"cmyk"` (or the number; any number for
+  JPX), as Pillow labels its YCbCr and CMYK images. The samples are written as given; `"sycc"`
+  takes Y, Cb and Cr and turns `mct` off by default.
 - For JP2 and JPH files: `icc_profile` (bytes, a restricted profile, in place of the enumerated
   colour space), `xml` (a str or a list of them, one box each), `xmp` (bytes or str, in the XMP
   `uuid` box), `capture_resolution` and `display_resolution` (`(across, down)` in pixels per

@@ -144,6 +144,7 @@ def encode(
     xmp: bytes | str | None = None,
     capture_resolution: tuple[float, float] | None = None,
     display_resolution: tuple[float, float] | None = None,
+    color_space: int | Literal["srgb", "grey", "gray", "sycc", "cmyk"] | None = None,
 ) -> bytes:
     """Encode an image.
 
@@ -169,6 +170,12 @@ def encode(
     ``icc_profile`` (in place of the enumerated colour space), ``xml`` boxes, an ``xmp``
     packet and ``capture_resolution`` and ``display_resolution`` ``(across, down)`` in
     pixels per metre.
+
+    ``color_space`` names the file's enumerated colour space in place of grey or sRGB by the
+    number of colours: 'srgb' (16), 'grey' (17), 'sycc' (18) or 'cmyk' (12), as Pillow labels
+    its YCbCr and CMYK modes; a 'jpx' file takes any number. The samples are written as
+    given ('sycc' takes Y, Cb and Cr, and ``mct`` then defaults to off), and the default
+    ``alpha`` takes one component past the space's colours for alpha.
     """
 
 class Mj2FrameInfo(TypedDict):

@@ -624,3 +624,53 @@ def test_to_srgb_through_an_srgb_icc_profile_is_identity():
     data = j2k.encode(a, format="jp2", icc_profile=profile)
     assert j2k.info(data)["jp2"]["icc_profile"] == profile
     np.testing.assert_array_equal(j2k.decode(data, to_srgb=True), a)
+
+
+def _openjpeg_at_least(*version):
+    found = features.version("jpg_2000") or "0"
+    return tuple(int(p) for p in found.split(".")[:3]) >= version
+
+
+@needs_openjpeg
+@pytest.mark.parametrize("mode,space", [("YCbCr", "sycc"), ("CMYK", "cmyk")])
+def test_colour_spaces_as_pillow_labels_them(mode, space):
+    if mode == "CMYK" and not _openjpeg_at_least(2, 5, 3):
+        pytest.skip("OpenJPEG before 2.5.3 does not write CMYK")
+    a = smooth(30, 40, 4 if mode == "CMYK" else 3)
+    ours = j2k.encode(a, format="jp2", color_space=space)
+    buf = io.BytesIO()
+    Image.fromarray(a, mode).save(buf, "JPEG2000", no_jp2=False)
+    theirs = buf.getvalue()
+    mine, pillows = j2k.info(ours)["jp2"], j2k.info(theirs)["jp2"]
+    for key in ("color_space", "channel_definitions", "header_boxes"):
+        assert mine[key] == pillows[key], key
+    np.testing.assert_array_equal(j2k.decode(ours), a)
+    with Image.open(io.BytesIO(ours)) as im, Image.open(io.BytesIO(theirs)) as their_im:
+        # Pillow keeps CMYK and shows sYCC as RGB, ours as its own.
+        np.testing.assert_array_equal(np.asarray(im), np.asarray(their_im))
+        if mode == "CMYK":
+            assert im.mode == "CMYK"
+            np.testing.assert_array_equal(np.asarray(im), a)
+
+
+def test_colour_space_choices():
+    a = smooth(12, 10, 4)
+    cmyk = j2k.info(j2k.encode(a, format="jp2", color_space=12))["jp2"]
+    assert cmyk["color_space_name"] == "CMYK"
+    rgba = j2k.info(j2k.encode(a, format="jp2"))["jp2"]
+    assert rgba["color_space_name"] == "sRGB" and len(rgba["channel_definitions"]) == 4
+    # CMYK and alpha, and a JPX layer named CMYK.
+    five = smooth(12, 10, 5)
+    info = j2k.info(j2k.encode(five, format="jp2", color_space="cmyk"))["jp2"]
+    assert len(info["channel_definitions"]) == 5
+    jpx = j2k.encode(a, format="jpx", color_space="cmyk")
+    np.testing.assert_array_equal(j2k.decode(jpx), a)
+    for bad in [
+        dict(format="j2k", color_space="cmyk"),
+        dict(format="jp2", color_space="lab"),
+        dict(format="jp2", color_space=14),
+    ]:
+        with pytest.raises((ValueError, j2k.RequestError)):
+            j2k.encode(a, **bad)
+    with pytest.raises(j2k.RequestError):
+        j2k.encode(smooth(12, 10, 3), format="jp2", color_space="cmyk")
