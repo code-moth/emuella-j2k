@@ -38,7 +38,8 @@ enumerated spaces.
 into frames; `jpx_render` (or `JpxScene::render`) renders frame *n*:
 
 1. each layer's codestreams decoded and registered (`creg`);
-2. brought to sRGB (from sRGB, greyscale or sYCC; other colour through a `ColourConvert` hook);
+2. brought to sRGB (from sRGB, greyscale or sYCC, named by enumerated space or by H.273 code
+   points in a `colr` method 5 box; other colour through a `ColourConvert` hook);
 3. cropped, scaled (nearest or bilinear) and placed;
 4. composited over the transparent render area with straight, premultiplied or chroma-key
    opacity (`opct`), persisting layers kept for later frames.
@@ -58,6 +59,24 @@ can make the renderer do.
 `jpx_file(&codestreams, &JpxParams)` writes one compositing layer per codestream, contiguous or
 in fragments (`fragment_size`), each with its own image header and enumerated colour space where
 they differ from the first's, and a reader requirements box naming the features used.
+
+### Pixel formats and parameterized colour
+
+A pixel format box (`pxfm`, T.801 M.11.7.8) says how a channel's decoded integers are read:
+as fixed point numbers (`PixelFormat::Fixed`), as ISO/IEC/IEEE 60559 floats with a sign bit, the
+channel's remaining bits split into exponent and mantissa (`Float`, half floats being 16-bit
+channels with 10 mantissa bits), or as RGBE-style mantissa and exponent channels paired through
+`cdef` (`Mantissa`, `Exponent`; `mantissa_exponent` joins them). `JpxLayer::pixel_formats`
+gives a layer's, and `PixelFormat::value` turns a decoded sample into its number. Floats code
+best as signed integers with NLT type 3 (`NonLinearity::BinaryComplement`), which makes their
+sign and magnitude two's complement. The renderer draws only integer channels and refuses
+others by name. `JpxLayerParams::pixel_formats` writes the box, with features 80 to 82.
+
+`colr` method 5 names a colour space by Rec. ITU-T H.273 code points (`ColourParams`). The
+renderer takes BT.709 primaries with the sRGB transfer at full range as sRGB, with the
+identity matrix, or sYCC, with BT.601's; others come back as `LayerColour::Parameterized` for a
+colour hook. `JpxLayerParams::colour_params` writes one in the layer's colour group, ahead of its
+enumerated space. Both are in the Rust API only.
 `JpxParams::layers` builds layers of several registered codestreams with opacity and channel
 definitions; `JpxParams::composition` adds a render area, repeat count (GREPT) and instruction sets
 (offsets, sizes, crops, lives, persistence, reuse).

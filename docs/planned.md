@@ -58,10 +58,10 @@ can be implemented from it.
 
 ## JPX file format (Annex M)
 
-- **Boxes not read yet:** pixel format (`pxfm`, for floating point and fixed point
-  samples, with NLT type 3), compositing layer extensions (`jclx`, `jlxi`), multiple
-  codestream boxes (`j2cx`, `j2ci`), instruction rotation (ROT), and `colr` method 5
-  (H.273 parameters).
+- **Boxes not read yet:** compositing layer extensions (`jclx`, `jlxi`), multiple
+  codestream boxes (`j2cx`, `j2ci`) and instruction rotation (ROT).
+- **Rendering non-integer pixel formats.** `pxfm` is read and written, but the renderer
+  draws only integer channels.
 
 ## Speed
 

@@ -8,6 +8,13 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- JPX pixel formats (`pxfm`, T.801 M.11.7.8), read and written: fixed point, IEEE floating
+  point and RGBE-style mantissa/exponent channels. `JpxLayer::pixel_formats`,
+  `PixelFormat::value` and `mantissa_exponent` read samples; `JpxLayerParams::pixel_formats`
+  writes the box with reader requirements 80–82. The renderer refuses non-integer channels.
+- JPX `colr` method 5 (H.273 code points, M.11.7.3.4), read and written: `ColourParams`,
+  `LayerColour::Parameterized`, `JpxLayerParams::colour_params`. sRGB and sYCC code points
+  render as those spaces. `jpx info` shows both. Rust API only.
 - Part 2's block coder extensions (T.801 (06/2021) Annex P, from Amendment 4), decoded and
   encoded: with bypass, SXcod 1 to 3 starts the raw passes at the 2nd, 3rd or 4th
   significant bit-plane instead of the 5th. `EncodeParams::bypass_extension` in the Rust

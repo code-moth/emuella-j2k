@@ -325,7 +325,34 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
                 engine::color_space_name(s).unwrap_or("unknown").to_string()
             }
             engine::LayerColour::Icc => "ICC".into(),
+            engine::LayerColour::Parameterized(p) => format!(
+                "H.273 primaries {}, transfer {}, matrix {}{}",
+                p.primaries,
+                p.transfer,
+                p.matrix,
+                if p.full_range { ", full range" } else { "" }
+            ),
             engine::LayerColour::Unknown => "-".into(),
+        };
+        let formats: Vec<String> = l
+            .pixel_formats
+            .iter()
+            .filter_map(|(c, f)| match f {
+                engine::PixelFormat::Fixed { fraction_bits } => Some(format!(
+                    "channel {c} fixed point ({fraction_bits} fractional bits)"
+                )),
+                engine::PixelFormat::Float { mantissa_bits } => Some(format!(
+                    "channel {c} floating point ({mantissa_bits} mantissa bits)"
+                )),
+                engine::PixelFormat::Mantissa => Some(format!("channel {c} mantissa")),
+                engine::PixelFormat::Exponent => Some(format!("channel {c} exponent")),
+                engine::PixelFormat::Integer => None,
+            })
+            .collect();
+        let formats = if formats.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", formats.join(", "))
         };
         let opacity = match &l.opacity {
             None if l.channel_definitions.iter().any(|d| matches!(d.1, 1 | 2)) => {
@@ -342,7 +369,7 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
             out,
             &format!("  {i}"),
             format!(
-                "{size}, codestreams {}{grid}, {colour}{opacity}",
+                "{size}, codestreams {}{grid}, {colour}{opacity}{formats}",
                 streams.join(", ")
             ),
         );

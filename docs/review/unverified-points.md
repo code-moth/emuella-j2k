@@ -182,10 +182,21 @@ Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and 
 - [x] Choices: the render area's background is application defined (M.5, M.11.10), so
       transparent black stands; resampling for registration and scaling is not specified
       (nearest stands). Instructions without LIFE persist (PERSIST's default is true).
-- [ ] Not read yet: `pxfm` pixel format (M.11.7.8: integer, fixed point, IEEE float, RGBE
-      mantissa/exponent; floats pair with NLT type 3), `jclx`/`jlxi` compositing layer
-      extensions and `j2cx`/`j2ci` multiple codestream boxes (Amd. 3), `colr` METH 5
-      (H.273 parameters, new in 2021).
+- [x] ✓ `pxfm` (M.11.7.8, Figure M.23bis, Table M.35bis): N, then (Cnᵢ, Fᵢ) 16 bits each.
+      **Done, read and written:** integer 0x0000, mantissa 0x1000 (V = m·2^(e−136)),
+      exponent 0x2000, fixed 0x3fff-masked (f fractional bits), float 0x4000-masked (m
+      mantissa bits; e = channel bits − 1 − m, bias 2^(e−1) − 1, IEEE 60559 subnormals,
+      infinities, NaN); other codes refused as unsupported. In the JP2 header or a layer
+      header, the layer's taking precedence. Features 80–82 (Table M.15). Half floats with
+      NLT type 3 round-trip exactly. Choices: the renderer refuses non-integer channels
+      rather than map them to MAXᵢ = 1.0 (Table M.24bis); the count N is not checked
+      against the layer's channels on reading. No independent file was available.
+- [x] ✓ `colr` METH 5 (M.11.7.3.4, Table M.28bis): COLPRIMS, TRANSFC, MATCOEFFS 16 bits each,
+      then VIDFRNG in the top bit of a last byte. **Done, read and written.** The text gives
+      no rreq feature for it. H.273's (1, 13, 0, full) is read as sRGB and (1, 13, 5 or 6,
+      full) as sYCC, from H.273's tables rather than T.801.
+- [ ] Not read yet: `jclx`/`jlxi` compositing layer extensions and `j2cx`/`j2ci` multiple
+      codestream boxes (Amd. 3).
 
 ## ITU-T T.808 | ISO/IEC 15444-9 (JPIP) — `crates/emuella-j2k-jpip` — **checked against the text**
 

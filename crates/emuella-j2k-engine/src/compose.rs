@@ -51,6 +51,179 @@ pub enum Opacity {
     ChromaKey(Vec<i64>),
 }
 
+/// A parameterized colour space (`colr` method 5, T.801 M.11.7.3.4): code points of
+/// Rec. ITU-T H.273 | ISO/IEC 23001-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ColourParams {
+    /// ColourPrimaries (COLPRIMS).
+    pub primaries: u16,
+    /// TransferCharacteristics (TRANSFC).
+    pub transfer: u16,
+    /// MatrixCoefficients (MATCOEFFS).
+    pub matrix: u16,
+    /// VideoFullRangeFlag (VIDFRNG).
+    pub full_range: bool,
+}
+
+impl ColourParams {
+    /// Reads METHDAT: three 16-bit code points, then VIDFRNG in the top bit of a byte.
+    pub fn parse(methdat: &[u8]) -> Result<Self> {
+        let [p0, p1, t0, t1, m0, m1, flags, ..] = *methdat else {
+            return corrupt("a parameterized colour specification cut short");
+        };
+        Ok(Self {
+            primaries: u16::from_be_bytes([p0, p1]),
+            transfer: u16::from_be_bytes([t0, t1]),
+            matrix: u16::from_be_bytes([m0, m1]),
+            full_range: flags & 0x80 != 0,
+        })
+    }
+
+    /// METHDAT as written: the reserved bits zero.
+    pub fn to_bytes(self) -> [u8; 7] {
+        let [p0, p1] = self.primaries.to_be_bytes();
+        let [t0, t1] = self.transfer.to_be_bytes();
+        let [m0, m1] = self.matrix.to_be_bytes();
+        [p0, p1, t0, t1, m0, m1, u8::from(self.full_range) << 7]
+    }
+
+    /// The enumerated space (Table M.25) these code points describe, where the renderer has
+    /// one: BT.709 primaries with the sRGB transfer at full range are sRGB (16) with the
+    /// identity matrix and sYCC (18) with BT.601's (H.273 MatrixCoefficients 5 and 6).
+    pub fn enumerated(self) -> Option<u32> {
+        match (self.primaries, self.transfer, self.matrix, self.full_range) {
+            (1, 13, 0, true) => Some(16),
+            (1, 13, 5 | 6, true) => Some(18),
+            _ => None,
+        }
+    }
+}
+
+/// How a channel's reconstructed integers are read (the pixel format box, `pxfm`, T.801
+/// M.11.7.8, Table M.35bis): the integer's two's complement bit pattern, reinterpreted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PixelFormat {
+    /// 0x0000: integers, as decoded.
+    Integer,
+    /// 0x1000: the mantissa of a floating point number whose exponent another channel of the
+    /// same colour (or of the whole image) holds: `mantissa · 2^(exponent − 136)`.
+    Mantissa,
+    /// 0x2000: that exponent.
+    Exponent,
+    /// 0x3fff-masked 0x3000: a fixed point number with this many fractional bits.
+    Fixed { fraction_bits: u16 },
+    /// 0x4000-masked: an ISO/IEC/IEEE 60559 floating point number with a sign bit, this many
+    /// mantissa bits, and the rest of the channel's bits for the exponent.
+    Float { mantissa_bits: u16 },
+}
+
+impl PixelFormat {
+    /// The format of a Table M.35bis code; reserved codes are refused as unsupported.
+    pub fn from_code(code: u16) -> Result<Self> {
+        let low = code & 0x0fff;
+        match code >> 12 {
+            0 if low == 0 => Ok(Self::Integer),
+            1 if low == 0 => Ok(Self::Mantissa),
+            2 if low == 0 => Ok(Self::Exponent),
+            3 => Ok(Self::Fixed { fraction_bits: low }),
+            4 => Ok(Self::Float { mantissa_bits: low }),
+            _ => Err(Error::Unsupported(format!(
+                "pixel format {code:#06x}, a reserved value"
+            ))),
+        }
+    }
+
+    /// Its Table M.35bis code; `None` where a field is past 12 bits.
+    pub fn code(self) -> Option<u16> {
+        match self {
+            Self::Integer => Some(0),
+            Self::Mantissa => Some(0x1000),
+            Self::Exponent => Some(0x2000),
+            Self::Fixed { fraction_bits: f } if f < 0x1000 => Some(0x3000 | f),
+            Self::Float { mantissa_bits: m } if m < 0x1000 => Some(0x4000 | m),
+            _ => None,
+        }
+    }
+
+    /// A decoded sample's value: `sample` is the integer the codestream gives a channel of
+    /// `bits` bits, signed or not. Mantissas and exponents are read as integers here; join
+    /// them with [`mantissa_exponent`]. A float needs at least one exponent bit.
+    pub fn value(self, sample: i64, bits: u32, signed: bool) -> Result<f64> {
+        if !(1..=38).contains(&bits) {
+            return Err(Error::Request(format!("a channel of {bits} bits")));
+        }
+        let pattern = (sample as u64) & ((1_u64 << bits) - 1);
+        let integer = if signed && pattern >> (bits - 1) & 1 == 1 {
+            pattern as i64 - (1_i64 << bits)
+        } else {
+            pattern as i64
+        };
+        match self {
+            Self::Integer | Self::Mantissa | Self::Exponent => Ok(integer as f64),
+            Self::Fixed { fraction_bits } => {
+                Ok(integer as f64 / 2_f64.powi(i32::from(fraction_bits)))
+            }
+            Self::Float { mantissa_bits } => {
+                let m = u32::from(mantissa_bits);
+                if m + 2 > bits {
+                    return Err(Error::Unsupported(format!(
+                        "a float of {bits} bits with {m} mantissa bits"
+                    )));
+                }
+                let e = bits - 1 - m;
+                let negative = pattern >> (bits - 1) & 1 == 1;
+                let exponent = (pattern >> m) & ((1 << e) - 1);
+                let fraction = pattern & ((1 << m) - 1);
+                let bias = (1_i64 << (e - 1)) - 1;
+                let scale = 2_f64.powi(m as i32);
+                let magnitude = if exponent == (1 << e) - 1 {
+                    if fraction == 0 {
+                        f64::INFINITY
+                    } else {
+                        f64::NAN
+                    }
+                } else if exponent == 0 {
+                    fraction as f64 / scale * 2_f64.powi((1 - bias) as i32)
+                } else {
+                    (1.0 + fraction as f64 / scale) * 2_f64.powi((exponent as i64 - bias) as i32)
+                };
+                Ok(if negative { -magnitude } else { magnitude })
+            }
+        }
+    }
+}
+
+/// A sample stored as a mantissa channel and an exponent channel (pixel formats 0x1000 and
+/// 0x2000), as their [`PixelFormat::value`]s: `mantissa · 2^(exponent − 136)`.
+pub fn mantissa_exponent(mantissa: f64, exponent: f64) -> f64 {
+    mantissa * 2_f64.powf(exponent - 136.0)
+}
+
+/// A pixel format box's body: (channel, format) pairs.
+pub(crate) fn pixel_formats(body: &[u8]) -> Result<Vec<(u16, PixelFormat)>> {
+    let [n0, n1, ..] = *body else {
+        return corrupt("a pixel format box cut short");
+    };
+    let n = usize::from(u16::from_be_bytes([n0, n1]));
+    if body.len() != 2 + 4 * n {
+        return corrupt(format!(
+            "a pixel format box of {n} channels and {} bytes",
+            body.len()
+        ));
+    }
+    body[2..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| {
+            Ok((
+                u16::from_be_bytes([c[0], c[1]]),
+                PixelFormat::from_code(u16::from_be_bytes([c[2], c[3]]))?,
+            ))
+        })
+        .collect()
+}
+
 /// A compositing layer (`jplh`): the codestreams its channels come from, in order, and what its
 /// header says of colour and opacity, over the JP2 header's where it says nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +240,9 @@ pub struct JpxLayer<'a> {
     /// Its channel definitions (`cdef`): (channel, type, association).
     pub channel_definitions: Vec<(u16, u16, u16)>,
     pub opacity: Option<Opacity>,
+    /// Its pixel format box (`pxfm`, M.11.7.8), else the JP2 header's: (channel, format);
+    /// empty where neither has one, every channel then an integer.
+    pub pixel_formats: Vec<(u16, PixelFormat)>,
     /// Its capture and display resolutions (`res ` box's `resc` and `resd`): vertical then
     /// horizontal, each as (numerator, denominator, exponent), in samples a metre.
     pub capture_resolution: Option<[(u16, u16, i8); 2]>,
@@ -80,19 +256,29 @@ pub enum LayerColour {
     Enumerated(u32),
     /// An ICC profile (`colr` method 2 or 3).
     Icc,
+    /// H.273 code points (`colr` method 5) naming no space the renderer has; those that do are
+    /// given as [`LayerColour::Enumerated`].
+    Parameterized(ColourParams),
     /// No colour specification, or only vendor ones.
     Unknown,
 }
 
 impl JpxLayer<'_> {
     /// The colour the renderer uses: the first enumerated space it converts (sRGB, greyscale,
-    /// sYCC) among the alternatives, else the first alternative.
+    /// sYCC) among the alternatives, H.273 code points describing sRGB or sYCC included, else
+    /// the first alternative.
     pub fn colour(&self) -> LayerColour {
         let of = |c: &[u8]| match c.first() {
             Some(1) if c.len() >= 7 => {
                 LayerColour::Enumerated(u32::from_be_bytes([c[3], c[4], c[5], c[6]]))
             }
             Some(2 | 3) => LayerColour::Icc,
+            Some(5) => match c.get(3..).map(ColourParams::parse) {
+                Some(Ok(p)) => p
+                    .enumerated()
+                    .map_or(LayerColour::Parameterized(p), LayerColour::Enumerated),
+                _ => LayerColour::Unknown,
+            },
             _ => LayerColour::Unknown,
         };
         self.colours
@@ -638,6 +824,10 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
         .filter(|(k, _)| k == b"colr")
         .map(|(_, b)| *b)
         .collect();
+    let base_formats = match base.iter().find(|(k, _)| k == b"pxfm") {
+        Some((_, b)) => pixel_formats(b)?,
+        None => Vec::new(),
+    };
     let mut base_defs = Jp2Info::default();
     for (k, b) in base.iter().filter(|(k, _)| k == b"cdef") {
         header_box(&mut base_defs, k, b)?;
@@ -662,11 +852,13 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
             colours: Vec::new(),
             channel_definitions: Vec::new(),
             opacity: None,
+            pixel_formats: Vec::new(),
             capture_resolution: None,
             display_resolution: None,
         };
         let mut defs = Jp2Info::default();
         let mut opct = None;
+        let mut pxfm = None;
         for (kind, body) in boxes(header.unwrap_or_default())? {
             match &kind {
                 b"cgrp" => {
@@ -677,6 +869,7 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
                     }
                 }
                 b"opct" if opct.is_none() => opct = Some(body),
+                b"pxfm" if pxfm.is_none() => pxfm = Some(body),
                 b"cdef" => header_box(&mut defs, &kind, body)?,
                 b"creg" if !layer.registered => {
                     (layer.grid, layer.codestreams) = registration(body)?;
@@ -697,6 +890,10 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
         if layer.colours.is_empty() {
             layer.colours.clone_from(&base_colours);
         }
+        layer.pixel_formats = match pxfm {
+            Some(b) => pixel_formats(b)?,
+            None => base_formats.clone(),
+        };
         layer.channel_definitions = if defs.channel_definitions.is_empty() {
             base_defs.channel_definitions.clone()
         } else {
@@ -869,6 +1066,16 @@ impl<'a> JpxScene<'a> {
     /// Decode a layer and bring it to sRGB (or grey), premultiplied.
     fn layer_image(&self, n: usize, o: &RenderOptions<'_>, work: &mut u64) -> Result<LayerImage> {
         let layer = &self.layers[n];
+        if let Some((c, f)) = layer
+            .pixel_formats
+            .iter()
+            .find(|(_, f)| *f != PixelFormat::Integer)
+        {
+            return Err(Error::Unsupported(format!(
+                "layer {n}: channel {c}'s pixel format {f:?}; decode it and read its samples \
+                 with PixelFormat::value"
+            )));
+        }
         let (w, h) = self.layer_size(n)?;
         let params = DecodeParams {
             threads: o.threads,
@@ -1079,6 +1286,11 @@ impl<'a> JpxScene<'a> {
                                 crate::color_space_name(s).unwrap_or("unknown")
                             ),
                             LayerColour::Icc => "by an ICC profile, with no colour hook".into(),
+                            LayerColour::Parameterized(p) => format!(
+                                "by H.273 code points (primaries {}, transfer {}, matrix {}, \
+                                 full range {}), with no colour hook",
+                                p.primaries, p.transfer, p.matrix, p.full_range
+                            ),
                             LayerColour::Unknown => "unspecified".into(),
                         }
                     )));

@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use crate::compose::{Composition, Opacity, Registration};
+use crate::compose::{ColourParams, Composition, Opacity, PixelFormat, Registration};
 use crate::jp2::{Jp2Info, boxes, header_box, name, next_box};
 use crate::{Error, Result};
 
@@ -246,6 +246,13 @@ pub struct JpxLayerParams {
     pub opacity: Option<Opacity>,
     /// A channel definition box (`cdef`): (channel, type, association); not with `opacity`.
     pub channel_definitions: Vec<(u16, u16, u16)>,
+    /// H.273 code points, written in the layer's colour group (`colr` method 5, M.11.7.3.4)
+    /// before its enumerated colour space, which stays for readers without method 5.
+    pub colour_params: Option<ColourParams>,
+    /// A pixel format box (`pxfm`, M.11.7.8): each channel's format, in channel order; one
+    /// for every channel, or empty for none. Mantissa and exponent channels are paired by
+    /// their `channel_definitions` associations, which they need.
+    pub pixel_formats: Vec<PixelFormat>,
 }
 
 impl Default for JpxLayerParams {
@@ -255,6 +262,8 @@ impl Default for JpxLayerParams {
             grid: (1, 1),
             opacity: None,
             channel_definitions: Vec::new(),
+            colour_params: None,
+            pixel_formats: Vec::new(),
         }
     }
 }
@@ -381,8 +390,17 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
         let (space, body, streams) =
             layer_header(n, l, &formats, params.color_spaces.get(n).copied())?;
         registered.push(streams);
-        let group = match spaces.first() {
-            Some(&first) if first != space => boxed(b"cgrp", &colr(space)),
+        let group = match (spaces.first(), l.colour_params) {
+            // METH 5 with PREC 1 before the enumerated space with PREC 0.
+            (_, Some(p)) => boxed(
+                b"cgrp",
+                &[
+                    boxed(b"colr", &[&[5, 1, 1][..], &p.to_bytes()].concat()),
+                    colr(space),
+                ]
+                .concat(),
+            ),
+            (Some(&first), None) if first != space => boxed(b"cgrp", &colr(space)),
             _ => Vec::new(),
         };
         spaces.push(space);
@@ -643,6 +661,35 @@ fn layer_header(
         }
         out.extend(boxed(b"cdef", &body));
     }
+    if !l.pixel_formats.is_empty() {
+        if l.pixel_formats.len() != channels.len() {
+            return request(format!(
+                "{} pixel formats for {} channels",
+                l.pixel_formats.len(),
+                channels.len()
+            ));
+        }
+        let paired = l
+            .pixel_formats
+            .iter()
+            .any(|f| matches!(f, PixelFormat::Mantissa | PixelFormat::Exponent));
+        if paired && l.channel_definitions.is_empty() {
+            return request("mantissa or exponent channels without channel definitions".into());
+        }
+        let mut body = (channels.len() as u16).to_be_bytes().to_vec();
+        for (c, (&f, &(bits, _))) in l.pixel_formats.iter().zip(&channels).enumerate() {
+            let fits = match f {
+                PixelFormat::Float { mantissa_bits } => u32::from(mantissa_bits) + 2 <= bits,
+                _ => true,
+            };
+            let Some(code) = f.code().filter(|_| fits) else {
+                return request(format!("channel {c}: pixel format {f:?} for {bits} bits"));
+            };
+            body.extend_from_slice(&(c as u16).to_be_bytes());
+            body.extend_from_slice(&code.to_be_bytes());
+        }
+        out.extend(boxed(b"pxfm", &body));
+    }
     if !l.codestreams.is_empty() {
         let mut body = [l.grid.0.to_be_bytes(), l.grid.1.to_be_bytes()].concat();
         for r in &l.codestreams {
@@ -707,6 +754,19 @@ fn layer_features(
     opacity.sort_unstable();
     opacity.dedup();
     out.extend(opacity);
+    let mut formats: Vec<u16> = layers
+        .iter()
+        .flat_map(|l| &l.pixel_formats)
+        .filter_map(|f| match f {
+            PixelFormat::Integer => None,
+            PixelFormat::Fixed { .. } => Some(80),
+            PixelFormat::Float { .. } => Some(81),
+            PixelFormat::Mantissa | PixelFormat::Exponent => Some(82),
+        })
+        .collect();
+    formats.sort_unstable();
+    formats.dedup();
+    out.extend(formats);
     if composition.is_some() {
         out.push(17);
     }
