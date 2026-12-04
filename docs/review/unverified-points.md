@@ -41,11 +41,23 @@ unless Annex O's examples settle them.
       K.2.3 also requires BDnlt to equal the input's depth and sign (BDcbd, or Ssiz without
       a component transform). **Checked:** the decoder compares it with CBD's depth, else
       SIZ's, and now refuses a mismatch as corrupt (it said unsupported).
-- [ ] NLT gamma (Tnlt 1) and LUT (Tnlt 2), for implementing them: Cor. 4 corrects K-4 to
-      Aₛ = (f_y / f_z^E)·A and brackets K-2/K-5's fractions (2021 has both). As printed in
-      2021, K-3 gives f = 2^b − 1 for signed and unsigned components alike, and Table A.46's
-      Npoints field holds the number of points − 1 while K.2.2 counts Npoints points: read
-      the field as points − 1. No rounding of K-5's result to integers is stated.
+- [x] ⚠ **NLT gamma (Tnlt 1) and LUT (Tnlt 2): decoded** (K.2.1.2, K.2.2; Tables A.45,
+      A.46). BDnlt is the depth and sign of the samples they give (A.3.10, K.1.3); types 0
+      and 3 must keep the input's (K.2.3), the others need not, and the decoded plane takes
+      BDnlt's (past 31 bits refused). Gamma: five 8.16 fixed-point parameters (E, S, A not
+      zero), K-4 with Cor. 4's Aₛ = (f_y / f_z^E)·A (checked against K-2), K-5 per sample.
+      Table: Npoints − 1, Dmin and Dmax over 2³² − 1, PTval 1–32 (1, 2 or 4 bytes a value),
+      K-7 to K-9. Readings:
+      - **K-3 prints f = 2^b − 1 for signed and unsigned alike.** Read for signed as
+        2^(b−1) − 1, the largest value, which K.2.1's "normalized such that the maximum value
+        … is +1" asks for; unsigned stays 2^b − 1.
+      - Table A.46 says the Npoints field holds points − 1, with that many + 1 values
+        (twice); A-7's length counts one fewer. The segment's length is checked against
+        Table A.46's count.
+      - An input at Dmax (no D_(k+1) above it) takes the last value. Results are rounded to
+        the nearest, ties to even, and clamped to BDnlt's range (no rounding is stated).
+      - NLT in tile-part headers (A.3.10 allows them) stays refused: the transform is
+        applied to whole planes after the tiles.
 - [x] ✗ Quantization style numbers (Table A.12): variable deadzone is 3 to 5 and trellis-coded
       9 and 10; 6 to 8 are reserved, not Part 2 styles. **Fixed:** 6 to 8 are now refused as
       corrupt, the others still as unsupported.
@@ -150,7 +162,7 @@ unless Annex O's examples settle them.
       2's multiple component transform is corrupt (A.3.1 "shall not"). Not written by the
       encoder. Reading: the Rsiz DCO bit is not required, as for the other Part 2 markers.
 - [ ] Not implemented yet: variable scalar and TCQ quantization (C, D), visual masking (E),
-      NLT gamma and table types (K), ROI shapes (L).
+      ROI shapes (L).
 - [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though

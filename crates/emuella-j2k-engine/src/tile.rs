@@ -1666,7 +1666,7 @@ pub(crate) fn decode(
     }
     // Part 2's non-linear point transform, last of all.
     for plane in &mut planes {
-        apply_nlt(cs.main.nlt[plane.component], plane);
+        apply_nlt(&cs.main.nlt[plane.component], plane);
     }
     Ok(planes)
 }
@@ -1700,9 +1700,95 @@ impl Out<'_> {
 }
 
 /// Part 2's non-linear point transform of one delivered plane (Annex K).
-fn apply_nlt(nlt: markers::Nlt, plane: &mut Plane) {
+fn apply_nlt(nlt: &markers::Nlt, plane: &mut Plane) {
+    // A b-bit component's largest value, which normalization takes to 1 (K.2.1: f_y and f_z
+    // of K-3, read as 2^(b-1) - 1 for signed components; K-3 prints 2^b - 1 for both).
+    let most = |bits: u32, signed: bool| {
+        if signed {
+            ((1_u64 << (bits - 1)) - 1) as f64
+        } else {
+            ((1_u64 << bits) - 1) as f64
+        }
+    };
+    let bounds = |bits: u32, signed: bool| {
+        if signed {
+            (
+                -(1_i64 << (bits - 1)) as f64,
+                ((1_i64 << (bits - 1)) - 1) as f64,
+            )
+        } else {
+            (0.0, ((1_i64 << bits) - 1) as f64)
+        }
+    };
     match nlt {
         markers::Nlt::None => {}
+        &markers::Nlt::Gamma {
+            e,
+            s,
+            t,
+            a,
+            b,
+            depth,
+            signed,
+        } => {
+            // K-4 (with Cor. 4's A_S = f_y / f_z^E · A), then K-5 on the samples, rounded to
+            // the nearest and clamped to BDnlt's range.
+            let (fy, fz) = (most(plane.precision, plane.signed), most(depth, signed));
+            let (ts, ss, as_, bs) = (fy * t, fy / fz * s, fy / fz.powf(e) * a, fy * b);
+            let (lo, hi) = bounds(depth, signed);
+            for v in &mut plane.data {
+                let y = f64::from(*v);
+                let z = if y < -ts {
+                    -((y.abs() + bs) / as_).powf(1.0 / e)
+                } else if y <= ts {
+                    y / ss
+                } else {
+                    ((y + bs) / as_).powf(1.0 / e)
+                };
+                *v = z.round_ties_even().clamp(lo, hi) as i32;
+            }
+            plane.precision = depth;
+            plane.signed = signed;
+        }
+        markers::Nlt::Lut {
+            dmin,
+            dmax,
+            values,
+            depth,
+            signed,
+        } => {
+            // K-7 to K-9: the input normalized to 0..1 (signed ones shifted), clipped to Dmin
+            // to Dmax, interpolated between the table's points, then scaled to BDnlt's range.
+            let by = plane.precision;
+            let span = ((1_u64 << by) - 1) as f64;
+            let shift = if plane.signed {
+                (1_u64 << (by - 1)) as f64
+            } else {
+                0.0
+            };
+            let delta = (dmax - dmin) / (values.len() - 1) as f64;
+            let scale = ((1_u64 << *depth) - 1) as f64;
+            let offset = if *signed {
+                (1_u64 << (depth - 1)) as f64
+            } else {
+                0.0
+            };
+            let (lo, hi) = bounds(*depth, *signed);
+            let last = values.len() - 1;
+            for v in &mut plane.data {
+                let y = ((f64::from(*v) + shift) / span).clamp(*dmin, *dmax);
+                let at = (y - dmin) / delta;
+                let k = (at.floor() as usize).min(last);
+                let z = if k == last {
+                    values[last]
+                } else {
+                    values[k] + (at - k as f64) * (values[k + 1] - values[k])
+                };
+                *v = (z * scale - offset).round_ties_even().clamp(lo, hi) as i32;
+            }
+            plane.precision = *depth;
+            plane.signed = *signed;
+        }
         markers::Nlt::BinaryComplement => {
             // Amendment 3's binary complement: each negative `z` of a `b`-bit signed
             // component becomes min(-2^(b-1) - z - 1, -1). It leaves unsigned components be.

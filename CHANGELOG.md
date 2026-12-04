@@ -8,6 +8,9 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's gamma-style and table-style non-linear point transforms (NLT types 1 and 2, T.801
+  K.2.1.2 and K.2.2), decoded; the decoded component takes the depth and sign NLT states.
+  Such codestreams were refused.
 - Part 2's variable DC offset (DCO, T.801 Annex B), decoded: offsets of each type (8-bit,
   16-bit, 32- and 64-bit floats) in place of the level shift, from the main header or a
   tile's first tile-part header. Such codestreams were refused.

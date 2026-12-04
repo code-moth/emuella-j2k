@@ -114,10 +114,31 @@ fn check_srgn(srgn: u8) -> Result<()> {
 }
 
 /// Part 2's non-linear point transform (NLT) of one component, applied to its samples last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Nlt {
     /// Tnlt 0: none.
     None,
+    /// Tnlt 1 (K.2.1.2): the reverse gamma-style curve, its normalized parameters (A.45:
+    /// exponent E, toe slope S, threshold T, continuity A and B), giving samples of `depth`
+    /// bits, signed or not (BDnlt).
+    Gamma {
+        e: f64,
+        s: f64,
+        t: f64,
+        a: f64,
+        b: f64,
+        depth: u32,
+        signed: bool,
+    },
+    /// Tnlt 2 (K.2.2): a piecewise-linear table over normalized inputs Dmin to Dmax, its
+    /// values normalized (Tk / (2^bt - 1)), giving samples of `depth` bits (BDnlt).
+    Lut {
+        dmin: f64,
+        dmax: f64,
+        values: Vec<f64>,
+        depth: u32,
+        signed: bool,
+    },
     /// Tnlt 3 (Amendment 3): two's complement read as sign and magnitude. Each negative
     /// sample `z` of a `b`-bit signed component becomes `min(-2^(b-1) - z - 1, -1)`.
     BinaryComplement,
@@ -712,9 +733,9 @@ fn check_scoc(scoc: u8) -> Result<u8> {
     Ok(scoc)
 }
 
-/// An NLT marker segment (A.3.10): Cnlt (a component, or 65535 for all), BDnlt (a bit depth
-/// and sign as Ssiz states them) and Tnlt with its parameters. The gamma (1) and table (2)
-/// styles are refused: their formulas (Annex K) are not at hand to check.
+/// An NLT marker segment (A.3.10): Cnlt (a component, or 65535 for all), BDnlt (the bit depth
+/// and sign of the samples it gives, as Ssiz states them) and Tnlt with its parameters
+/// (Tables A.45, A.46).
 fn parse_nlt(seg: &[u8]) -> Result<(u16, u8, Nlt)> {
     let cnlt = be16(seg, 0)?;
     let bd = byte(seg, 2)?;
@@ -725,15 +746,83 @@ fn parse_nlt(seg: &[u8]) -> Result<(u16, u8, Nlt)> {
     if (bd & 0x7f) > 37 {
         return corrupt("an NLT bit depth past 38");
     }
+    let (depth, signed) = (u32::from(bd & 0x7f) + 1, bd & 0x80 != 0);
+    let wrong = || corrupt("an NLT marker segment of another length than its type");
     let kind = match tnlt {
-        0 => Nlt::None,
-        3 => Nlt::BinaryComplement,
-        1 => return unsupported("Part 2's gamma-style non-linear point transform (NLT)"),
-        2 => return unsupported("Part 2's lookup-table non-linear point transform (NLT)"),
+        0 | 3 => {
+            if seg.len() != 4 {
+                return wrong();
+            }
+            if tnlt == 0 {
+                Nlt::None
+            } else {
+                Nlt::BinaryComplement
+            }
+        }
+        1 => {
+            if seg.len() != 4 + 15 {
+                return wrong();
+            }
+            // Five 24-bit numbers, 8 integer bits and 16 fractional.
+            let v = |k: usize| {
+                let at = 4 + 3 * k;
+                f64::from(u32::from_be_bytes([0, seg[at], seg[at + 1], seg[at + 2]])) / 65536.0
+            };
+            let (e, s, t, a, b) = (v(0), v(1), v(2), v(3), v(4));
+            if e == 0.0 || s == 0.0 || a == 0.0 {
+                return corrupt("a gamma-style NLT with E, S or A zero (Table A.45's note)");
+            }
+            Nlt::Gamma {
+                e,
+                s,
+                t,
+                a,
+                b,
+                depth,
+                signed,
+            }
+        }
+        2 => {
+            // Npoints holds the number of points less one (Table A.46), then Dmin, Dmax and
+            // PTval; that many points plus one of PTval's size follow.
+            let field = be16(seg, 4)?;
+            let (dmin, dmax) = (be32(seg, 6)?, be32(seg, 10)?);
+            let bits = byte(seg, 14)?;
+            if !(1..=8191).contains(&field) || !(1..=32).contains(&bits) {
+                return corrupt(format!(
+                    "a table-style NLT of {field} points less one, {bits} bits"
+                ));
+            }
+            if dmax <= dmin {
+                return corrupt("a table-style NLT whose Dmax is not past Dmin");
+            }
+            let size = match bits {
+                1..=8 => 1,
+                9..=16 => 2,
+                _ => 4,
+            };
+            let points = usize::from(field) + 1;
+            if seg.len() != 15 + points * size {
+                return wrong();
+            }
+            let top = ((1_u64 << bits) - 1) as f64;
+            let values = seg[15..]
+                .chunks_exact(size)
+                .map(|c| f64::from(c.iter().fold(0_u32, |acc, &x| acc << 8 | u32::from(x))) / top)
+                .collect();
+            let unit = f64::from(u32::MAX);
+            Nlt::Lut {
+                dmin: f64::from(dmin) / unit,
+                dmax: f64::from(dmax) / unit,
+                values,
+                depth,
+                signed,
+            }
+        }
         _ => return corrupt(format!("NLT type {tnlt}, a reserved value")),
     };
-    if seg.len() != 4 {
-        return corrupt("an NLT marker segment of another length than its type");
+    if matches!(kind, Nlt::Gamma { .. } | Nlt::Lut { .. }) && depth > 31 {
+        return unsupported(format!("an NLT giving samples of {depth} bits"));
     }
     Ok((cnlt, bd, kind))
 }
@@ -743,18 +832,18 @@ fn parse_nlt(seg: &[u8]) -> Result<(u16, u8, Nlt)> {
 /// (CBD's, where there is one, else SIZ's), which the two styles read keep. K.2.3 requires
 /// it, so a file that states another is corrupt.
 fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<Nlt>> {
-    let mut out = vec![None; components.len()];
+    let mut out: Vec<Option<(u8, &Nlt)>> = vec![None; components.len()];
     let mut all = None;
-    for &(c, bd, kind) in segs {
-        if c == 65535 {
-            if all.replace((bd, kind)).is_some() {
+    for (c, bd, kind) in segs {
+        if *c == 65535 {
+            if all.replace((*bd, kind)).is_some() {
                 return corrupt("two NLT marker segments for every component");
             }
         } else {
             let slot = out
-                .get_mut(usize::from(c))
+                .get_mut(usize::from(*c))
                 .ok_or_else(|| Error::Corrupt(format!("NLT names component {c}, not given")))?;
-            if slot.replace((bd, kind)).is_some() {
+            if slot.replace((*bd, kind)).is_some() {
                 return corrupt(format!("two NLT marker segments for component {c}"));
             }
         }
@@ -766,10 +855,14 @@ fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<
             let Some((bd, kind)) = own.or(all) else {
                 return Ok(Nlt::None);
             };
-            if u32::from(bd & 0x7f) + 1 != comp.precision || (bd & 0x80 != 0) != comp.signed {
+            // Types 0 and 3 keep the depth and sign (K.1.3, K.2.3); gamma and table types
+            // give BDnlt's.
+            let same =
+                u32::from(bd & 0x7f) + 1 == comp.precision && (bd & 0x80 != 0) == comp.signed;
+            if matches!(kind, Nlt::None | Nlt::BinaryComplement) && !same {
                 return corrupt("an NLT whose bit depth or sign differs from its component's");
             }
-            Ok(kind)
+            Ok(kind.clone())
         })
         .collect()
 }

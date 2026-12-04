@@ -50,8 +50,8 @@ can be implemented from it.
 - **Variable scalar and trellis-coded quantization (Annexes C and D)**, quantization
   styles 3–5, 9 and 10, and the QPD/QPC marker segments.
 - **Visual masking (Annex E).**
-- **Non-linear point transforms of the gamma and lookup-table types (Annex K).** The
-  binary-complement type is already supported.
+- **NLT in tile-part headers.** The gamma, table and binary-complement types are read from
+  the main header; a tile's own NLT is refused.
 - **ROI shapes (rectangles and ellipses, Annex L).**
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
   4, with an extra SPcod/SPcoc field; Annex I), refused today when set.

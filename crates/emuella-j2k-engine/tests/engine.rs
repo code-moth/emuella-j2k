@@ -1283,12 +1283,16 @@ fn part2_features_it_does_not_read_are_refused() {
     let corrupt = |bytes: &[u8], what: &str| {
         assert!(matches!(decode_cs(bytes), Err(Error::Corrupt(_))), "{what}")
     };
-    // NLT: the gamma and table styles; a depth or sign other than the component's (K.2.3),
+    // NLT: short gamma and table styles; a depth or sign other than the component's (K.2.3),
     // reserved values, another length, and two for one component, all corrupt.
-    unsupported(&with_segment(&cs, 0xff76, &[0, 0, 7, 1, 0, 0]), "gamma");
-    unsupported(
+    // Gamma and table types are read (tests/nlt.rs): bodies too short for them are corrupt.
+    corrupt(
+        &with_segment(&cs, 0xff76, &[0, 0, 7, 1, 0, 0]),
+        "a short gamma",
+    );
+    corrupt(
         &with_segment(&cs, 0xff76, &[0, 0, 7, 2, 0, 0]),
-        "lookup-table",
+        "a short table",
     );
     corrupt(
         &with_segment(&cs, 0xff76, &[0xff, 0xff, 0x87, 3]),
