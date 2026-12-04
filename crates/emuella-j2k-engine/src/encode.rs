@@ -198,6 +198,172 @@ pub struct ProgressionChange {
     pub order: Progression,
 }
 
+/// A digital-cinema profile (ISO/IEC 15444-1 Annex A.10, Rsiz 3 and 4) and frame rate, as
+/// Pillow's `cinema_mode` names them.
+///
+/// The codestream holds three 12-bit unsigned components, unsubsampled, in one tile at the
+/// origin, at most 2048 by 1080 (2K) or 4096 by 2160 (4K) and filling one of the two; the
+/// 9-7 wavelet, at most 5 levels for 2K and 1 to 6 for 4K; 32 by 32 code-blocks with no mode
+/// switches; precincts of 128 by 128 at the lowest resolution and 256 by 256 above; CPRL; one
+/// quality layer; one tile-part a component (4K: one a component for the 2K resolutions, then
+/// one a component for the last); no region of interest and no packed headers. The whole
+/// codestream is at most 1,302,083 bytes at 24 frames a second and 651,041 at 48, each
+/// component's tile-parts at most 1,041,666 and 520,833.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cinema {
+    /// 2K at 24 frames a second.
+    Cinema2k24,
+    /// 2K at 48 frames a second.
+    Cinema2k48,
+    /// 4K at 24 frames a second.
+    Cinema4k24,
+}
+
+impl Cinema {
+    /// The largest image, across and down.
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Self::Cinema2k24 | Self::Cinema2k48 => (2048, 1080),
+            Self::Cinema4k24 => (4096, 2160),
+        }
+    }
+
+    /// The most bytes of the codestream, and of each component's tile-parts.
+    pub fn caps(self) -> (usize, usize) {
+        match self {
+            Self::Cinema2k24 | Self::Cinema4k24 => (1_302_083, 1_041_666),
+            Self::Cinema2k48 => (651_041, 520_833),
+        }
+    }
+
+    /// The SIZ profile (Rsiz).
+    fn rsiz(self) -> u16 {
+        match self {
+            Self::Cinema2k24 | Self::Cinema2k48 => 3,
+            Self::Cinema4k24 => 4,
+        }
+    }
+
+    /// Whether the 4K profile.
+    fn four_k(self) -> bool {
+        self == Self::Cinema4k24
+    }
+}
+
+impl EncodeParams {
+    /// Settings a digital-cinema profile admits for an image `width` by `height`: the 9-7
+    /// wavelet quantized finely (1/4096 of the range) and cut to the profile's caps, 5 levels
+    /// (6 for 4K), 32 by 32 code-blocks, the profile's precincts, CPRL, the colour
+    /// transform, tile-parts by component and a TLM marker. Change what the profile allows
+    /// (`levels`, `step`, `mct`, `layers` for a lower rate, `threads`, ...).
+    pub fn cinema(width: u32, height: u32, cinema: Cinema) -> Self {
+        Self {
+            width,
+            height,
+            reversible: false,
+            step: 1.0 / 4096.0,
+            levels: if cinema.four_k() { 6 } else { 5 },
+            code_block: (5, 5),
+            precincts: vec![(7, 7), (8, 8)],
+            progression: Progression::Cprl,
+            tile_parts: TileParts::ByComponent,
+            tlm: true,
+            cinema: Some(cinema),
+            ..Self::default()
+        }
+    }
+}
+
+/// Why `params` and `components` are outside the digital-cinema profile, if they are.
+fn cinema_refusal(
+    cinema: Cinema,
+    components: &[EncodeComponent<'_>],
+    params: &EncodeParams,
+) -> Option<String> {
+    let (most_w, most_h) = cinema.size();
+    let levels = params.levels;
+    let resolutions = usize::from(levels) + 1;
+    // The precincts each resolution gets, lowest first.
+    let precinct = |r: usize| -> (u8, u8) {
+        if params.precincts.is_empty() {
+            (15, 15)
+        } else {
+            params.precincts[r.min(params.precincts.len() - 1)]
+        }
+    };
+    let checks: [(bool, &str); 18] = [
+        (
+            components.len() == 3
+                && components
+                    .iter()
+                    .all(|c| c.precision == 12 && !c.signed && c.dx == 1 && c.dy == 1),
+            "three 12-bit unsigned components, unsubsampled",
+        ),
+        (
+            params.width <= most_w
+                && params.height <= most_h
+                && (params.width == most_w || params.height == most_h),
+            "an image at most the profile's size, and as wide or as high",
+        ),
+        (
+            params.x0 == 0 && params.y0 == 0 && params.tile_origin == (0, 0),
+            "the image and tile grid at the origin",
+        ),
+        (
+            params
+                .tile_size
+                .is_none_or(|(w, h)| w >= params.width && h >= params.height),
+            "one tile",
+        ),
+        (!params.reversible, "the 9-7 wavelet"),
+        (
+            if cinema.four_k() {
+                (1..=6).contains(&levels)
+            } else {
+                levels <= 5
+            },
+            "at most 5 levels (2K), or 1 to 6 (4K)",
+        ),
+        (params.code_block == (5, 5), "32 by 32 code-blocks"),
+        (params.code_block_style == 0, "no code-block mode switches"),
+        (
+            (0..resolutions).all(|r| precinct(r) == if r == 0 { (7, 7) } else { (8, 8) }),
+            "precincts of 128 at the lowest resolution and 256 above",
+        ),
+        (params.progression == Progression::Cprl, "CPRL"),
+        (
+            params.progression_changes.is_empty(),
+            "no progression changes but the 4K profile's own",
+        ),
+        (
+            params.layers.len() <= 1 && params.layer_psnr.is_empty(),
+            "one quality layer, by rate",
+        ),
+        (
+            matches!(params.tile_parts, TileParts::One | TileParts::ByComponent),
+            "tile-parts by component",
+        ),
+        (params.roi.is_none(), "no region of interest"),
+        (
+            params.packed_headers == PackedHeaders::Inline,
+            "no packed headers",
+        ),
+        (!params.ht && !params.mixed, "Part 1 code-blocks"),
+        (
+            params.decomposition.is_empty()
+                && params.kernel.is_none()
+                && params.array_mct.is_none()
+                && params.nlt.is_none(),
+            "no Part 2 extensions",
+        ),
+        (params.guard_bits <= 7, "guard bits"),
+    ];
+    checks
+        .iter()
+        .find(|(ok, _)| !ok)
+        .map(|(_, need)| format!("the digital-cinema profile needs {need}"))
+}
+
 /// How a tile's packets are split into tile-parts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TileParts {
@@ -207,6 +373,9 @@ pub enum TileParts {
     /// One for each resolution, lowest first, so a reader can stop at the resolution it needs.
     /// Needs an order with resolution outermost: LRCP, RLCP or RPCL.
     ByResolution,
+    /// A new one wherever the packets' component changes: one a component in CPRL, as digital
+    /// cinema has them. At most 255 a tile.
+    ByComponent,
 }
 
 /// Boxes a JP2 or JPH file carries beyond the image's own.
@@ -473,6 +642,11 @@ pub struct EncodeParams {
     pub comment: Option<String>,
     /// A region of interest, coded by max-shift (Part 1 code-blocks only).
     pub roi: Option<Roi>,
+    /// A digital-cinema profile: the codestream is checked against it and marked with it, its
+    /// tile-parts split by component, the 4K profile's progression changes written, and its
+    /// size kept within the profile's caps. [`EncodeParams::cinema`] gives settings it
+    /// admits.
+    pub cinema: Option<Cinema>,
     /// A JP2 file (or JPH for HTJ2K) around the codestream.
     pub jp2: bool,
     /// Further boxes for that file.
@@ -538,6 +712,7 @@ impl Default for EncodeParams {
             plt: false,
             comment: None,
             roi: None,
+            cinema: None,
             jp2: false,
             jp2_boxes: Jp2Boxes::default(),
             guard_bits: 2,
@@ -996,6 +1171,35 @@ fn quant_body(q: &Quant) -> Vec<u8> {
 
 /// Encode `components` by `params` into a codestream, or a JP2 or JPH file.
 pub fn encode(components: &[EncodeComponent<'_>], params: &EncodeParams) -> Result<Vec<u8>> {
+    if let Some(cinema) = params.cinema {
+        if let Some(why) = cinema_refusal(cinema, components, params) {
+            return request(why);
+        }
+        // One layer within the cap; the 4K profile's resolutions to 2K, then the last.
+        let pixels = f64::from(params.width) * f64::from(params.height);
+        let cap = cinema.caps().0 as f64 * 8.0 / pixels;
+        let mut p = params.clone();
+        p.layers = vec![params.layers.first().map_or(cap, |&l| l.min(cap))];
+        p.tile_parts = TileParts::ByComponent;
+        if cinema.four_k() {
+            let top = params.levels;
+            p.progression_changes = vec![
+                ProgressionChange {
+                    resolutions: 0..top,
+                    components: 0..3,
+                    layers: 1,
+                    order: Progression::Cprl,
+                },
+                ProgressionChange {
+                    resolutions: top..top + 1,
+                    components: 0..3,
+                    layers: 1,
+                    order: Progression::Cprl,
+                },
+            ];
+        }
+        return encode_mapped(components, &p);
+    }
     let Some(NonLinearity::BinaryComplement) = params.nlt else {
         return encode_mapped(components, params);
     };
@@ -1295,7 +1499,8 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 ce: c.components.end,
                 order: code_of(c.order),
             })
-            .chain(std::iter::once(crate::markers::Poc {
+            // The 4K cinema profile's two changes cover every packet, and it has no more.
+            .chain(params.cinema.is_none().then_some(crate::markers::Poc {
                 rs: 0,
                 cs: 0,
                 lye: layer_count as u16,
@@ -1894,7 +2099,8 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         // T.801's Table A.2.
         let part2 =
             !params.decomposition.is_empty() || params.kernel.is_some() || params.nlt.is_some();
-        let rsiz = if params.ht { 0x4000_u16 } else { 0 }
+        let rsiz = params.cinema.map_or(0, Cinema::rsiz)
+            | if params.ht { 0x4000_u16 } else { 0 }
             | if part2 { 0x8000 } else { 0 }
             | if params.decomposition.is_empty() {
                 0
@@ -2109,9 +2315,9 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         };
         if params.packed_headers == PackedHeaders::Main {
             let mut runs = Vec::new();
-            for (_, _, heads, _) in parts {
-                runs.extend_from_slice(&(heads.len() as u32).to_be_bytes());
-                runs.extend_from_slice(heads);
+            for p in parts {
+                runs.extend_from_slice(&(p.heads.len() as u32).to_be_bytes());
+                runs.extend_from_slice(&p.heads);
             }
             for seg in segments(&runs, 0) {
                 marker(&mut out, 0xff60, &seg);
@@ -2121,10 +2327,10 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         let mut zppt: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let ppts: Vec<Vec<Vec<u8>>> = parts
             .iter()
-            .map(|(t, _, heads, _)| {
+            .map(|p| {
                 if params.packed_headers == PackedHeaders::TileParts {
-                    let first = zppt.entry(*t).or_insert(0);
-                    let segs = segments(heads, *first);
+                    let first = zppt.entry(p.tile).or_insert(0);
+                    let segs = segments(&p.heads, *first);
                     *first += segs.len();
                     segs
                 } else {
@@ -2134,9 +2340,9 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             .collect();
         let plts: Vec<Vec<Vec<u8>>> = parts
             .iter()
-            .map(|(.., packets)| {
+            .map(|p| {
                 if params.plt {
-                    plt_segments(packets)
+                    plt_segments(&p.packets)
                 } else {
                     Vec::new()
                 }
@@ -2146,15 +2352,16 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             .iter()
             .zip(&ppts)
             .zip(&plts)
-            .map(|(((_, p, _, _), ppt), plt)| {
-                (p.len() + 14 + ppt.iter().chain(plt).map(|s| s.len() + 4).sum::<usize>()) as u32
+            .map(|((p, ppt), plt)| {
+                let segments: Vec<Vec<u8>> = ppt.iter().chain(plt).cloned().collect();
+                p.length(&segments) as u32
             })
             .collect();
         if params.tlm {
             for (z, chunk) in parts.chunks(10920).zip(lengths.chunks(10920)).enumerate() {
                 let mut tlm = vec![z as u8, 0x60];
-                for ((t, ..), len) in chunk.0.iter().zip(chunk.1) {
-                    tlm.extend_from_slice(&(*t as u16).to_be_bytes());
+                for (p, len) in chunk.0.iter().zip(chunk.1) {
+                    tlm.extend_from_slice(&(p.tile as u16).to_be_bytes());
                     tlm.extend_from_slice(&len.to_be_bytes());
                 }
                 marker(&mut out, 0xff55, &tlm);
@@ -2164,16 +2371,16 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         let total: std::collections::HashMap<u32, u8> =
             parts
                 .iter()
-                .fold(std::collections::HashMap::new(), |mut m, (t, ..)| {
-                    *m.entry(*t).or_insert(0) += 1;
+                .fold(std::collections::HashMap::new(), |mut m, p| {
+                    *m.entry(p.tile).or_insert(0) += 1;
                     m
                 });
-        for ((((t, part, ..), len), ppt), plt) in parts.iter().zip(&lengths).zip(&ppts).zip(&plts) {
-            let index = seen.entry(*t).or_insert(0);
-            let mut sot = (*t as u16).to_be_bytes().to_vec();
+        for (((p, len), ppt), plt) in parts.iter().zip(&lengths).zip(&ppts).zip(&plts) {
+            let index = seen.entry(p.tile).or_insert(0);
+            let mut sot = (p.tile as u16).to_be_bytes().to_vec();
             sot.extend_from_slice(&len.to_be_bytes());
             sot.push(*index);
-            sot.push(total[t]);
+            sot.push(total[&p.tile]);
             marker(&mut out, 0xff90, &sot);
             for seg in plt {
                 marker(&mut out, 0xff58, seg);
@@ -2182,7 +2389,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 marker(&mut out, 0xff61, seg);
             }
             out.extend_from_slice(&[0xff, 0x93]);
-            out.extend_from_slice(part);
+            out.extend_from_slice(&p.data);
             *index += 1;
         }
         out.extend_from_slice(&[0xff, 0xd9]);
@@ -2289,15 +2496,76 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             // The most slopes kept within the budget: sizes fall as the threshold rises.
             let (mut lo, mut hi) = (0_usize, slopes.len());
             let mut best = at(f64::INFINITY);
+            let mut best_at = None;
             while lo < hi {
                 let mid = (lo + hi) / 2;
                 let cut = at(slopes[mid]);
                 if (size(&cut)? as f64) <= budget {
                     best = cut;
+                    best_at = Some(mid);
                     lo = mid + 1;
                 } else {
                     hi = mid;
                 }
+            }
+            if let (Some(cinema), true) = (params.cinema, cuts.is_empty()) {
+                // Each component's tile-parts within the profile's cap: a component over it
+                // takes fewer of its own passes; the others keep theirs.
+                let cap = cinema.caps().1;
+                let mut index: Vec<Option<usize>> = vec![best_at; n];
+                let by = |index: &[Option<usize>]| -> Vec<Vec<u16>> {
+                    works
+                        .iter()
+                        .map(|w| {
+                            w.coded
+                                .iter()
+                                .zip(&w.comps)
+                                .map(|(k, &c)| {
+                                    rate::pick(
+                                        &k.hull,
+                                        index[c].map_or(f64::INFINITY, |i| slopes[i]),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .collect()
+                };
+                let component_size = |index: &[Option<usize>], c: usize| -> Result<usize> {
+                    let cut = by(index);
+                    let (parts, _) = write_parts(&works, &[&cut], params, order, &changes, true)?;
+                    Ok(parts
+                        .iter()
+                        .filter(|p| p.component == Some(c))
+                        .map(|p| {
+                            let plt = if params.plt {
+                                plt_segments(&p.packets)
+                            } else {
+                                Vec::new()
+                            };
+                            p.length(&plt)
+                        })
+                        .sum())
+                };
+                for c in 0..n {
+                    if component_size(&index, c)? <= cap {
+                        continue;
+                    }
+                    // The most slopes the component keeps within the cap.
+                    let (mut lo, mut hi) = (0_usize, best_at.map_or(0, |b| b + 1));
+                    index[c] = None;
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        let mut trial = index.clone();
+                        trial[c] = Some(mid);
+                        if component_size(&trial, c)? <= cap {
+                            index[c] = Some(mid);
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                }
+                best = by(&index);
             }
             cuts.push(best);
         }
@@ -2308,23 +2576,19 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     let most = 256 * PACKED_CHUNK;
     if match params.packed_headers {
         PackedHeaders::Inline => false,
-        PackedHeaders::Main => parts.iter().map(|p| p.2.len() + 4).sum::<usize>() > most,
+        PackedHeaders::Main => parts.iter().map(|p| p.heads.len() + 4).sum::<usize>() > most,
         PackedHeaders::TileParts => {
             let mut per_tile: std::collections::HashMap<u32, usize> =
                 std::collections::HashMap::new();
             for p in &parts {
-                *per_tile.entry(p.0).or_insert(0) += p.2.len().div_ceil(PACKED_CHUNK);
+                *per_tile.entry(p.tile).or_insert(0) += p.heads.len().div_ceil(PACKED_CHUNK);
             }
             per_tile.values().any(|&n| n > 256)
         }
     } {
         return request("more packet headers than 256 PPM or PPT segments hold");
     }
-    if params.plt
-        && parts
-            .iter()
-            .any(|(.., packets)| plt_segments(packets).len() > 256)
-    {
+    if params.plt && parts.iter().any(|p| plt_segments(&p.packets).len() > 256) {
         // Zplt counts 256 segments a tile-part.
         return request("a tile-part with more packet lengths than 256 PLT segments hold");
     }
@@ -2348,9 +2612,27 @@ struct TileWork {
     floor: f64,
 }
 
-/// A tile's index, one of its tile-parts, its packet headers where they are packed, and the
-/// length of each of its packets in the tile-part.
-type TilePart = (u32, Vec<u8>, Vec<u8>, Vec<u32>);
+/// One of a tile's tile-parts.
+struct TilePart {
+    /// The tile's index.
+    tile: u32,
+    /// The packets (without their bodies where only measured).
+    data: Vec<u8>,
+    /// Its packet headers, where they are packed.
+    heads: Vec<u8>,
+    /// The length of each of its packets in the tile-part, bodies included.
+    packets: Vec<u32>,
+    /// The component of every packet in it, where they share one.
+    component: Option<usize>,
+}
+
+impl TilePart {
+    /// The tile-part's bytes from SOT on, bodies included, with these PLT and PPT segments.
+    fn length(&self, segments: &[Vec<u8>]) -> usize {
+        14 + self.packets.iter().map(|&p| p as usize).sum::<usize>()
+            + segments.iter().map(|s| s.len() + 4).sum::<usize>()
+    }
+}
 
 /// A tile-part's PLT segments (from Zplt on): its packets' lengths, seven bits a byte, most
 /// significant first, no length split between segments.
@@ -2403,6 +2685,9 @@ fn write_parts(
             (TagEncoder, TagEncoder),
         > = std::collections::HashMap::new();
         let mut current_res = None;
+        let mut current_comp = None;
+        // The component of every packet in the tile-part so far, where they share one.
+        let mut part_comp = None;
         let mut part = Vec::new();
         let mut heads = Vec::new();
         let mut lengths = Vec::new();
@@ -2416,18 +2701,27 @@ fn write_parts(
                 usize::from(id.res),
                 id.precinct as usize,
             );
-            if params.tile_parts == TileParts::ByResolution
-                && current_res.is_some_and(|cur| cur != r)
-                && (!part.is_empty() || !heads.is_empty())
-            {
-                parts.push((
-                    t,
-                    std::mem::take(&mut part),
-                    std::mem::take(&mut heads),
-                    std::mem::take(&mut lengths),
-                ));
+            let split = match params.tile_parts {
+                TileParts::One => false,
+                TileParts::ByResolution => current_res.is_some_and(|cur| cur != r),
+                TileParts::ByComponent => current_comp.is_some_and(|cur| cur != c),
+            };
+            if split && !lengths.is_empty() {
+                parts.push(TilePart {
+                    tile: t,
+                    data: std::mem::take(&mut part),
+                    heads: std::mem::take(&mut heads),
+                    packets: std::mem::take(&mut lengths),
+                    component: part_comp.take(),
+                });
             }
             current_res = Some(r);
+            current_comp = Some(c);
+            part_comp = match part_comp {
+                None if lengths.is_empty() => Some(c),
+                Some(pc) if pc == c => Some(c),
+                _ => None,
+            };
             let before = |k: usize| if l == 0 { 0 } else { cuts[l - 1][ti][k] };
             let now = |k: usize| cuts[l][ti][k];
             let res = &tcs[c].res[r];
@@ -2569,8 +2863,17 @@ fn write_parts(
             part.extend_from_slice(&body);
             lengths.push(length as u32);
         }
-        if !part.is_empty() || !heads.is_empty() || !parts.iter().any(|(pt, ..)| *pt == t) {
-            parts.push((t, part, heads, lengths));
+        if !lengths.is_empty() || !parts.iter().any(|p: &TilePart| p.tile == t) {
+            parts.push(TilePart {
+                tile: t,
+                data: part,
+                heads,
+                packets: lengths,
+                component: part_comp,
+            });
+        }
+        if parts.iter().filter(|p| p.tile == t).count() > 255 {
+            return request("more than 255 tile-parts in a tile");
         }
     }
     Ok((parts, bodies))

@@ -532,10 +532,10 @@ fn encoded(data: &[u8]) -> Option<EncodeParams> {
         },
         progression,
         tile_size,
-        tile_parts: if more & 0x40 != 0 && matches!(progression, Progression::Lrcp) {
-            TileParts::ByResolution
-        } else {
-            TileParts::One
+        tile_parts: match (more & 0x40 != 0, progression) {
+            (true, Progression::Lrcp) => TileParts::ByResolution,
+            (true, Progression::Cprl) => TileParts::ByComponent,
+            _ => TileParts::One,
         },
         sop: more & 0x80 != 0,
         eph: more & 0x80 != 0,

@@ -335,6 +335,12 @@ ej2k_status ej2k_image_interleave(const ej2k_image *image,
 #define EJ2K_ALPHA_STRAIGHT 2      /* straight alpha (2 or 4 components) */
 #define EJ2K_ALPHA_PREMULTIPLIED 3 /* premultiplied alpha (2 or 4) */
 
+/* Digital-cinema profiles (ej2k_encode_options.cinema). */
+#define EJ2K_CINEMA_NONE 0
+#define EJ2K_CINEMA_2K_24 1 /* 2K at 24 frames a second */
+#define EJ2K_CINEMA_2K_48 2 /* 2K at 48 frames a second */
+#define EJ2K_CINEMA_4K_24 3 /* 4K at 24 frames a second */
+
 /* One component to encode. The component's grid is
  * ceil((x0 + width) / dx) - ceil(x0 / dx) samples across and likewise
  * down, x0, y0, width and height being the image's. */
@@ -402,6 +408,14 @@ typedef struct ej2k_encode_options {
      * (samples Y, Cb, Cr) or 12 CMYK; 0 (default) for sRGB or greyscale by
      * the number of colours. */
     uint32_t color_space;
+    /* Appended after ABI version 1: EJ2K_CINEMA_*, a digital-cinema profile.
+     * Three 12-bit unsigned components, as wide or as high as 2048x1080 (2K)
+     * or 4096x2160 (4K). Options left at their defaults take the profile's
+     * settings: the 9-7 at a step of 1/4096, 5 levels (4K: 6), 32x32
+     * code-blocks, its precincts, CPRL, tile-parts by component and TLM; the
+     * size is kept within the profile's caps (layer_rates may ask for less).
+     * Options the profile does not admit are refused. */
+    uint32_t cinema;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

@@ -824,3 +824,41 @@ fn colour_spaces_are_named_when_asked() {
     o.struct_size = std::mem::offset_of!(ej2k_encode_options, color_space) as u32;
     assert_eq!(named(&o), (Some(16), 4));
 }
+
+#[test]
+fn cinema_profiles_are_written_when_asked() {
+    let planes = pattern(2048, 8, 3, 4095);
+    let mut o = encode_options();
+    (o.width, o.height) = (2048, 8);
+    for (cinema, rsiz) in [(EJ2K_CINEMA_2K_24, 3), (EJ2K_CINEMA_2K_48, 3)] {
+        o.cinema = cinema;
+        let cs = encode(&planes, 12, &o);
+        let bytes = cs.bytes();
+        assert_eq!(u16::from_be_bytes([bytes[6], bytes[7]]), rsiz);
+        // Three tile-parts, one a component.
+        assert_eq!(bytes.windows(2).filter(|w| *w == [0xff, 0x90]).count(), 3);
+    }
+    // 8-bit samples, a lossless request and an unknown profile are refused.
+    let comps = |planes: &[Vec<i32>], precision: u32| -> Vec<ej2k_component> {
+        planes
+            .iter()
+            .map(|p| ej2k_component {
+                samples: p.as_ptr(),
+                stride: 0,
+                precision,
+                is_signed: 0,
+                dx: 1,
+                dy: 1,
+            })
+            .collect()
+    };
+    let eight = pattern(2048, 8, 3, 255);
+    for (cinema, planes, precision) in [(EJ2K_CINEMA_2K_24, &eight, 8), (9, &planes, 12)] {
+        o.cinema = cinema;
+        let c = comps(planes, precision);
+        let mut out = null_mut();
+        // SAFETY: live locals.
+        let status = unsafe { ej2k_encode(c.as_ptr(), c.len(), &o, &mut out) };
+        assert_ne!(status, EJ2K_OK);
+    }
+}

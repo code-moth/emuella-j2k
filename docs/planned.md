@@ -3,25 +3,6 @@
 Work that is not done yet, grouped by area. Nothing here is scheduled; the list records what
 is known to be missing so that it can be picked up later.
 
-## Encoder: a feature Pillow can write
-
-Digital-cinema codestreams are something
-[Pillow's JPEG 2000 plugin](https://pillow.readthedocs.io/en/stable/handbook/image-file-formats.html#jpeg-2000)
-(through OpenJPEG) can write and Emuella cannot. They need encoder work, not
-only new options in the bindings.
-
-### Digital-cinema profiles
-
-Pillow's `cinema_mode` writes the 2K profile at 24 or 48 frames per second and
-the 4K profile at 24. The image must match 2048×1080 (2K) or 4096×2160 (4K) on
-at least one side.
-
-Today the encoder sets only the HT and Part 2 bits of the SIZ profile (`Rsiz`),
-never the cinema ones. A cinema mode would set those bits and enforce what the
-profile requires of the codestream, including the image size, tiling, code-block
-size, progression order and rate limits. The rate limits (a cap per frame and per
-component) are the largest part of the work.
-
 ## Encoder: quality and control
 
 ### Exact wavelet gains for small tiles

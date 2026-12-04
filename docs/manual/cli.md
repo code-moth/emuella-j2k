@@ -208,7 +208,8 @@ previews. A 5-3 file cut short of `inf` is lossy.
 | `--precincts <WxH,...>` | precinct sizes, lowest resolution first; the last repeats |
 | `--tiles <WxH>` | tile size (default one tile) |
 | `--tile-origin <x,y>`, `--origin <x,y>` | tile grid and image offsets on the reference grid |
-| `--tile-parts <one\|resolution>` | a tile-part per resolution (needs LRCP, RLCP or RPCL) |
+| `--tile-parts <one\|resolution\|component>` | a tile-part per resolution (needs LRCP, RLCP or RPCL), or a new one wherever the component changes |
+| `--cinema <2k-24\|2k-48\|4k-24>` | a digital-cinema codestream: the profile's settings unless given, its size caps; see the [encoding guide](encoding-guide.md#digital-cinema) |
 | `--sop`, `--eph` | SOP before each packet, EPH after each packet header |
 | `--packed-headers <ppm\|ppt>` | packet headers in the main header or each tile-part header |
 | `--tlm` | a TLM marker of tile-part lengths |

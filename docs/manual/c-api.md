@@ -102,6 +102,7 @@ For an MJ2 frame of two fields, `ej2k_open` with no flags decodes both fields wo
 | `icc_profile`, `icc_profile_size` | JP2: an ICC profile instead of an enumerated space | none |
 | `alpha` | JP2: `EJ2K_ALPHA_AUTO`, `_NONE`, `_STRAIGHT`, `_PREMULTIPLIED` | auto |
 | `color_space` | JP2: the enumerated space named, 16 sRGB, 17 grey, 18 sYCC or 12 CMYK (appended after ABI version 1) | 0: by colours |
+| `cinema` | `EJ2K_CINEMA_2K_24`, `_2K_48`, `_4K_24`: a digital-cinema codestream; options left at their defaults take the profile's settings (appended after ABI version 1) | `EJ2K_CINEMA_NONE` |
 
 Each `ej2k_component` gives `samples` (int32, row by row), `stride` (0: the width), `precision`
 (1–31), `is_signed`, `dx`, `dy`. A subsampled component holds
