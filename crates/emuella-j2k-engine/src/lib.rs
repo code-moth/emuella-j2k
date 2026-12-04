@@ -52,9 +52,10 @@ mod tile;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use compose::{
-    ColourConvert, ColourParams, Composition, Instruction, InstructionSet, JpxFrame, JpxLayer,
-    JpxScene, LayerColour, Life, MAX_STEPS, Opacity, PixelFormat, Registration, RenderOptions,
-    Rendered, Scaling, Step, jpx_render, jpx_scene, mantissa_exponent,
+    ColourConvert, ColourParams, Composition, FrameRef, Instruction, InstructionSet, JpxExtension,
+    JpxFrame, JpxLayer, JpxScene, JpxThread, LayerColour, Life, MAX_STEPS, Opacity, PixelFormat,
+    Registration, RenderOptions, Rendered, Rotation, Scaling, Step, jpx_render, jpx_scene,
+    mantissa_exponent,
 };
 pub use encode::{
     ArrayMct, ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, Jp2Boxes, Kernel,

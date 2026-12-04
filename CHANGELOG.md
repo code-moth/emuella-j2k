@@ -8,6 +8,13 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- JPX instruction rotation (ROT, T.801 Table M.40bis), read, rendered and written:
+  `Instruction::rotation` (`Rotation`: quarter turns clockwise, then a flip), applied after
+  cropping and before scaling. Such instruction sets were refused.
+- JPX multiple codestream boxes (`j2cx`/`j2ci`, M.11.23–24) and compositing layer extensions
+  (`jclx`/`jlxi`, M.11.21–22), read: replicated codestream headers and layers, `creg`
+  indices remapped, presentation threads (`JpxScene::extensions`, `presentation`,
+  `render_frame`, `FrameRef`). `jpx info` lists them. Rust API only.
 - JPX pixel formats (`pxfm`, T.801 M.11.7.8), read and written: fixed point, IEEE floating
   point and RGBE-style mantissa/exponent channels. `JpxLayer::pixel_formats`,
   `PixelFormat::value` and `mantissa_exponent` read samples; `JpxLayerParams::pixel_formats`
@@ -61,6 +68,8 @@ brackets are pull requests in the original development repository, which is not 
   from about 205 (the blocks about 83 ms, from 120); samples are unchanged.
 
 ### Fixed
+- JPX: a composition box's instructions take top-level compositing layers only (M.5.3);
+  with compositing layer extensions they could take the extensions' layers.
 - JPX writer: a chroma key (`Opacity::ChromaKey`) must have one value for each of the
   layer's channels (T.801 M.11.7.6); fewer were written, as an `opct` box the standard
   forbids.

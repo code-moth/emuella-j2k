@@ -40,7 +40,7 @@ into frames; `jpx_render` (or `JpxScene::render`) renders frame *n*:
 1. each layer's codestreams decoded and registered (`creg`);
 2. brought to sRGB (from sRGB, greyscale or sYCC, named by enumerated space or by H.273 code
    points in a `colr` method 5 box; other colour through a `ColourConvert` hook);
-3. cropped, scaled (nearest or bilinear) and placed;
+3. cropped, turned and flipped (ROT), scaled (nearest or bilinear) and placed;
 4. composited over the transparent render area with straight, premultiplied or chroma-key
    opacity (`opct`), persisting layers kept for later frames.
 
@@ -53,6 +53,16 @@ can make the renderer do.
 
 > The layouts of `opct`, `creg` and the LIFE persistence bit were written without the standard's
 > text to hand; see [`docs/review/unverified-points.md`](../review/unverified-points.md).
+
+### Compositing layer extensions and multiple codestream boxes
+
+Codestreams in multiple codestream boxes (`j2cx`) follow the top-level ones. A compositing
+layer extensions box (`jclx`) repeats its codestream and compositing layer headers Mjclx times;
+`JpxScene::layers` holds those layers after the top-level ones, each replica's registered
+codestreams renumbered, and `JpxScene::extensions` their presentation threads. A global
+presentation thread is the composition's frames, then each extension's thread
+(`JpxScene::presentation(t)`, `presentation_threads`); `render_frame` draws one, over what
+the composition left in the background. Reading only; at most 65,535 codestreams and layers.
 
 ### Writing
 

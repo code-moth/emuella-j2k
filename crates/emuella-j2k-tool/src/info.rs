@@ -421,6 +421,14 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
         if let Some((x, y, w, h)) = i.crop {
             let _ = write!(text, ", crop {w}x{h} at {x},{y}");
         }
+        if let Some(r) = i.rotation {
+            let _ = write!(
+                text,
+                ", turned {}° clockwise{}",
+                90 * u32::from(r.quarter_turns),
+                if r.flip { " and flipped" } else { "" }
+            );
+        }
         if let Some((w, h)) = i.size {
             let _ = write!(text, ", scaled to {w}x{h}");
         }
@@ -470,6 +478,35 @@ pub fn composition(bytes: &[u8]) -> Res<String> {
             "endless",
             format!("frames {}..{} repeat without end", r.start, r.end),
         );
+    }
+    for (e, x) in scene.extensions.iter().enumerate() {
+        line(
+            out,
+            &format!("extension {e}"),
+            format!(
+                "{} codestream and {} layer headers, {} times; {} threads{}",
+                x.codestream_headers,
+                x.layers,
+                x.repeat,
+                x.threads.len(),
+                x.life_start_ms
+                    .map_or_else(String::new, |s| format!(" from {s} ms"))
+            ),
+        );
+        for (t, th) in x.threads.iter().enumerate() {
+            line(
+                out,
+                &format!("  thread {t}"),
+                format!(
+                    "layers {}, {} frames",
+                    match (th.layers.first(), th.layers.last()) {
+                        (Some(a), Some(b)) => format!("{a}..={b} ({})", th.layers.len()),
+                        _ => "none".into(),
+                    },
+                    th.frames.len()
+                ),
+            );
+        }
     }
     Ok(std::mem::take(out))
 }

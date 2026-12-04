@@ -144,6 +144,7 @@ fn crop_offset_scale_and_straight_opacity() {
                         offset: Some((5, 3)),
                         size: Some((4, 6)),
                         crop: Some((1, 1, 2, 3)),
+                        rotation: None,
                         life: None,
                     }],
                     ..Default::default()
@@ -663,12 +664,14 @@ fn hostile_compositions_fail_cleanly() {
                     offset: Some((u32::MAX, 3)),
                     size: Some((u32::MAX, u32::MAX)),
                     crop: Some((3, 3, u32::MAX, u32::MAX)),
+                    rotation: None,
                     life: None,
                 },
                 Instruction {
                     offset: Some((0, 0)),
                     size: Some((u32::MAX, u32::MAX)),
                     crop: Some((3, 3, u32::MAX, u32::MAX)),
+                    rotation: None,
                     life: None,
                 },
             ],

@@ -164,7 +164,7 @@ Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and 
 - [x] ✗ **`inst` box ITYP bits** (Table M.38): XO/YO 0x0001, WIDTH/HEIGHT 0x0002,
       LIFE/NEXT-USE/PERSIST **0x0008**, crop 0x0020, ROT 0x0040 (Amd. 3, Table M.40bis);
       0x0004 is reserved. The engine read and wrote LIFE as 0x0004. **Fixed:** 0x0008 both
-      ways, 0x0004 refused; ROT is not read yet (refused). ✓ PERSIST as LIFE's top bit, LIFE 2³¹−1 a pause
+      ways, 0x0004 refused. ROT **done** (see below). ✓ PERSIST as LIFE's top bit, LIFE 2³¹−1 a pause
       without end, REPT 65535 without end, NEXT-USE as described.
 - [x] ✗ `copt`: Cor. 3 renames LOOP to **GREPT**: repeats *after* the first showing (0 = shown
       once), 255 without end. **Fixed:** `Composition::repeats` gives the count, and `jpx
@@ -195,8 +195,33 @@ Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and 
       then VIDFRNG in the top bit of a last byte. **Done, read and written.** The text gives
       no rreq feature for it. H.273's (1, 13, 0, full) is read as sRGB and (1, 13, 5 or 6,
       full) as sYCC, from H.273's tables rather than T.801.
-- [ ] Not read yet: `jclx`/`jlxi` compositing layer extensions and `j2cx`/`j2ci` multiple
-      codestream boxes (Amd. 3).
+- [x] ✓ ROT (Tables M.40, M.40bis): ITYP 0x0040, 32 bits after the crop fields; low
+      nibble 1–4 turns 0°/90°/180°/270° clockwise, bit 4 flips left to right after turning;
+      applied after cropping, before scaling. **Done, read and written.** Readings: ROT 0
+      ("the codestream's orientation", which a JPEG 2000 codestream does not state) is drawn
+      unturned; 0x10 (flip, turn unstated) flips unturned; the writer always states the turn
+      (1–4). No rreq feature names ROT. Checked against layers turned by hand.
+- [x] ✓ `j2cx`/`j2ci` (M.11.23–24): `j2ci` first (Ncs, Ltbl, 32 bits each), then `jp2c`,
+      `ftbl` or nested `j2cx`; the count must equal Ncs. **Done, read** (codestreams numbered
+      after the top-level ones, in file order; nesting to depth 8; Ltbl not used). Not written.
+- [x] ✓ `jclx`/`jlxi` (M.11.21–22): `jlxi` first (M, C, L, T, F, then LIFE-START only when
+      T ≠ 0), then C `jpch`, then groups of `jplh` followed by `inst`; only the last group may
+      lack instructions. **Done, read:** M = 0 resolved from Ctotal in the last box;
+      codestream headers and layers replicated and numbered as M.11.21 says; Cmap applied to
+      `creg` indices; registration in all layers or none; threads rendered by
+      `JpxScene::presentation`/`render_frame`. Up to 65,535 codestreams and layers (`creg`'s
+      16 bits). Not written. Readings to confirm, ideally against Kakadu:
+      - **Cmap's domain.** The text has an original index c in [Cprev, Cprev + C), but its
+        formula Cmap(r, c) = Cprev − Ctop + r·C + c (c ≥ Ctop) and Lmap both read c as
+        numbered right after the top-level headers. The two agree for the first extension
+        box only. Followed: the formula, c in [Ctop, Ctop + C); others refused as corrupt.
+        Amd. 3 has the same text.
+      - **Lrefg.** Its "procedure ... given below" is not in the text. Read: a thread's
+        instructions take its group's layers replica by replica (r = 0..M, then j = 1..Lg),
+        as M.5.3.2.2's "next unused layer" does.
+      - **Backgrounds.** A thread's frame is drawn over what the composition's frames
+        persist ("inherits") and its own earlier frames', no other thread's. Fjclx is
+        reported, not enforced; LIFE-START is reported, earlier frames not cut short.
 
 ## ITU-T T.808 | ISO/IEC 15444-9 (JPIP) — `crates/emuella-j2k-jpip` — **checked against the text**
 

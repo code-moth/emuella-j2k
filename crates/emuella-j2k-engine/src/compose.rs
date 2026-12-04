@@ -310,6 +310,67 @@ pub struct Instruction {
     pub life: Option<Life>,
     /// XC, YC, WC, HC: the part of the layer used (ITYP bit 5); else all of it.
     pub crop: Option<(u32, u32, u32, u32)>,
+    /// ROT (ITYP bit 6, 0x0040; Table M.40bis): turned and flipped after cropping, before
+    /// scaling.
+    pub rotation: Option<Rotation>,
+}
+
+/// An instruction's rotation (ROT, T.801 Table M.40bis): quarter turns clockwise, then a flip
+/// left to right.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct Rotation {
+    /// Quarter turns clockwise, 0 to 3.
+    pub quarter_turns: u8,
+    /// Whether the turned image is then flipped left to right.
+    pub flip: bool,
+}
+
+impl Rotation {
+    /// Reads ROT: 0 (orientation unspecified, as JPEG 2000 codestreams have none, unturned),
+    /// 1 to 4 for 0°, 90°, 180° and 270°, with 0x10 for the flip; 0x10 alone flips unturned.
+    pub fn from_code(code: u32) -> Result<Self> {
+        let flip = code & 0x10 != 0;
+        match code & !0x10 {
+            0 => Ok(Self {
+                quarter_turns: 0,
+                flip,
+            }),
+            n @ 1..=4 => Ok(Self {
+                quarter_turns: (n - 1) as u8,
+                flip,
+            }),
+            _ => Err(Error::Unsupported(format!(
+                "instruction rotation {code:#x}, a reserved value"
+            ))),
+        }
+    }
+
+    /// ROT as written: the turn always stated (1 to 4).
+    pub fn code(self) -> Option<u32> {
+        (self.quarter_turns < 4)
+            .then(|| (u32::from(self.quarter_turns) + 1) | (u32::from(self.flip) << 4))
+    }
+
+    /// A `w` by `h` image's size once turned.
+    pub fn turned(self, (w, h): (u64, u64)) -> (u64, u64) {
+        if self.quarter_turns % 2 == 1 {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    }
+
+    /// Where sample (i, j) of the turned and flipped image comes from in the `w` by `h` image.
+    pub fn source(self, (i, j): (u64, u64), (w, h): (u64, u64)) -> (u64, u64) {
+        let (rw, _) = self.turned((w, h));
+        let i = if self.flip { rw - 1 - i } else { i };
+        match self.quarter_turns % 4 {
+            0 => (i, j),
+            1 => (j, h - 1 - i),
+            2 => (w - 1 - i, h - 1 - j),
+            _ => (w - 1 - j, i),
+        }
+    }
 }
 
 /// An instruction's timing.
@@ -405,6 +466,9 @@ pub struct JpxScene<'a> {
     pub layers: Vec<JpxLayer<'a>>,
     /// The composition box; without one the first layer alone is shown (Annex M).
     pub composition: Option<Composition>,
+    /// Compositing layer extensions boxes, in file order: their layers follow the top-level
+    /// ones in `layers`; their threads extend the composition ([`JpxScene::presentation`]).
+    pub extensions: Vec<JpxExtension>,
     pub steps: Vec<Step>,
     pub frames: Vec<JpxFrame>,
     /// Whether the instructions unrolled past [`MAX_STEPS`] and were cut there.
@@ -415,6 +479,45 @@ pub struct JpxScene<'a> {
     /// [`Composition::repeats`] (the whole sequence shown again from a cleared area), the
     /// frames are shown once.
     pub endless: Option<std::ops::Range<usize>>,
+}
+
+/// A compositing layer extensions box (`jclx`, T.801 M.11.21) as the scene takes it.
+#[derive(Debug, Clone)]
+pub struct JpxExtension {
+    /// Mjclx: how many times its headers are replicated.
+    pub repeat: u32,
+    /// Cjclx and Ljclx: its codestream and compositing layer headers, each replica's.
+    pub codestream_headers: usize,
+    pub layers: usize,
+    /// Fjclx: frames in each of its threads, as its info box says (0 where not given).
+    pub frames: u32,
+    /// LIFE-START: where its threads begin, in milliseconds from the composition's first
+    /// frame; earlier frames are cut short there.
+    pub life_start_ms: Option<u32>,
+    /// Its presentation threads, one a compositing group with instructions.
+    pub threads: Vec<JpxThread>,
+}
+
+/// A presentation thread: a compositing group's instruction sets carried out over its layers,
+/// replica after replica (M.11.21), as the composition box's are over the top-level layers.
+#[derive(Debug, Clone)]
+pub struct JpxThread {
+    /// Its layers in the order its instructions take them, as indices of [`JpxScene::layers`].
+    pub layers: Vec<usize>,
+    pub sets: Vec<InstructionSet>,
+    /// Its steps, their layers indices of [`JpxScene::layers`] and their sets of `sets`.
+    pub steps: Vec<Step>,
+    pub frames: Vec<JpxFrame>,
+    pub truncated: bool,
+    pub endless: Option<std::ops::Range<usize>>,
+}
+
+/// A frame of a presentation: the composition box's (`thread` `None`) or an extension's
+/// thread's, (extension, thread), each counted from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRef {
+    pub thread: Option<(usize, usize)>,
+    pub frame: usize,
 }
 
 /// How a layer is scaled to an instruction's size.
@@ -615,13 +718,14 @@ fn instruction_set(body: &[u8]) -> Result<InstructionSet> {
     }
     let kind = be16(body, 0);
     // Table M.38: XO/YO 0x0001, WIDTH/HEIGHT 0x0002, LIFE/PERSIST/NEXT-USE 0x0008, crop
-    // 0x0020, ROT 0x0040 (not read); 0x0004 and the rest are reserved.
-    if kind & !(1 | 2 | 8 | 32) != 0 {
+    // 0x0020, ROT 0x0040; 0x0004 and the rest are reserved.
+    if kind & !(1 | 2 | 8 | 32 | 64) != 0 {
         return Err(Error::Unsupported(format!("instruction type {kind:#06x}")));
     }
     let has = |bit: u16| kind & bit != 0;
     let size = 8 * (usize::from(has(1)) + usize::from(has(2)) + usize::from(has(8)))
-        + 16 * usize::from(has(32));
+        + 16 * usize::from(has(32))
+        + 4 * usize::from(has(64));
     let rest = &body[8..];
     let mut set = InstructionSet {
         repeat: be16(body, 2),
@@ -657,6 +761,9 @@ fn instruction_set(body: &[u8]) -> Result<InstructionSet> {
         }
         if has(32) {
             i.crop = Some((field(), field(), field(), field()));
+        }
+        if has(64) {
+            i.rotation = Some(Rotation::from_code(field())?);
         }
         set.instructions.push(i);
     }
@@ -798,11 +905,12 @@ pub(crate) fn unroll(c: &Composition, layers: usize) -> Timeline {
 /// A JPX file (or a JP2 or JPH one, read as JPX is) read for rendering: its compositing
 /// layers (one a `jplh` box, or one of codestream 0 where it has none), its composition and
 /// the frames that unrolls into; without a composition, one frame of the first layer.
-pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
+pub fn jpx_scene<'a>(input: &'a [u8]) -> Result<JpxScene<'a>> {
     let file = jpx(input)?;
     let (_, _, len) = next_box(input)?;
     let mut rest = &input[len..];
     let (mut jp2h, mut jplh, mut comp) = (None, Vec::new(), None);
+    let (mut top_headers, mut jclx) = (0, Vec::new());
     while !rest.is_empty() {
         let Ok((kind, body, len)) = next_box(rest) else {
             break;
@@ -810,6 +918,8 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
         match &kind {
             b"jp2h" if jp2h.is_none() => jp2h = Some(body),
             b"jplh" => jplh.push(body),
+            b"jpch" => top_headers += 1,
+            b"jclx" => jclx.push(crate::jpx::extension(body)?),
             b"comp" if comp.is_none() => comp = Some(body),
             _ => {}
         }
@@ -832,13 +942,18 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
     for (k, b) in base.iter().filter(|(k, _)| k == b"cdef") {
         header_box(&mut base_defs, k, b)?;
     }
+    let jplh_count = jplh.len();
     let headers: Vec<Option<&[u8]>> = if jplh.is_empty() {
         vec![None]
     } else {
         jplh.into_iter().map(Some).collect()
     };
     let mut layers = Vec::with_capacity(headers.len());
-    for (n, header) in headers.into_iter().enumerate() {
+    // Layer `n` from its header; `remap` maps the codestream numbers its `creg` gives.
+    let make = |n: usize,
+                header: Option<&'a [u8]>,
+                remap: &dyn Fn(u16) -> Result<u16>|
+     -> Result<JpxLayer<'a>> {
         let mut layer = JpxLayer {
             codestreams: vec![Registration {
                 codestream: u16::try_from(n).unwrap_or(u16::MAX),
@@ -873,6 +988,9 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
                 b"cdef" => header_box(&mut defs, &kind, body)?,
                 b"creg" if !layer.registered => {
                     (layer.grid, layer.codestreams) = registration(body)?;
+                    for r in &mut layer.codestreams {
+                        r.codestream = remap(r.codestream)?;
+                    }
                     layer.registered = true;
                 }
                 b"res " => {
@@ -910,11 +1028,106 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
                 Ok(all)
             })?);
         }
-        layers.push(layer);
+        Ok(layer)
+    };
+    for (n, header) in headers.into_iter().enumerate() {
+        layers.push(make(n, header, &Ok)?);
     }
     let composition = comp.map(composition).transpose()?;
+    // The composition box's instructions take top-level layers only (M.5.3).
+    let top_layers = layers.len();
+    // Compositing layer extensions (M.11.21): their layers numbered after those before, each
+    // replica's registered codestreams remapped, and their presentation threads.
+    let mut extensions = Vec::with_capacity(jclx.len());
+    if !jclx.is_empty() {
+        if top_headers == 0 || jplh_count == 0 || composition.is_none() {
+            return corrupt(
+                "compositing layer extensions without a composition and top-level codestream \
+                 and layer headers",
+            );
+        }
+        crate::jpx::resolve_repeats(&mut jclx, top_headers, file.codestreams.len())?;
+    }
+    let mut cprev = top_headers;
+    let registered = layers.iter().any(|l| l.registered);
+    for x in &jclx {
+        let c = x.codestream_headers.len();
+        let mut threads: Vec<Vec<usize>> = vec![Vec::new(); x.threads as usize];
+        for r in 0..x.repeat as usize {
+            let base = cprev + r * c;
+            for (g, (headers, _)) in x.groups.iter().enumerate() {
+                for header in headers {
+                    let n = layers.len();
+                    // Cmap(r, c): top-level codestreams as they are, the box's own from its
+                    // first replica's numbers as written, read as following the top-level ones.
+                    let remap = |k: u16| -> Result<u16> {
+                        let k = usize::from(k);
+                        let mapped = if k < top_headers {
+                            k
+                        } else if k < top_headers + c {
+                            base + k - top_headers
+                        } else {
+                            return corrupt(format!(
+                                "layer {n}: codestream {k} past the {top_headers} top-level and \
+                                 {c} extension headers"
+                            ));
+                        };
+                        u16::try_from(mapped).or_else(|_| corrupt("a codestream past 65535"))
+                    };
+                    let layer = make(n, Some(header), &remap)?;
+                    if registered != layer.registered {
+                        return corrupt(format!(
+                            "layer {n}: codestream registration in some layers and not others"
+                        ));
+                    }
+                    layers.push(layer);
+                    if let Some(t) = threads.get_mut(g) {
+                        t.push(n);
+                    }
+                }
+            }
+        }
+        cprev += x.repeat as usize * c;
+        let size = composition.as_ref().map_or((0, 0), |c| (c.width, c.height));
+        let threads = threads
+            .into_iter()
+            .zip(&x.groups)
+            .map(|(order, (_, sets))| {
+                let sets = sets
+                    .iter()
+                    .map(|b| instruction_set(b))
+                    .collect::<Result<Vec<_>>>()?;
+                let c = Composition {
+                    width: size.0,
+                    height: size.1,
+                    loops: 0,
+                    sets,
+                };
+                let mut t = unroll(&c, order.len());
+                for step in &mut t.steps {
+                    step.layer = order[step.layer];
+                }
+                Ok(JpxThread {
+                    layers: order,
+                    sets: c.sets,
+                    steps: t.steps,
+                    frames: t.frames,
+                    truncated: t.truncated,
+                    endless: t.endless,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        extensions.push(JpxExtension {
+            repeat: x.repeat,
+            codestream_headers: c,
+            layers: x.groups.iter().map(|g| g.0.len()).sum::<usize>(),
+            frames: x.frames,
+            life_start_ms: x.life_start_ms,
+            threads,
+        });
+    }
     let t = match &composition {
-        Some(c) => unroll(c, layers.len()),
+        Some(c) => unroll(c, top_layers),
         None => Timeline {
             steps: vec![Step {
                 layer: 0,
@@ -934,6 +1147,7 @@ pub fn jpx_scene(input: &[u8]) -> Result<JpxScene<'_>> {
         file,
         layers,
         composition,
+        extensions,
         steps: t.steps,
         frames: t.frames,
         truncated: t.truncated,
@@ -1331,14 +1545,78 @@ impl<'a> JpxScene<'a> {
             .frames
             .get(frame)
             .ok_or_else(|| Error::Request(format!("frame {frame} of {}", self.frames.len())))?;
-        let (width, height) = self.size()?;
-        let mut todo: Vec<&Step> = self.frames[..frame]
-            .iter()
-            .flat_map(|g| &self.steps[g.steps.clone()])
-            .filter(|s| s.persist)
+        let sets = self.composition.as_ref().map(|c| &c.sets[..]);
+        let mut todo = drawn(sets, &self.steps, &self.frames[..frame], true);
+        todo.extend(drawn(sets, &self.steps, std::slice::from_ref(f), false));
+        self.compose(&todo, f.duration_ms, o)
+    }
+
+    /// The frames a global presentation thread shows (M.5.3), `thread` counted from 0: the
+    /// composition box's, then those of each compositing layer extensions box with threads,
+    /// its thread `min(thread, threads − 1)`. Without extension threads, the composition's.
+    pub fn presentation(&self, thread: usize) -> Vec<FrameRef> {
+        let mut out: Vec<FrameRef> = (0..self.frames.len())
+            .map(|frame| FrameRef {
+                thread: None,
+                frame,
+            })
             .collect();
-        todo.extend(&self.steps[f.steps.clone()]);
-        let grey = todo.iter().all(|s| self.grey(s.layer));
+        for (e, x) in self.extensions.iter().enumerate() {
+            let Some(last) = x.threads.len().checked_sub(1) else {
+                continue;
+            };
+            let t = thread.min(last);
+            out.extend((0..x.threads[t].frames.len()).map(|frame| FrameRef {
+                thread: Some((e, t)),
+                frame,
+            }));
+        }
+        out
+    }
+
+    /// The number of global presentation threads (T, M.11.21): the most any compositing layer
+    /// extensions box defines, at least 1.
+    pub fn presentation_threads(&self) -> usize {
+        self.extensions
+            .iter()
+            .map(|x| x.threads.len())
+            .max()
+            .unwrap_or(0)
+            .max(1)
+    }
+
+    /// Renders a frame of [`JpxScene::presentation`]. A thread's frame is drawn over what the
+    /// composition box's frames leave in the background and its own earlier frames' (those of
+    /// other threads do not persist into it, M.11.21).
+    pub fn render_frame(&self, at: FrameRef, o: &RenderOptions<'_>) -> Result<Rendered> {
+        let Some((e, t)) = at.thread else {
+            return self.render(at.frame, o);
+        };
+        let thread = self
+            .extensions
+            .get(e)
+            .and_then(|x| x.threads.get(t))
+            .ok_or_else(|| Error::Request(format!("thread {t} of extension {e}")))?;
+        let f = thread.frames.get(at.frame).ok_or_else(|| {
+            Error::Request(format!("frame {} of {}", at.frame, thread.frames.len()))
+        })?;
+        let sets = self.composition.as_ref().map(|c| &c.sets[..]);
+        let mut todo = drawn(sets, &self.steps, &self.frames, true);
+        let own = Some(&thread.sets[..]);
+        todo.extend(drawn(own, &thread.steps, &thread.frames[..at.frame], true));
+        todo.extend(drawn(own, &thread.steps, std::slice::from_ref(f), false));
+        self.compose(&todo, f.duration_ms, o)
+    }
+
+    /// Draws `todo`'s layers by their instructions, in order, on a cleared render area.
+    fn compose(
+        &self,
+        todo: &[(usize, Instruction)],
+        duration_ms: Option<u64>,
+        o: &RenderOptions<'_>,
+    ) -> Result<Rendered> {
+        let (width, height) = self.size()?;
+        let grey = todo.iter().all(|s| self.grey(s.0));
         let nc = if grey { 1 } else { 3 };
         let area = u64::from(width) * u64::from(height);
         check(
@@ -1357,11 +1635,11 @@ impl<'a> JpxScene<'a> {
         let budget = o.max_samples.unwrap_or(1 << 24);
         let mut cache: HashMap<usize, Rc<LayerImage>> = HashMap::new();
         let mut cached = 0_u64;
-        for step in todo {
-            let image = match cache.get(&step.layer) {
+        for &(layer, ins) in todo {
+            let image = match cache.get(&layer) {
                 Some(i) => Rc::clone(i),
                 None => {
-                    let i = Rc::new(self.layer_image(step.layer, o, &mut work)?);
+                    let i = Rc::new(self.layer_image(layer, o, &mut work)?);
                     let n = u64::from(i.width)
                         .saturating_mul(u64::from(i.height))
                         .saturating_mul(i.colour.len() as u64 + 1);
@@ -1370,19 +1648,13 @@ impl<'a> JpxScene<'a> {
                         cached = 0;
                     }
                     if n <= budget {
-                        cache.insert(step.layer, Rc::clone(&i));
+                        cache.insert(layer, Rc::clone(&i));
                         cached += n;
                     }
                     i
                 }
             };
             precision = precision.max(image.precision);
-            let ins = self
-                .composition
-                .as_ref()
-                .map_or(Instruction::default(), |c| {
-                    c.sets[step.set].instructions[step.instruction]
-                });
             draw(&mut canvas, (width, height), &image, &ins, o, &mut work)?;
         }
         // Back to straight alpha at the precision of the widest layer drawn.
@@ -1426,9 +1698,29 @@ impl<'a> JpxScene<'a> {
             height,
             grey,
             planes,
-            duration_ms: f.duration_ms,
+            duration_ms,
         })
     }
+}
+
+/// The steps of `frames` as (layer, instruction), only those that persist where `persisting`.
+fn drawn(
+    sets: Option<&[InstructionSet]>,
+    steps: &[Step],
+    frames: &[JpxFrame],
+    persisting: bool,
+) -> Vec<(usize, Instruction)> {
+    frames
+        .iter()
+        .flat_map(|f| &steps[f.steps.clone()])
+        .filter(|s| !persisting || s.persist)
+        .map(|s| {
+            let ins = sets.map_or(Instruction::default(), |sets| {
+                sets[s.set].instructions[s.instruction]
+            });
+            (s.layer, ins)
+        })
+        .collect()
 }
 
 /// sYCC to sRGB (IEC 61966-2-1 Amendment 1), each channel in 0 to 1, chroma about its middle
@@ -1460,9 +1752,12 @@ fn draw(
         let (x, y) = (u64::from(x).min(lw), u64::from(y).min(lh));
         (x, y, u64::from(w).min(lw - x), u64::from(h).min(lh - y))
     });
+    let rot = ins.rotation.unwrap_or_default();
+    // The cropped part turned: (rw, rh), each of its samples found back in the layer.
+    let (rw, rh) = rot.turned((wc, hc));
     let (tw, th) = ins
         .size
-        .map_or((wc, hc), |(w, h)| (u64::from(w), u64::from(h)));
+        .map_or((rw, rh), |(w, h)| (u64::from(w), u64::from(h)));
     let (xo, yo) = ins
         .offset
         .map_or((0, 0), |(x, y)| (u64::from(x), u64::from(y)));
@@ -1477,6 +1772,10 @@ fn draw(
     *work = work.saturating_add((x1 - xo) * (y1 - yo) * (nc as u64 + 1));
     check("compositing", *work, o.max_work)?;
     let lw = lw as usize;
+    let index = |i: u64, j: u64| {
+        let (x, y) = rot.source((i, j), (wc, hc));
+        (yc + y) as usize * lw + (xc + x) as usize
+    };
     // A source channel (colour c, or alpha where c is nc), at a layer index.
     let get = |c: usize, k: usize| -> f32 {
         if c == nc {
@@ -1493,30 +1792,25 @@ fn draw(
             let u = x - xo;
             match o.scaling {
                 Scaling::Nearest => {
-                    let sx = (xc + (2 * u + 1) * wc / (2 * tw)) as usize;
-                    let sy = (yc + (2 * v + 1) * hc / (2 * th)) as usize;
-                    let k = sy * lw + sx;
+                    let k = index((2 * u + 1) * rw / (2 * tw), (2 * v + 1) * rh / (2 * th));
                     for (c, p) in px.iter_mut().enumerate() {
                         *p = get(c, k);
                     }
                 }
                 Scaling::Bilinear => {
-                    let at = |t: u64, scaled: u64, src: u64, start: u64| {
+                    let at = |t: u64, scaled: u64, src: u64| {
                         let f = ((t as f64 + 0.5) * src as f64 / scaled as f64 - 0.5)
                             .clamp(0.0, (src - 1) as f64);
                         let i = f.floor() as u64;
-                        let i1 = (i + 1).min(src - 1);
-                        (
-                            (start + i) as usize,
-                            (start + i1) as usize,
-                            (f - i as f64) as f32,
-                        )
+                        (i, (i + 1).min(src - 1), (f - i as f64) as f32)
                     };
-                    let (sx0, sx1, fx) = at(u, tw, wc, xc);
-                    let (sy0, sy1, fy) = at(v, th, hc, yc);
+                    let (sx0, sx1, fx) = at(u, tw, rw);
+                    let (sy0, sy1, fy) = at(v, th, rh);
                     for (c, p) in px.iter_mut().enumerate() {
-                        let top = get(c, sy0 * lw + sx0) * (1.0 - fx) + get(c, sy0 * lw + sx1) * fx;
-                        let bot = get(c, sy1 * lw + sx0) * (1.0 - fx) + get(c, sy1 * lw + sx1) * fx;
+                        let top =
+                            get(c, index(sx0, sy0)) * (1.0 - fx) + get(c, index(sx1, sy0)) * fx;
+                        let bot =
+                            get(c, index(sx0, sy1)) * (1.0 - fx) + get(c, index(sx1, sy1)) * fx;
                         *p = top * (1.0 - fy) + bot * fy;
                     }
                 }

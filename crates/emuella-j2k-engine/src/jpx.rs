@@ -57,7 +57,7 @@ pub fn color_space_name(space: u32) -> Option<&'static str> {
     })
 }
 
-fn corrupt<T>(what: &str) -> Result<T> {
+fn corrupt<T>(what: impl Into<String>) -> Result<T> {
     Err(Error::Corrupt(what.into()))
 }
 
@@ -125,6 +125,170 @@ fn requirements(rreq: &[u8]) -> Result<Vec<u16>> {
     Ok(out)
 }
 
+/// Most codestreams or compositing layers a file's extension boxes may bring it to: indices
+/// stay within `creg`'s 16 bits.
+pub(crate) const MAX_EXTENDED: u64 = 65_535;
+
+/// A compositing group: its compositing layer headers, then its instruction sets.
+pub(crate) type Group<'a> = (Vec<&'a [u8]>, Vec<&'a [u8]>);
+
+/// A compositing layer extensions box (`jclx`, T.801 M.11.21) as read: its info box's fields,
+/// its codestream headers and its compositing groups, each layer headers then instruction
+/// sets.
+#[derive(Debug, Clone)]
+pub(crate) struct Extension<'a> {
+    /// Mjclx, resolved where the info box gives 0 ([`resolve_repeats`]).
+    pub(crate) repeat: u32,
+    pub(crate) codestream_headers: Vec<&'a [u8]>,
+    pub(crate) groups: Vec<Group<'a>>,
+    /// Tjclx, Fjclx and LIFE-START.
+    pub(crate) threads: u32,
+    pub(crate) frames: u32,
+    pub(crate) life_start_ms: Option<u32>,
+}
+
+/// Reads a `jclx` box: its first box `jlxi` (M.11.22), then Cjclx codestream headers, then
+/// compositing groups (layer headers, then instruction sets), metadata boxes passed over.
+pub(crate) fn extension(body: &[u8]) -> Result<Extension<'_>> {
+    let all = boxes(body)?;
+    let Some((b"jlxi", info)) = all.first().map(|(k, b)| (k, *b)) else {
+        return corrupt("a compositing layer extensions box without its info box first");
+    };
+    let field = |k: usize| u32::from_be_bytes(info[4 * k..4 * k + 4].try_into().expect("4"));
+    if info.len() < 20 {
+        return corrupt("a compositing layer extensions info box cut short");
+    }
+    let (repeat, c, l, t, f) = (field(0), field(1), field(2), field(3), field(4));
+    let life_start_ms = match (t, info.len()) {
+        (0, 20) => None,
+        (1.., 24) => Some(field(5)),
+        _ => return corrupt("a compositing layer extensions info box of another length"),
+    };
+    let mut x = Extension {
+        repeat,
+        codestream_headers: Vec::new(),
+        groups: Vec::new(),
+        threads: t,
+        frames: f,
+        life_start_ms,
+    };
+    for (kind, b) in &all[1..] {
+        match kind {
+            b"jpch" if x.groups.is_empty() => x.codestream_headers.push(b),
+            b"jpch" => return corrupt("a codestream header after a compositing layer header"),
+            b"jplh" => match x.groups.last_mut() {
+                Some((_, sets)) if sets.is_empty() => {}
+                _ => x.groups.push((Vec::new(), Vec::new())),
+            },
+            b"inst" if x.groups.is_empty() => {
+                return corrupt("an instruction set before any compositing layer header");
+            }
+            _ => {}
+        }
+        if let Some((layers, sets)) = x.groups.last_mut() {
+            match kind {
+                b"jplh" => layers.push(*b),
+                b"inst" => sets.push(*b),
+                _ => {}
+            }
+        }
+    }
+    let layers: usize = x.groups.iter().map(|g| g.0.len()).sum();
+    let with_sets = x.groups.iter().filter(|g| !g.1.is_empty()).count();
+    let last_bare = x.groups.last().is_some_and(|g| g.1.is_empty());
+    if x.codestream_headers.len() as u64 != u64::from(c) || layers as u64 != u64::from(l) {
+        return corrupt(format!(
+            "a compositing layer extensions box of {} codestream and {layers} layer headers, \
+             its info box saying {c} and {l}",
+            x.codestream_headers.len()
+        ));
+    }
+    if x.groups.is_empty()
+        || with_sets as u64 != u64::from(t)
+        || (with_sets + usize::from(last_bare) != x.groups.len())
+    {
+        return corrupt(format!(
+            "a compositing layer extensions box of {} groups, {with_sets} with instructions, \
+             for {t} threads",
+            x.groups.len()
+        ));
+    }
+    Ok(x)
+}
+
+/// Resolves each extension's Mjclx (M.11.21): the info box's, else, in the last box only and
+/// where it has codestream headers, from `Ctotal = Cprev + Mjclx · Cjclx`.
+pub(crate) fn resolve_repeats(
+    extensions: &mut [Extension<'_>],
+    top_headers: usize,
+    total: usize,
+) -> Result<()> {
+    let (mut cprev, mut layers) = (top_headers as u64, 0_u64);
+    let last = extensions.len().saturating_sub(1);
+    for (k, x) in extensions.iter_mut().enumerate() {
+        let c = x.codestream_headers.len() as u64;
+        if x.repeat == 0 {
+            if k != last || c == 0 {
+                return corrupt("a repetition factor of 0 where it must be given");
+            }
+            let more = (total as u64).saturating_sub(cprev);
+            if more == 0 || !more.is_multiple_of(c) {
+                return corrupt(format!(
+                    "{more} codestreams past {cprev} for extensions of {c} headers each"
+                ));
+            }
+            x.repeat = u32::try_from(more / c).unwrap_or(u32::MAX);
+        }
+        let m = u64::from(x.repeat);
+        cprev += m * c;
+        layers += m * x.groups.iter().map(|g| g.0.len() as u64).sum::<u64>();
+        if cprev > MAX_EXTENDED || layers > MAX_EXTENDED {
+            return Err(Error::Limit(format!(
+                "compositing layer extensions defining past {MAX_EXTENDED} headers"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The codestreams a multiple codestream box (`j2cx`, M.11.23) holds, in order, its info box
+/// (`j2ci`, M.11.24) first and its count checked; nested ones up to a depth of 8.
+fn multiple<'a>(
+    input: &'a [u8],
+    body: &'a [u8],
+    out: &mut Vec<Cow<'a, [u8]>>,
+    depth: u8,
+) -> Result<()> {
+    if depth > 8 {
+        return Err(Error::Limit(
+            "multiple codestream boxes nested past 8".into(),
+        ));
+    }
+    let all = boxes(body)?;
+    let count = match all.first() {
+        Some((k, b)) if k == b"j2ci" && b.len() == 8 => {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+        }
+        _ => return corrupt("a multiple codestream box without its info box first"),
+    };
+    let before = out.len();
+    for (kind, b) in &all[1..] {
+        match kind {
+            b"jp2c" => out.push(Cow::Borrowed(b)),
+            b"ftbl" => out.push(fragments(input, b)?),
+            b"j2cx" => multiple(input, b, out, depth + 1)?,
+            _ => {}
+        }
+    }
+    if out.len() - before != count {
+        return corrupt(format!(
+            "a multiple codestream box of {} codestreams, its info box saying {count}",
+            out.len() - before
+        ));
+    }
+    Ok(())
+}
+
 /// The boxes of `header` (a `jpch`, or a `jplh` with its `cgrp` colour group) into `info`.
 fn layer(info: &mut Jp2Info, header: &[u8]) -> Result<()> {
     for (inner, body) in boxes(header)? {
@@ -152,6 +316,7 @@ pub fn jpx(input: &[u8]) -> Result<Jpx<'_>> {
     let mut streams = Vec::new();
     let mut codestream_headers = Vec::new();
     let mut layer_headers = Vec::new();
+    let mut extensions = Vec::new();
     let mut rest = &input[len..];
     while !rest.is_empty() {
         let (kind, body, len) = match next_box(rest) {
@@ -172,14 +337,31 @@ pub fn jpx(input: &[u8]) -> Result<Jpx<'_>> {
             b"jp2h" => layer(&mut out.info, body)?,
             b"jp2c" => streams.push(Cow::Borrowed(body)),
             b"ftbl" => streams.push(fragments(input, body)?),
+            b"j2cx" => multiple(input, body, &mut streams, 0)?,
             b"jpch" => codestream_headers.push(body),
             b"jplh" => layer_headers.push(body),
+            b"jclx" => extensions.push(extension(body)?),
             _ => {}
         }
         rest = &rest[len..];
     }
     if streams.is_empty() {
         return corrupt("the file holds no codestream");
+    }
+    // The headers compositing layer extensions define, replica by replica (M.11.21).
+    if !extensions.is_empty() {
+        if codestream_headers.is_empty() || layer_headers.is_empty() {
+            return corrupt(
+                "compositing layer extensions without top-level codestream and layer headers",
+            );
+        }
+        resolve_repeats(&mut extensions, codestream_headers.len(), streams.len())?;
+        for x in &extensions {
+            for _ in 0..x.repeat {
+                codestream_headers.extend(&x.codestream_headers);
+                layer_headers.extend(x.groups.iter().flat_map(|g| &g.0));
+            }
+        }
     }
     for (n, bytes) in streams.into_iter().enumerate() {
         // Its own boxes first; the file's where it has none of a kind.
@@ -800,6 +982,8 @@ fn layer_features(
                     u64::from(h).min(lh.saturating_sub(u64::from(y))),
                 )
             });
+            // Turned before it is scaled (Table M.40bis).
+            let (cw, ch) = i.rotation.unwrap_or_default().turned((cw, ch));
             let target = i
                 .size
                 .map_or((cw, ch), |(w, h)| (u64::from(w), u64::from(h)));
@@ -859,6 +1043,7 @@ fn composition_box(c: &Composition) -> Result<Vec<u8>> {
                 | u16::from(i.size.is_some()) << 1
                 | u16::from(i.life.is_some()) << 3
                 | u16::from(i.crop.is_some()) << 5
+                | u16::from(i.rotation.is_some()) << 6
         };
         let ityp = set.instructions.first().map_or(0, kind);
         if set.instructions.iter().any(|i| kind(i) != ityp) {
@@ -892,6 +1077,15 @@ fn composition_box(c: &Composition) -> Result<Vec<u8>> {
                 for v in [x, y, w, h] {
                     put(v);
                 }
+            }
+            if let Some(r) = i.rotation {
+                let Some(code) = r.code() else {
+                    return Err(Error::Request(format!(
+                        "instruction set {n}: {} quarter turns",
+                        r.quarter_turns
+                    )));
+                };
+                put(code);
             }
         }
         body.extend(boxed(b"inst", &inst));
