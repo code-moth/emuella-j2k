@@ -153,6 +153,8 @@ def encode(
     array_mct: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
     nlt: Literal["binary-complement"] | None = None,
     bypass_extension: int = 0,
+    dc_offsets: Sequence[int] | None = None,
+    dead_zone: float = 0.0,
 ) -> bytes:
     """Encode an image.
 
@@ -202,7 +204,9 @@ def encode(
     default to the level shifts; needs ``lossless=False``); ``nlt='binary-complement'``,
     Amendment 3's transform of signed components (for floats stored as integers); and
     ``bypass_extension`` 1 to 3, with 'bypass', raw passes from an earlier bit-plane
-    (Annex P).
+    (Annex P); ``dc_offsets``, one a component, subtracted in place of the level shift (DCO,
+    Annex B); and ``dead_zone``, the dead-zone adjustment -1 to below 1 of a lossy coding
+    (variable scalar quantization, Annex C).
     """
 
 class Mj2FrameInfo(TypedDict):

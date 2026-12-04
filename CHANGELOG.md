@@ -10,7 +10,9 @@ brackets are pull requests in the original development repository, which is not 
 ### Added
 - Encoder: Part 2's variable DC offsets (`EncodeParams::dc_offsets`, a DCO segment, T.801
   Annex B) and variable scalar quantization (`EncodeParams::dead_zone`, quantization style
-  4, Annex C), with Rsiz bits 0x0001 and 0x0002. Not yet in the CLI or bindings.
+  4, Annex C), with Rsiz bits 0x0001 and 0x0002; in the CLI (`--dc-offsets`,
+  `--dead-zone`), Python (`dc_offsets`, `dead_zone`), C (`dc_offsets`, `dead_zone`, appended
+  to `ej2k_encode_options`) and WebAssembly (`dcOffsets`, `deadZone`).
 - Part 2: a CBD stating another number of components than SIZ (T.801 A.3.6, J.2.1),
   decoded: the image has CBD's components, made by the component transform's last stage.
   `Codestream::codestream_components()` gives SIZ's. Such codestreams were refused.

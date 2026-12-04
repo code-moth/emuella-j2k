@@ -105,6 +105,10 @@ Part 2 (JPEG 2000 extensions):
                              binary-complement (Amendment 3), for signed components
       --bypass-extension <n> With --style bypass, raw passes from the (n+1)th significant
                              bit-plane, n 1 to 3, instead of the 5th (Annex P)
+      --dc-offsets <o,...>   Variable DC offsets (DCO), one a component, subtracted in
+                             place of the level shift (Annex B)
+      --dead-zone <nz>       With --irreversible, the dead-zone adjustment, -1 to below 1,
+                             of every sub-band (variable scalar quantization, Annex C)
 
 JP2 and JPH boxes:
       --icc <file>           An ICC profile in place of the enumerated colour space
@@ -277,6 +281,8 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
             }
         }
         "--bypass-extension" => p.bypass_extension = a.parse(flag)?,
+        "--dc-offsets" => p.dc_offsets = args::list(flag, &a.value(flag)?)?,
+        "--dead-zone" => p.dead_zone = a.parse(flag)?,
         "--icc" => p.jp2_boxes.icc_profile = Some(read_file(&a.path(flag)?)?),
         "--capture-dpi" => p.jp2_boxes.capture_resolution = Some(dpi(flag, &a.value(flag)?)?),
         "--display-dpi" => p.jp2_boxes.display_resolution = Some(dpi(flag, &a.value(flag)?)?),

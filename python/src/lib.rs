@@ -1002,7 +1002,7 @@ fn part2_options(
     origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
     capture_resolution=None, display_resolution=None, color_space=None, cinema_mode=None,
     codeblock_style=None, decomposition=None, sub_levels=None, kernel=None, array_mct=None,
-    nlt=None, bypass_extension=0))]
+    nlt=None, bypass_extension=0, dc_offsets=None, dead_zone=0.0))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -1045,6 +1045,8 @@ fn encode<'py>(
     array_mct: Option<&Bound<'py, PyAny>>,
     nlt: Option<&str>,
     bypass_extension: u8,
+    dc_offsets: Option<Vec<i32>>,
+    dead_zone: f32,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let part2 = part2_options(codeblock_style, sub_levels, kernel, array_mct, nlt)?;
     let format = format.to_ascii_lowercase();
@@ -1257,6 +1259,8 @@ fn encode<'py>(
         array_mct: part2.array_mct,
         nlt: part2.nlt,
         bypass_extension,
+        dc_offsets: dc_offsets.unwrap_or_default(),
+        dead_zone,
         ..Default::default()
     };
     let params = if let Some(cinema) = cinema {

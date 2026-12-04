@@ -109,6 +109,8 @@ For an MJ2 frame of two fields, `ej2k_open` with no flags decodes both fields wo
 | `nlt` | `EJ2K_NLT_BINARY_COMPLEMENT`: Amendment 3's NLT of every signed component | `EJ2K_NLT_NONE` |
 | `array_mct`, `array_mct_offsets` (+ counts) | an irreversible array-based component transform (with `reversible` 0): decoding matrix row by row, and offsets (none: the level shifts) | none |
 | `bypass_extension` | 1 to 3 with bypass in `code_block_style`: raw passes from an earlier bit-plane (Annex P) | 0 |
+| `dc_offsets`, `num_dc_offsets` | variable DC offsets (DCO, Annex B), one a component, in place of the level shift | none |
+| `dead_zone` | with `reversible` 0, the dead-zone adjustment, -1 to below 1 (Annex C) | 0 |
 
 Each `ej2k_component` gives `samples` (int32, row by row), `stride` (0: the width), `precision`
 (1–31), `is_signed`, `dx`, `dy`. A subsampled component holds

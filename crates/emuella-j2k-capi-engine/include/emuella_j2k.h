@@ -451,6 +451,13 @@ typedef struct ej2k_encode_options {
     /* With bypass in code_block_style, 1 to 3 starts the raw passes at an
      * earlier bit-plane (Annex P); 0 for Part 1's. */
     uint32_t bypass_extension;
+    /* Variable DC offsets (DCO, Annex B), one a component, subtracted in
+     * place of the level shift; none for the level shifts. */
+    const int32_t *dc_offsets;
+    size_t num_dc_offsets;
+    /* With reversible 0, the dead-zone adjustment, -1 to below 1, of every
+     * sub-band (variable scalar quantization, Annex C); 0 for Part 1's. */
+    float dead_zone;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

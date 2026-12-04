@@ -670,6 +670,10 @@ pub struct EncodeOptions {
     pub nlt: bool,
     /// With bypass, raw passes from an earlier bit-plane, 1 to 3 (Annex P).
     pub bypass_extension: u8,
+    /// Part 2's variable DC offsets (DCO), one a channel, in place of the level shift.
+    pub dc_offsets: Vec<i32>,
+    /// A lossy coding's dead-zone adjustment, -1 to below 1 (Annex C).
+    pub dead_zone: f32,
 }
 
 impl Default for EncodeOptions {
@@ -698,6 +702,8 @@ impl Default for EncodeOptions {
             array_mct: None,
             nlt: false,
             bypass_extension: 0,
+            dc_offsets: Vec::new(),
+            dead_zone: 0.0,
         }
     }
 }
@@ -826,6 +832,8 @@ pub fn encode(
         params.nlt = Some(engine::NonLinearity::BinaryComplement);
     }
     params.bypass_extension = options.bypass_extension;
+    params.dc_offsets = options.dc_offsets.clone();
+    params.dead_zone = options.dead_zone;
     engine::encode(&components, &params).map_err(|e| e.to_string())
 }
 
@@ -901,6 +909,10 @@ mod tests {
                 nlt: true,
                 ..EncodeOptions::default()
             },
+            EncodeOptions {
+                dc_offsets: vec![100, 128, 90],
+                ..EncodeOptions::default()
+            },
         ];
         for o in &lossless {
             let file = encode(Pixels::U8(&px), 37, 21, o).unwrap();
@@ -923,6 +935,18 @@ mod tests {
             panic!("8-bit samples");
         };
         assert!(back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 3));
+        // A dead-zone adjustment, lossy.
+        let o = EncodeOptions {
+            lossless: false,
+            step: Some(1.0 / 1024.0),
+            dead_zone: -0.25,
+            ..EncodeOptions::default()
+        };
+        let file = encode(Pixels::U8(&px), 37, 21, &o).unwrap();
+        let Samples::U8(back) = decode(&file, &DecodeOptions::default()).unwrap().samples else {
+            panic!("8-bit samples");
+        };
+        assert!(back.iter().zip(&px).all(|(a, b)| a.abs_diff(*b) <= 4));
         // Refused: unknown names, an extension without bypass.
         for o in [
             EncodeOptions {

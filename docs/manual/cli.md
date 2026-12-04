@@ -228,6 +228,8 @@ previews. A 5-3 file cut short of `inf` is lossy.
 | `--sub-levels <most>[;<splits>]` | sub-level decompositions (ADS): each level's most sub-levels (1–3, finest first), then each sub-band's split (`0` whole, `1` both ways, `2` across, `3` down) |
 | `--nlt binary-complement` | the binary-complement non-linear point transform (Amendment 3) of every signed component |
 | `--bypass-extension <1-3>` | with `--style bypass`, raw passes from an earlier bit-plane (Annex P) |
+| `--dc-offsets <o,...>` | variable DC offsets (DCO), one a component, in place of the level shift (Annex B) |
+| `--dead-zone <nz>` | with a lossy coding, the dead-zone adjustment, -1 to below 1 (Annex C) |
 
 **JP2 and JPH boxes**
 

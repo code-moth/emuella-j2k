@@ -914,6 +914,11 @@ fn part2_options_are_written_when_asked() {
     o.code_block_style = 0x01;
     o.bypass_extension = 2;
     cases.push(o);
+    let offsets = [-100_i32];
+    let mut o = base();
+    o.dc_offsets = offsets.as_ptr();
+    o.num_dc_offsets = offsets.len();
+    cases.push(o);
     for o in &cases {
         let coded = run(o).unwrap();
         assert_eq!(
@@ -961,4 +966,17 @@ fn part2_options_are_written_when_asked() {
     for (b, p) in back.iter().zip(&planes) {
         assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 3));
     }
+    // The dead-zone adjustment, written as quantization style 4 and Rsiz 0x8002.
+    o.array_mct = std::ptr::null();
+    o.num_array_mct = 0;
+    o.dead_zone = -0.25;
+    let coded = encode(&planes, 8, &o);
+    assert_eq!(coded.bytes()[6..8], [0x80, 0x02]);
+    let back = decode(coded.bytes(), 0, None).unwrap().planes();
+    for (b, p) in back.iter().zip(&planes) {
+        assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 4));
+    }
+    // Refused with a lossless coding.
+    o.reversible = 1;
+    assert!(run(&o).is_err());
 }

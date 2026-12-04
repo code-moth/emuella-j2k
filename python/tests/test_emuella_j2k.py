@@ -317,6 +317,7 @@ def test_jpx_round_trip(fragment_size):
         dict(kernel="rev53", decomposition=[1, 1, 2]),
         dict(nlt="binary-complement"),
         dict(codeblock_style="bypass", bypass_extension=2),
+        dict(dc_offsets=[-300]),
     ],
 )
 def test_part2_options_lossless(kw):
@@ -345,6 +346,12 @@ def test_part2_array_mct_and_kernel():
         j2k.encode(a, sub_levels="two")
     with pytest.raises(j2k.J2kError):
         j2k.encode(a, bypass_extension=1)
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, dead_zone=-0.25))
+    assert np.abs(out.astype(int) - a.astype(int)).max() <= 4
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, dead_zone=0.25)
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, dc_offsets=[1, 2])
 
 
 def test_errors():

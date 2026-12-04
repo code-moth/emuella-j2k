@@ -145,10 +145,11 @@ fn structure_layout() {
         assert_eq!(size_of::<ej2k_plane>(), 40 + 8);
         assert_eq!(size_of::<ej2k_component>(), 32);
         // alpha, plt, color_space and cinema appended, then the Part 2 options: five
-        // pointer-and-count pairs, kernel, nlt and bypass_extension (padded to 8).
+        // pointer-and-count pairs, kernel, nlt and bypass_extension (padded to 8), then
+        // dc_offsets and its count, and dead_zone (padded to 8).
         assert_eq!(
             size_of::<ej2k_encode_options>(),
-            26 * 4 + 9 * 8 + 16 + 10 * 8 + 3 * 4 + 4
+            26 * 4 + 9 * 8 + 16 + 10 * 8 + 3 * 4 + 4 + 2 * 8 + 8
         );
         assert_eq!(
             std::mem::offset_of!(ej2k_encode_options, decomposition),

@@ -306,6 +306,21 @@ pub fn encode(
         }
     };
     o.bypass_extension = whole(&options, "bypassExtension", 3.0)?.unwrap_or(0) as u8;
+    if let Some(offsets) = numbers(&options, "dcOffsets")? {
+        o.dc_offsets = offsets
+            .into_iter()
+            .map(|v| {
+                if v.fract() == 0.0 && v.abs() <= f64::from(1 << 24) {
+                    Ok(v as i32)
+                } else {
+                    Err(JsError::new(
+                        "option dcOffsets must be whole numbers up to 2^24",
+                    ))
+                }
+            })
+            .collect::<Result<_, _>>()?;
+    }
+    o.dead_zone = number(&options, "deadZone")?.unwrap_or(0.0) as f32;
     if let Some(c) = field(&options, "comment")? {
         o.comment = Some(
             c.as_string()

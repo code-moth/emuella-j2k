@@ -350,6 +350,7 @@ fn part2_options_round_trip_losslessly() {
             "--nlt",
             "complement",
         ],
+        &["--dc-offsets", "-300"],
     ] {
         let coded = dir.join("x.j2k");
         let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
@@ -368,6 +369,8 @@ fn part2_options_round_trip_losslessly() {
         &["--bypass-extension", "1"][..],
         &["--nlt", "gamma"],
         &["--sub-levels", "4"],
+        &["--dc-offsets", "1,2"],
+        &["--dead-zone", "0.25"],
     ] {
         let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
             vec![&"encode", &input, &"-o", &bad, &"-q"];
@@ -376,6 +379,20 @@ fn part2_options_round_trip_losslessly() {
         }
         assert_ne!(run(&args).status.code(), Some(0), "{opts:?}");
     }
+    // A dead-zone adjustment with a lossy coding: decoded, within the step.
+    let coded = dir.join("dz.j2k");
+    ok(&[
+        &"encode",
+        &input,
+        &"-o",
+        &coded,
+        &"-q",
+        &"--step",
+        &"1/1024",
+        &"--dead-zone",
+        &"-0.25",
+    ]);
+    ok(&[&"decode", &coded, &"-o", &dir.join("dz.pgx"), &"-q"]);
 }
 
 #[test]

@@ -108,6 +108,8 @@ j2k.encode(img, kernel="rev53")                          # the wavelet as an ATK
 j2k.encode(rgb, lossless=False, array_mct=matrix9)       # array transform (+ offsets as a pair)
 j2k.encode(half_floats_as_int16, nlt="binary-complement")  # Amendment 3's NLT
 j2k.encode(img, codeblock_style="bypass", bypass_extension=2)  # Annex P
+j2k.encode(img, dc_offsets=[100])                        # DC offsets (DCO), one a component
+j2k.encode(img, lossless=False, dead_zone=-0.25)         # dead-zone adjustment (Annex C)
 ```
 
 Arrays may be uint8, uint16, uint32, int8, int16 or int32. The output does not depend on

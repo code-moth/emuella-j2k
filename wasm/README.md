@@ -124,6 +124,8 @@ CMYK. Samples are scaled to 8 bits, signed ones offset by half their range.
 | `arrayMct`, `arrayMctOffsets` | none | an irreversible array component transform (with `lossless: false`): decoding matrix row by row, and offsets (default: the level shifts) |
 | `nlt` | none | `"binary-complement"` (Amendment 3; changes nothing on these unsigned samples) |
 | `bypassExtension` | 0 | 1 to 3 with bypass: raw passes from an earlier bit-plane (Annex P) |
+| `dcOffsets` | none | variable DC offsets (DCO, Annex B), one a channel, in place of the level shift |
+| `deadZone` | 0 | with `lossless: false`, the dead-zone adjustment, -1 to below 1 (Annex C) |
 
 A kept opacity channel is written as a fourth (or second) component, and the JP2 file's channel
 definition box marks it as straight or premultiplied opacity, as `alpha` says.

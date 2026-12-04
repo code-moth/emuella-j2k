@@ -149,6 +149,13 @@ pub struct ej2k_encode_options {
     /// Appended after ABI version 1: with bypass in `code_block_style`, 1 to 3 starts the raw
     /// passes at an earlier bit-plane (Part 2 Annex P); 0 for Part 1's.
     pub bypass_extension: u32,
+    /// Appended after ABI version 1: Part 2's variable DC offsets (DCO, Annex B), one a
+    /// component, subtracted in place of the level shift; none for the level shifts.
+    pub dc_offsets: *const i32,
+    pub num_dc_offsets: usize,
+    /// Appended after ABI version 1: the dead-zone adjustment, -1 to below 1, of every
+    /// sub-band of an irreversible coding (Part 2 Annex C); 0 for Part 1's dead-zone.
+    pub dead_zone: f32,
 }
 
 impl Default for ej2k_encode_options {
@@ -209,6 +216,9 @@ impl Default for ej2k_encode_options {
             array_mct_offsets: std::ptr::null(),
             num_array_mct_offsets: 0,
             bypass_extension: 0,
+            dc_offsets: std::ptr::null(),
+            num_dc_offsets: 0,
+            dead_zone: 0.0,
         }
     }
 }
@@ -279,6 +289,8 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
         )
     };
     // SAFETY: the caller's contract, for each pointer and its count.
+    // SAFETY: the caller's contract, for the pointer and its count.
+    let dc_offsets = unsafe { slice(o.dc_offsets, o.num_dc_offsets, "dc_offsets")? };
     let (decomposition, most, splits, matrix, offsets) = unsafe {
         (
             slice(o.decomposition, o.num_decomposition, "decomposition")?,
@@ -382,6 +394,8 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
             offsets: offsets.to_vec(),
         }),
         bypass_extension: small(o.bypass_extension, "bypass_extension")?,
+        dc_offsets: dc_offsets.to_vec(),
+        dead_zone: o.dead_zone,
         ..defaults
     };
     // A decomposition has one split a level, so it sets the levels.
