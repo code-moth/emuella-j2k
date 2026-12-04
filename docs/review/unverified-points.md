@@ -156,23 +156,22 @@ Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and 
       codestreams "grown out" to whole registration grid points.
 - [x] ✗ **`inst` box ITYP bits** (Table M.38): XO/YO 0x0001, WIDTH/HEIGHT 0x0002,
       LIFE/NEXT-USE/PERSIST **0x0008**, crop 0x0020, ROT 0x0040 (Amd. 3, Table M.40bis);
-      0x0004 is reserved. The engine reads and writes LIFE as 0x0004, so its animated JPX
-      files mis-declare their instructions and other writers' timed instructions are
-      refused. ROT is not read. **To fix.** ✓ PERSIST as LIFE's top bit, LIFE 2³¹−1 a pause
+      0x0004 is reserved. The engine read and wrote LIFE as 0x0004. **Fixed:** 0x0008 both
+      ways, 0x0004 refused; ROT is not read yet (refused). ✓ PERSIST as LIFE's top bit, LIFE 2³¹−1 a pause
       without end, REPT 65535 without end, NEXT-USE as described.
 - [x] ✗ `copt`: Cor. 3 renames LOOP to **GREPT**: repeats *after* the first showing (0 = shown
-      once), 255 without end. The engine treats 255 right and shows any other value once;
-      `jpx info` prints "loop n". Finite repeats not carried out.
+      once), 255 without end. **Fixed:** `Composition::repeats` gives the count, and `jpx
+      info` says "shown n times"; the scene holds one showing, which callers repeat.
 - [x] ✗ **Reader requirements features** (Table M.14 as replaced by Cor. 4, same in 2021).
       Cor. 4: "Writers shall not include" deprecated features. The writer emits deprecated
       8, 12, 18, 19, 20, 22, 24, 27, 29, 31, 45 and 46. 25 means "Animation" and should be
       listed with 26 when the first layer does not cover the area, not replaced by it. sYCC
       has no feature (70 is deprecated). Other features now defined: 62 non-square samples,
       71 e-sYCC, 72 Part 2 baseline, 80–82 pixel formats, 84 block coder extensions, 86
-      HTJ2K (T.814) codestreams. **To fix.**
-- [x] ✗ `ftyp` MinV shall be 1 in a JPX file (M.8, Cor. 4); the writer puts 0. **To fix.**
+      HTJ2K (T.814) codestreams. **Fixed:** no deprecated feature written; 25 with 26.
+- [x] ✗ `ftyp` MinV shall be 1 in a JPX file (M.8, Cor. 4); the writer put 0. **Fixed.**
 - [x] ✗ `colr` APPROX 0 is illegal in a JPX file (M.11.7.2); the writer's enumerated `colr`
-      boxes put 0. Use 1 (accurate). **To fix.**
+      boxes put 0. **Fixed:** 1 (accurate).
 - [x] Choices: the render area's background is application defined (M.5, M.11.10), so
       transparent black stands; resampling for registration and scaling is not specified
       (nearest stands). Instructions without LIFE persist (PERSIST's default is true).

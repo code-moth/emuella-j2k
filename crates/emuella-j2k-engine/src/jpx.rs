@@ -266,11 +266,11 @@ pub(crate) fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The standard feature (Table M.14) of an enumerated colour space, where it has one.
+/// The standard feature (Table M.14) of an enumerated colour space, where it has one. sRGB,
+/// greyscale and sYCC have none: their features (45, 46, 70) are deprecated by Cor. 4 to
+/// T.801, and JP2's spaces need no feature.
 fn space_feature(space: u32) -> Option<u16> {
     Some(match space {
-        16 => 45,
-        17 => 46,
         0 => 47,
         15 => 48,
         1 => 49,
@@ -371,7 +371,9 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
         // The SIZ marker's capabilities: Part 2 in bit 15, HTJ2K in bit 14.
         parts.push(cs.get(6..8).map_or(0, |r| u16::from_be_bytes([r[0], r[1]])) >> 14);
     }
-    let colr = |space: u32| boxed(b"colr", &[&[1, 0, 0][..], &space.to_be_bytes()].concat());
+    // METH 1 (enumerated), PREC 0, APPROX 1 (accurate): APPROX 0 is illegal in a JPX file
+    // (T.801 M.11.7.2).
+    let colr = |space: u32| boxed(b"colr", &[&[1, 0, 1][..], &space.to_be_bytes()].concat());
     let mut spaces = Vec::with_capacity(layers.len());
     let mut layer_boxes = Vec::with_capacity(layers.len());
     let mut registered = Vec::with_capacity(layers.len());
@@ -396,7 +398,9 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
     } else if parts.iter().all(|&p| p & 1 == 0) {
         features.push(6);
     }
-    features.push(if contiguous { 12 } else { 13 });
+    if !contiguous {
+        features.push(13);
+    }
     if layers.len() > 1 {
         features.push(2);
     }
@@ -409,7 +413,9 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
     let mut distinct = spaces.clone();
     distinct.sort_unstable();
     distinct.dedup();
-    features.push(if distinct.len() == 1 { 22 } else { 23 });
+    if distinct.len() > 1 {
+        features.push(23);
+    }
     features.extend(distinct.iter().filter_map(|&s| space_feature(s)));
     let mut rreq = vec![1, 0x01, 0x01];
     rreq.extend_from_slice(&(features.len() as u16).to_be_bytes());
@@ -420,7 +426,8 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
     rreq.extend_from_slice(&0_u16.to_be_bytes());
 
     let mut out = boxed(b"jP  ", &[13, 10, 0x87, 10]);
-    let mut ftyp = b"jpx \0\0\0\0jpx ".to_vec();
+    // MinV 1 (T.801 M.8, Cor. 4).
+    let mut ftyp = b"jpx \0\0\0\x01jpx ".to_vec();
     if jp2 {
         ftyp.extend_from_slice(b"jp2 ");
     }
@@ -666,13 +673,12 @@ fn layer_size(l: &JpxLayerParams, streams: &[Registration], sizes: &[(u32, u32)]
     )
 }
 
-/// The standard features (Table M.14, as Kakadu's published list numbers them) the layers
-/// and composition use: opacity (8 none, 9 not premultiplied, 10 premultiplied, 11 chroma
-/// key), compositing (17 used, 18 not needed, 19 several layers neither composed nor
-/// animated), codestreams a layer (20 one, 21 several), animation (24 none; 25 or 26 the first
-/// layer covering the render area or not, 27 or 28 layers not reused or reused, 29 and 30
-/// persistent and non-persistent frames) and scaling (31 none, 32 within a layer, 33 between
-/// layers).
+/// The standard features (Table M.14 as Cor. 4 to T.801 replaced it, which also forbids
+/// writing its deprecated ones) the layers and composition use: opacity (9 not
+/// premultiplied, 10 premultiplied, 11 chroma key), compositing (17), several codestreams in
+/// a layer (21), animation (25; 26 where the first layer does not cover the render area, 28
+/// where layers are reused, 30 where some frames do not persist) and scaling (32 within a
+/// layer, 33 between layers).
 fn layer_features(
     layers: &[JpxLayerParams],
     registered: &[Vec<Registration>],
@@ -699,24 +705,13 @@ fn layer_features(
         .collect();
     opacity.sort_unstable();
     opacity.dedup();
-    if opacity.is_empty() {
-        opacity.push(8);
-    }
     out.extend(opacity);
-    match composition {
-        Some(_) => out.push(17),
-        None => {
-            out.push(18);
-            if layers.len() > 1 {
-                out.push(19);
-            }
-        }
+    if composition.is_some() {
+        out.push(17);
     }
-    out.push(if registered.iter().all(|r| r.len() == 1) {
-        20
-    } else {
-        21
-    });
+    if registered.iter().any(|r| r.len() > 1) {
+        out.push(21);
+    }
     let within = layers.iter().zip(registered).any(|(l, rs)| {
         !l.codestreams.is_empty()
             && rs
@@ -760,32 +755,24 @@ fn layer_features(
                     && tw >= u64::from(c.width)
                     && th >= u64::from(c.height)
             });
-            out.push(if covers { 25 } else { 26 });
+            out.push(25);
+            if !covers {
+                out.push(26);
+            }
             let lives = || instructions().filter_map(|i| i.life);
-            out.push(if lives().any(|l| l.next_use > 0) {
-                28
-            } else {
-                27
-            });
-            if lives().any(|l| l.persist) {
-                out.push(29);
+            if lives().any(|l| l.next_use > 0) {
+                out.push(28);
             }
             if lives().any(|l| !l.persist) {
                 out.push(30);
             }
         }
     }
-    if !animated {
-        out.push(24);
-    }
     if within {
         out.push(32);
     }
     if between {
         out.push(33);
-    }
-    if !within && !between {
-        out.push(31);
     }
     out
 }
@@ -809,7 +796,7 @@ fn composition_box(c: &Composition) -> Result<Vec<u8>> {
         let kind = |i: &crate::Instruction| {
             u16::from(i.offset.is_some())
                 | u16::from(i.size.is_some()) << 1
-                | u16::from(i.life.is_some()) << 2
+                | u16::from(i.life.is_some()) << 3
                 | u16::from(i.crop.is_some()) << 5
         };
         let ityp = set.instructions.first().map_or(0, kind);

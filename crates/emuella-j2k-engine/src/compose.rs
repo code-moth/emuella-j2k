@@ -119,7 +119,7 @@ pub struct Instruction {
     pub offset: Option<(u32, u32)>,
     /// WIDTH, HEIGHT: the size it is scaled to (ITYP bit 1); else the cropped size.
     pub size: Option<(u32, u32)>,
-    /// LIFE, PERSIST and NEXT-USE (ITYP bit 2): without them the instruction belongs to the
+    /// LIFE, PERSIST and NEXT-USE (ITYP bit 3, 0x0008; Table M.38): without them the instruction belongs to the
     /// frame the next completes, and persists.
     pub life: Option<Life>,
     /// XC, YC, WC, HC: the part of the layer used (ITYP bit 5); else all of it.
@@ -167,18 +167,27 @@ pub struct Composition {
     /// The render area.
     pub width: u32,
     pub height: u32,
-    /// LOOP: times the whole sequence is shown; 255 without end.
+    /// GREPT (`copt`, as Cor. 3 to T.801 redefines LOOP): times the whole sequence is shown
+    /// again after its first showing, each time from a cleared render area; 255 without end.
+    /// See [`Composition::repeats`].
     pub loops: u8,
     pub sets: Vec<InstructionSet>,
 }
 
 impl Composition {
-    /// LOOP 255: the whole sequence shown over and over without end.
+    /// GREPT 255: the whole sequence shown over and over without end.
     pub const LOOP_FOREVER: u8 = 255;
 
     /// Whether the whole sequence loops without end.
     pub fn loops_forever(&self) -> bool {
         self.loops == Self::LOOP_FOREVER
+    }
+
+    /// How many more times the whole sequence is shown after its first showing: `None`
+    /// without end (GREPT 255), else GREPT (0: shown once). Each showing starts from a
+    /// cleared render area, as [`JpxScene::render`]'s first frame does.
+    pub fn repeats(&self) -> Option<u32> {
+        (!self.loops_forever()).then_some(u32::from(self.loops))
     }
 }
 
@@ -217,7 +226,8 @@ pub struct JpxScene<'a> {
     /// Where an instruction set repeated without end ([`InstructionSet::FOREVER`]) settles
     /// into a cycle: the frames, as a range of [`JpxScene::frames`], that repeat forever after
     /// the last of them. One turn is kept. Apart from this, and from
-    /// [`Composition::loops_forever`], the frames are shown once.
+    /// [`Composition::repeats`] (the whole sequence shown again from a cleared area), the
+    /// frames are shown once.
     pub endless: Option<std::ops::Range<usize>>,
 }
 
@@ -418,11 +428,13 @@ fn instruction_set(body: &[u8]) -> Result<InstructionSet> {
         return corrupt("an instruction set box cut short");
     }
     let kind = be16(body, 0);
-    if kind & !(1 | 2 | 4 | 32) != 0 {
+    // Table M.38: XO/YO 0x0001, WIDTH/HEIGHT 0x0002, LIFE/PERSIST/NEXT-USE 0x0008, crop
+    // 0x0020, ROT 0x0040 (not read); 0x0004 and the rest are reserved.
+    if kind & !(1 | 2 | 8 | 32) != 0 {
         return Err(Error::Unsupported(format!("instruction type {kind:#06x}")));
     }
     let has = |bit: u16| kind & bit != 0;
-    let size = 8 * (usize::from(has(1)) + usize::from(has(2)) + usize::from(has(4)))
+    let size = 8 * (usize::from(has(1)) + usize::from(has(2)) + usize::from(has(8)))
         + 16 * usize::from(has(32));
     let rest = &body[8..];
     let mut set = InstructionSet {
@@ -449,7 +461,7 @@ fn instruction_set(body: &[u8]) -> Result<InstructionSet> {
         if has(2) {
             i.size = Some((field(), field()));
         }
-        if has(4) {
+        if has(8) {
             let life = field();
             i.life = Some(Life {
                 ticks: life & 0x7fff_ffff,

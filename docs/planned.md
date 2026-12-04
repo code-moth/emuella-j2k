@@ -66,10 +66,6 @@ can be implemented from it.
 
 ## JPX file format (Annex M)
 
-- **Fixes to the writer and reader, from the 2021 text** (details in the
-  [reviewer checklist](review/unverified-points.md)): instruction sets' LIFE flag is
-  ITYP 0x0008, not 0x0004; deprecated reader-requirement features dropped and feature 25
-  listed with 26; `ftyp` MinV 1; `colr` APPROX 1; `copt` GREPT repeats carried out.
 - **Boxes not read yet:** pixel format (`pxfm`, for floating point and fixed point
   samples, with NLT type 3), compositing layer extensions (`jclx`, `jlxi`), multiple
   codestream boxes (`j2cx`, `j2ci`), instruction rotation (ROT), and `colr` method 5

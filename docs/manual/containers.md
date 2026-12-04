@@ -45,7 +45,9 @@ into frames; `jpx_render` (or `JpxScene::render`) renders frame *n*:
 
 Without a composition box the first layer is shown. LIFE 0x7FFFFFFF shows a frame forever,
 REPT 65535 repeats a set until it settles into a cycle (`JpxScene::endless`) or `MAX_STEPS`, and
-LOOP 255 loops forever. `max_samples` and `max_work` in `RenderOptions` bound what a hostile file
+`copt`'s GREPT (T.801 Cor. 3; `Composition::loops`) shows the whole sequence that many more
+times after the first, each from a cleared area (`Composition::repeats`), and 255 loops
+forever; the scene holds one showing, which a player repeats. `max_samples` and `max_work` in `RenderOptions` bound what a hostile file
 can make the renderer do.
 
 > The layouts of `opct`, `creg` and the LIFE persistence bit were written without the standard's
@@ -57,7 +59,7 @@ can make the renderer do.
 in fragments (`fragment_size`), each with its own image header and enumerated colour space where
 they differ from the first's, and a reader requirements box naming the features used.
 `JpxParams::layers` builds layers of several registered codestreams with opacity and channel
-definitions; `JpxParams::composition` adds a render area, loop count and instruction sets
+definitions; `JpxParams::composition` adds a render area, repeat count (GREPT) and instruction sets
 (offsets, sizes, crops, lives, persistence, reuse).
 
 OpenJPEG decodes the first codestream of a contiguous JPX file exactly (it does not read

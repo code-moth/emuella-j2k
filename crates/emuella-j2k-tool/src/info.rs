@@ -277,11 +277,13 @@ fn jpx(out: &mut String, bytes: &[u8]) -> Res<()> {
     Ok(())
 }
 
+/// GREPT (`copt`): how many more times the whole sequence is shown after the first.
 fn loops(n: u8) -> String {
     match n {
         0 => String::new(),
         255 => ", looping without end".into(),
-        n => format!(", loop {n}"),
+        1 => ", shown twice".into(),
+        n => format!(", shown {} times", u32::from(n) + 1),
     }
 }
 

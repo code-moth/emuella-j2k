@@ -871,8 +871,15 @@ fn infinite_life_repeat_and_loop() {
 
 #[test]
 fn reader_requirements_name_the_features_written() {
+    // Features Cor. 4 to T.801 deprecates, which writers shall not include.
+    const DEPRECATED: [u16; 21] = [
+        1, 3, 8, 12, 18, 19, 20, 22, 24, 27, 29, 31, 42, 43, 45, 46, 63, 64, 65, 66, 70,
+    ];
     let has = |file: &[u8], wanted: &[u16], not: &[u16]| {
         let r = jpx(file).unwrap().requirements;
+        for f in DEPRECATED {
+            assert!(!r.contains(&f), "deprecated feature {f} in {r:?}");
+        }
         for f in wanted {
             assert!(r.contains(f), "feature {f} missing from {r:?}");
         }
@@ -884,7 +891,7 @@ fn reader_requirements_name_the_features_written() {
     let refs: Vec<&[u8]> = streams.iter().map(|s| &s[..]).collect();
     // Plain layers: no opacity, no compositing, one codestream each, no animation or scaling.
     let plain = jpx_file(&refs, &JpxParams::default()).unwrap();
-    has(&plain, &[2, 8, 18, 19, 20, 24, 31], &[17, 21, 25, 32, 33]);
+    has(&plain, &[2, 5], &[9, 10, 11, 13, 17, 21, 23, 25, 32, 33]);
     // A still composition, one layer scaled.
     let still = jpx_file(
         &refs[..2],
@@ -911,7 +918,7 @@ fn reader_requirements_name_the_features_written() {
         },
     )
     .unwrap();
-    has(&still, &[8, 17, 20, 24, 33], &[18, 19, 31, 25, 26]);
+    has(&still, &[17, 33], &[21, 25, 26]);
     // Animated: opacity, premultiplied opacity, a chroma key, two codestreams in one layer
     // (one at half resolution), the first layer covering the area, reuse, both kinds of frame.
     let rgba = stream(4, 4, &[1, 2, 3, 255].map(|v| plane(4, 4, |_, _| v)));
@@ -965,11 +972,7 @@ fn reader_requirements_name_the_features_written() {
         },
     )
     .unwrap();
-    has(
-        &file,
-        &[9, 10, 11, 17, 21, 25, 28, 29, 30, 32],
-        &[8, 18, 19, 20, 24, 26, 27, 31, 33],
-    );
+    has(&file, &[9, 10, 11, 17, 21, 25, 28, 30, 32], &[26, 33]);
     // Not covering: the first layer placed off the origin; no reuse; all persisting.
     let off = composed(
         &refs[..2],
@@ -989,7 +992,8 @@ fn reader_requirements_name_the_features_written() {
         }],
         0,
     );
-    has(&off, &[26, 27, 29, 31], &[25, 28, 30, 24]);
+    // Animation (25) is listed with 26, not replaced by it.
+    has(&off, &[25, 26], &[28, 30, 32, 33]);
 }
 
 /// A JPX file's first layer's opacity is in its JP2 header's channel definitions too, for
@@ -1048,4 +1052,49 @@ fn the_first_layers_opacity_reaches_the_jp2_header() {
     };
     let file = jpx_file(&[&rgba, &rgb], &params).unwrap();
     assert!(header_defs(&file).is_empty());
+}
+
+/// The bytes T.801 (06/2021) fixes in a written JPX file: `ftyp` MinV 1 (M.8), enumerated
+/// `colr` APPROX 1 (M.11.7.2), and an instruction set's LIFE/PERSIST/NEXT-USE flag as ITYP
+/// 0x0008 (Table M.38). A set typed with the reserved 0x0004 is refused; GREPT counts the
+/// showings after the first.
+#[test]
+fn jpx_box_fields_follow_the_2021_text() {
+    let streams = flat_layers(&[[1, 2, 3], [4, 5, 6]]);
+    let refs: Vec<&[u8]> = streams.iter().map(|s| &s[..]).collect();
+    let file = composed(
+        &refs,
+        vec![InstructionSet {
+            repeat: 0,
+            tick: 10,
+            instructions: vec![timed(1, true, 0), timed(1, true, 0)],
+        }],
+        2,
+    );
+    let find = |kind: &[u8; 4]| file.windows(4).position(|w| w == kind).unwrap() + 4;
+    let ftyp = find(b"ftyp");
+    assert_eq!(&file[ftyp..ftyp + 8], b"jpx \0\0\0\x01");
+    let colr = find(b"colr");
+    assert_eq!(&file[colr..colr + 3], &[1, 0, 1]);
+    let inst = find(b"inst");
+    assert_eq!(&file[inst..inst + 2], &[0, 8]);
+    let scene = jpx_scene(&file).unwrap();
+    assert_eq!(scene.frames.len(), 2);
+    assert_eq!(scene.composition.as_ref().unwrap().repeats(), Some(2));
+    // The same set typed 0x0004 (reserved) is refused rather than misread.
+    let mut old = file.clone();
+    old[inst + 1] = 4;
+    assert!(matches!(jpx_scene(&old), Err(Error::Unsupported(_))));
+    // GREPT 255: without end.
+    let forever = composed(
+        &refs,
+        vec![InstructionSet {
+            repeat: 0,
+            tick: 10,
+            instructions: vec![timed(1, true, 0)],
+        }],
+        Composition::LOOP_FOREVER,
+    );
+    let c = jpx_scene(&forever).unwrap().composition.unwrap();
+    assert_eq!(c.repeats(), None);
 }

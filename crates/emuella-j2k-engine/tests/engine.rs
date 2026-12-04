@@ -3074,7 +3074,9 @@ fn jpx_files_round_trip() {
         assert_eq!(jp2, fragment_size.is_none());
         let r = &read.requirements;
         assert!(r.contains(&5) && r.contains(&2) && r.contains(&23));
-        assert!(r.contains(if fragment_size.is_none() { &12 } else { &13 }));
+        // 13 for fragments; contiguous codestreams have no feature (12 is deprecated).
+        assert_eq!(r.contains(&13), fragment_size.is_some());
+        assert!(!r.contains(&12));
         assert_eq!(read.codestreams.len(), 3);
         for ((c, s), space) in read.codestreams.iter().zip(&streams).zip([16, 17, 18]) {
             assert_eq!(&c.bytes[..], &s[..]);

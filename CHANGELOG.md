@@ -46,6 +46,14 @@ brackets are pull requests in the original development repository, which is not 
   from about 205 (the blocks about 83 ms, from 120); samples are unchanged.
 
 ### Fixed
+- JPX files follow T.801 (06/2021), with its Cor. 3 and Cor. 4: an instruction set's
+  LIFE, PERSIST and NEXT-USE flag is ITYP 0x0008 (Table M.38), not 0x0004, in the reader and
+  the writer; a set typed with the reserved 0x0004 is now refused. Animated JPX files
+  written before this mis-declare their instructions. The writer lists no reader-requirement
+  feature that Cor. 4 deprecates (8, 12, 18–20, 22, 24, 27, 29, 31, 45, 46), and lists 25
+  (animation) alongside 26; `ftyp` MinV is 1 and enumerated `colr` APPROX is 1, as JPX
+  requires. `copt`'s count is GREPT, the showings after the first (`Composition::repeats`),
+  and `jpx info` says "shown n times".
 - Part 2's multiple component transform follows T.801 J.2: each stage's collections read the
   stage before (they ran in place one after another), and with any stage no component is
   level shifted, offsets being added in the transform. An unsigned component no offset array
