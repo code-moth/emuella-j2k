@@ -77,13 +77,13 @@ PUBLIC_TREE_HASH_EXCEPTIONS: dict[PurePosixPath, str] = {
     PurePosixPath("crates/emuella-j2k-engine/tests/data/cb16.j2k"):
         "0b513ecff261ddb4c3153c7ab9038aae86e7a5f840de4eb0e2cced3589cccb0b",
     PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_animation.jpx"):
-        "cc1bc16c9be228c8d6e282d4fa3e8f00db334940765fd33c45b4a55e5e77cbf9",
+        "3f2d3a866199eea5fcb668931a0da887759753075d951e4ab01b84d0d2e68146",
     PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_creg.jpx"):
-        "7cf0322e0a838311dbc3d711d4ddcd1a2d19736bf44236ab0c1937595e9e2edd",
+        "7bba89d0cdbf84811b67b35eb1bc83a1826e93363196ee2a786f0a1f93a4d368",
     PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_crop.jpx"):
-        "55811ffd0417addd6bcd5373b2f24f5df3a6ee4267634330806f013408f5b9ce",
+        "091e4a7f48ebeba297652994fea1d22a0dea37529ecec405998edc1c9b716a4e",
     PurePosixPath("crates/emuella-j2k-engine/tests/data/compose_opacity.jpx"):
-        "fba67cd259181b0c23eccb1d37cd1e7bc2571388d58626101abd33b83b7c3848",
+        "6b7716371385ad10e4ff35e59c6c5ccef4c1a385cbb523160fdf8dad596732a3",
     PurePosixPath("crates/emuella-j2k-engine/tests/data/cprl.j2k"):
         "a4f765abbfade322b7ee4aa1993437c14e5aff82c23b72560a35af9b2fd24416",
     PurePosixPath("crates/emuella-j2k-engine/tests/data/gray_53.j2k"):
