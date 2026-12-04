@@ -50,8 +50,8 @@ engine; "Encode" means `engine::encode`. Clause references are to the ITU-T edit
 | Whole-sample symmetric kernels, ATK (G) | ✓ | ✓ (rev53, irv53, irv97) |
 | Arbitrary kernels (H) | refused | — |
 | Single sample overlap, code-block anchors (I) | refused | — |
-| Array-based multi-component transforms, MCT/MCC/MCO/CBD (J) | ✓ irreversible decorrelation, one segment each | ✓ |
-| Dependency and wavelet component transforms (J) | refused | — |
+| Array-based multi-component transforms, MCT/MCC/MCO/CBD (J) | ✓ irreversible decorrelation, dependency (both), stages and null components; main header, one segment each | ✓ irreversible decorrelation |
+| Dependency and wavelet component transforms (J) | ✓ (5-3, 9-7 and ATK kernels, any levels and origin) | — |
 | Non-linear point transform, NLT (K) | ✓ none, binary complement (main header) | ✓ binary complement |
 | NLT gamma and lookup table (K) | refused | — |
 | Arbitrarily shaped ROI (L) | refused | — |

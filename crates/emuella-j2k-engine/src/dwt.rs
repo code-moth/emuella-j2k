@@ -1100,6 +1100,40 @@ pub(crate) fn inverse_general<T: Copy + Default>(
     }
 }
 
+/// The synthesis of one sample's components in Part 2's wavelet-based component transform
+/// (T.801 J.3.2.1): `x` its subbands, the lowest first, over components `origin` to `origin` +
+/// `x.len()` - 1, each level from the coarsest made by laying its lows and highs out by
+/// position and lifting the line with `line`. `scratch` is reused between calls.
+pub(crate) fn component_synthesis<T: Copy + Default>(
+    x: &mut [T],
+    origin: u64,
+    levels: u8,
+    line: impl Fn(&mut [T], usize),
+    scratch: &mut Vec<T>,
+) {
+    let (x0, x1) = (origin, origin + x.len() as u64);
+    for lev in (1..=u32::from(levels)).rev() {
+        let d = 1_u64 << (lev - 1);
+        let (r0, r1) = (x0.div_ceil(d), x1.div_ceil(d));
+        let n = (r1 - r0) as usize;
+        if n == 0 {
+            continue;
+        }
+        let cas = (r0 & 1) as usize;
+        let sn = (r1.div_ceil(2) - r0.div_ceil(2)) as usize;
+        scratch.resize(n, T::default());
+        interleave(&x[..n], &mut scratch[..n], sn, cas);
+        line(&mut scratch[..n], cas);
+        x[..n].copy_from_slice(&scratch[..n]);
+    }
+}
+
+/// How many of `count` components from `origin` the lowest subband of `levels` levels holds.
+pub(crate) fn component_lows(origin: u64, count: usize, levels: u8) -> usize {
+    let d = 1_u64 << u32::from(levels).min(63);
+    ((origin + count as u64).div_ceil(d) - origin.div_ceil(d)) as usize
+}
+
 /// [`line_53`] on a slice.
 pub(crate) fn line_53_slice(x: &mut [i32], cas: usize) {
     line_53(x, cas);

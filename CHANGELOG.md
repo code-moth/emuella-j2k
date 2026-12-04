@@ -8,6 +8,9 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's dependency (irreversible and reversible) and wavelet-based (5-3, 9-7, ATK)
+  multiple component transforms (T.801 J.3.1.2, J.3.2), decoded, with stages that read the
+  stage before and null components; COD's SGcod values 4 and 6 (Table A.8).
 - Part 2's arbitrary decomposition styles (ADS, T.801 Annex F), decoded and encoded: sub-bands
   of a level split again, to three sub-levels, both ways or one; with DFS's one-way levels,
   ATK, HT, precincts, tiles, layers and regions of interest. `EncodeParams::sub_levels`
@@ -36,6 +39,10 @@ brackets are pull requests in the original development repository, which is not 
   extensions the decoder refuses, speed work and the crates.io release.
 
 ### Fixed
+- Part 2's multiple component transform follows T.801 J.2: each stage's collections read the
+  stage before (they ran in place one after another), and with any stage no component is
+  level shifted, offsets being added in the transform. An unsigned component no offset array
+  names is no longer shifted by half its range.
 - Part 2 Rsiz capability bits, checked against T.801 (08/2002) Table A.2: the encoder wrote
   0x0080 for an arbitrary decomposition and 0x0020 for an ATK kernel, and no bit for an NLT.
   It now writes 0x0020, 0x0040 with 0x0080 (its kernels are whole-sample symmetric) and

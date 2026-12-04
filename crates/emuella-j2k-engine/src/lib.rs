@@ -23,7 +23,8 @@
 //! block's first lengths tell which coder made it (T.814 B.10.7.2), and the encoder keeps the
 //! smaller of the two codings of each block. Of Part 2, arbitrary decompositions (DFS) and their
 //! sub-levels (ADS), wavelet kernels (ATK), array-based component transforms and the NLT binary
-//! complement are decoded and written; its other extensions are refused by name.
+//! complement are decoded and written, its dependency and wavelet-based component transforms
+//! decoded; its other extensions are refused by name.
 //!
 //! JPX files' compositing layers and composition (ISO/IEC 15444-2 Annex M) are rendered, frame
 //! by frame, by [`jpx_render`] and [`JpxScene`].

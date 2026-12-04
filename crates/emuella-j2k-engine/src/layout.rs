@@ -63,7 +63,8 @@ pub struct TileLayout {
     pub layers: u16,
     /// Whether components depend on each other: Part 1's colour transform on the first three.
     pub mct: bool,
-    /// Whether Part 2's array transform may make any component from any other.
+    /// Whether Part 2's multiple component transform (array- or wavelet-based) may make any
+    /// component from any other.
     pub array_mct: bool,
     /// Whether packet headers end with EPH.
     pub eph: bool,
@@ -237,7 +238,8 @@ fn layout_of(cs: &Codestream<'_>, tile: u32, params: &markers::TileParams) -> Re
         rect,
         layers: params.global.layers,
         mct: params.global.mct,
-        array_mct: params.global.array_mct || cs.main.array_mct.is_some(),
+        array_mct: params.global.part2_mct
+            && cs.main.part2_mct.as_ref().is_some_and(|s| !s.is_empty()),
         eph: params.global.eph,
         components,
         order,

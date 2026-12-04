@@ -41,9 +41,10 @@ rather than guess at them, because they were written without the standard's text
 hand (see [the reviewer checklist](review/unverified-points.md)). The 2002 text is now at
 hand, so each can be implemented from it.
 
-- **The dependency and wavelet multi-component transforms (Annex J).** Kakadu writes
-  them in practice, so these matter most. (Arbitrary decomposition styles, ADS, are now
-  read and written.)
+- **The reversible decorrelation component transform (J.3.1.1.3, SERM)**, MCT and MCC
+  segments in tile-part headers or split over several segments, and a CBD stating another
+  number of components than SIZ. (Arbitrary decomposition styles, ADS, and the dependency
+  and wavelet component transforms are now read.)
 - **DC offset (DCO, Annex B).**
 - **Variable scalar and trellis-coded quantization (Annexes C and D)**, quantization
   styles 3–5, 9 and 10, and the QPD/QPC marker segments.

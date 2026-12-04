@@ -1034,48 +1034,13 @@ fn decode_tile(
         out.push(Some((comp, samples)));
     }
 
-    // Part 2's array-based transform, collection by collection in the order MCO gives: each
-    // output the matrix row's sum over the inputs in single precision, as OpenJPEG takes it.
-    if params.global.array_mct {
-        let Some(collections) = &cs.main.array_mct else {
-            return corrupt("a tile asks for an array-based transform with no MCO");
+    // Part 2's multiple component transform, stage by stage in the order MCO gives.
+    if params.global.part2_mct {
+        let Some(stages) = &cs.main.part2_mct else {
+            return corrupt("a tile asks for Part 2's component transform with no MCO");
         };
-        for k in collections {
-            let mut inputs: Vec<Vec<f32>> = Vec::with_capacity(k.inputs.len());
-            for &c in &k.inputs {
-                match out.get(c).and_then(|o| o.as_ref()) {
-                    Some((_, Samples::Float(v))) => inputs.push(v.clone()),
-                    Some((_, Samples::Int(_))) => {
-                        return unsupported("an array-based transform over reversible components");
-                    }
-                    None => return Err(Error::Request("a transform's input not decoded".into())),
-                }
-            }
-            let len = inputs.first().map_or(0, Vec::len);
-            if inputs.iter().any(|v| v.len() != len) {
-                return unsupported("an array-based transform over components of other sizes");
-            }
-            for (j, &c) in k.outputs.iter().enumerate() {
-                let Some((_, Samples::Float(dst))) = out.get_mut(c).and_then(|o| o.as_mut()) else {
-                    return unsupported("an array-based transform's output not decoded alike");
-                };
-                if dst.len() != len {
-                    return unsupported("an array-based transform over components of other sizes");
-                }
-                match &k.matrix {
-                    Some(m) => {
-                        let row = &m[j * inputs.len()..(j + 1) * inputs.len()];
-                        for (i, d) in dst.iter_mut().enumerate() {
-                            let mut acc = 0.0_f32;
-                            for (w, v) in row.iter().zip(&inputs) {
-                                acc += w * v[i];
-                            }
-                            *d = acc;
-                        }
-                    }
-                    None => dst.copy_from_slice(&inputs[j]),
-                }
-            }
+        if !stages.is_empty() {
+            apply_part2_mct(&mut out, stages, reduce)?;
         }
     }
 
@@ -1122,6 +1087,297 @@ fn decode_tile(
     Ok(out)
 }
 
+/// One intermediate component of Part 2's multiple component transform: its samples, or
+/// none for a null component (T.801 J.2.3.1), which reads as zeros.
+type Intermediate = Option<Samples>;
+
+/// Part 2's inverse multiple component transform (T.801 J.2): each stage's collections read
+/// the components the stage before left (the decoded ones first) and write the next stage's,
+/// those no collection writes left null; the last stage's are the tile's components.
+fn apply_part2_mct(
+    out: &mut [Option<(TileComp, Samples)>],
+    stages: &[Vec<markers::Collection>],
+    reduce: u32,
+) -> Result<()> {
+    let mut cur: Vec<Intermediate> = out
+        .iter_mut()
+        .map(|o| {
+            o.as_mut()
+                .map(|(_, s)| std::mem::replace(s, Samples::Int(Vec::new())))
+        })
+        .collect();
+    for stage in stages {
+        let count = stage
+            .iter()
+            .flat_map(|k| k.outputs.iter())
+            .max()
+            .map_or(0, |&m| m + 1);
+        let mut next: Vec<Intermediate> = (0..count).map(|_| None).collect();
+        for k in stage {
+            let inputs: Vec<Option<&Samples>> = k
+                .inputs
+                .iter()
+                .map(|&c| cur.get(c).and_then(Option::as_ref))
+                .collect();
+            let len = inputs
+                .iter()
+                .flatten()
+                .map(|s| match s {
+                    Samples::Int(v) => v.len(),
+                    Samples::Float(v) => v.len(),
+                })
+                .next()
+                .ok_or_else(|| {
+                    Error::Unsupported("a component collection of null components alone".into())
+                })?;
+            if inputs.iter().flatten().any(|s| match s {
+                Samples::Int(v) => v.len() != len,
+                Samples::Float(v) => v.len() != len,
+            }) {
+                return unsupported("a component transform over components of other sizes");
+            }
+            let outputs = transform_collection(k, &inputs, len)?;
+            for (&w, v) in k.outputs.iter().zip(outputs) {
+                next[w] = Some(v);
+            }
+        }
+        cur = next;
+    }
+    for (c, o) in out.iter_mut().enumerate() {
+        let Some((tc, samples)) = o.as_mut() else {
+            continue;
+        };
+        let top = tc.res.len() - 1 - reduce as usize;
+        let r = &tc.res[top];
+        let len = ((r.x1 - r.x0) * (r.y1 - r.y0)) as usize;
+        *samples = match cur.get_mut(c).and_then(Option::take) {
+            Some(s) => {
+                let n = match &s {
+                    Samples::Int(v) => v.len(),
+                    Samples::Float(v) => v.len(),
+                };
+                if n != len {
+                    return unsupported(
+                        "a component transform's output of another size than its component",
+                    );
+                }
+                s
+            }
+            None => Samples::Int(vec![0; len]),
+        };
+    }
+    Ok(())
+}
+
+/// One collection's inverse transform (T.801 J.3) over `len` samples of each input, null
+/// inputs read as zeros: its outputs in order, offsets added.
+fn transform_collection(
+    k: &markers::Collection,
+    inputs: &[Option<&Samples>],
+    len: usize,
+) -> Result<Vec<Samples>> {
+    use markers::{ComponentKernel, Transform};
+    let floats = || -> Vec<Vec<f32>> {
+        inputs
+            .iter()
+            .map(|s| match s {
+                None => vec![0.0; len],
+                Some(Samples::Float(v)) => v.clone(),
+                Some(Samples::Int(v)) => v.iter().map(|&x| x as f32).collect(),
+            })
+            .collect()
+    };
+    let ints = || -> Result<Vec<Vec<i32>>> {
+        inputs
+            .iter()
+            .map(|s| match s {
+                None => Ok(vec![0; len]),
+                Some(Samples::Int(v)) => Ok(v.clone()),
+                Some(Samples::Float(_)) => unsupported(
+                    "a reversible component transform over irreversibly coded components",
+                ),
+            })
+            .collect()
+    };
+    let offset = |j: usize| k.offsets.as_ref().map_or(0.0, |o| o[j]);
+    let m = k.outputs.len();
+    Ok(match &k.transform {
+        // J-2: each output the matrix row's sum over the inputs, in single precision as
+        // OpenJPEG takes it, then its offset.
+        Transform::Decorrelation(matrix) => {
+            let c = floats();
+            (0..m)
+                .map(|j| {
+                    let mut w = match matrix {
+                        Some(t) => {
+                            let row: Vec<f32> = t[j * c.len()..(j + 1) * c.len()]
+                                .iter()
+                                .map(|&x| x as f32)
+                                .collect();
+                            (0..len)
+                                .map(|i| {
+                                    let mut acc = 0.0_f32;
+                                    for (t, v) in row.iter().zip(&c) {
+                                        acc += t * v[i];
+                                    }
+                                    acc
+                                })
+                                .collect()
+                        }
+                        None => c[j].clone(),
+                    };
+                    let o = offset(j) as f32;
+                    if o != 0.0 {
+                        w.iter_mut().for_each(|v| *v += o);
+                    }
+                    Samples::Float(w)
+                })
+                .collect()
+        }
+        // J-11, J-12: each output its input and offset, with the outputs before it weighted.
+        Transform::Dependency {
+            array,
+            reversible: false,
+        } => {
+            let c = floats();
+            let mut w: Vec<Vec<f32>> = Vec::with_capacity(m);
+            for j in 0..m {
+                let o = offset(j);
+                let row = array
+                    .as_ref()
+                    .map(|t| &t[j * j.saturating_sub(1) / 2..j * j.saturating_sub(1) / 2 + j]);
+                let out: Vec<f32> = (0..len)
+                    .map(|i| {
+                        let mut v = f64::from(c[j][i]) + o;
+                        if let Some(row) = row {
+                            for (t, prev) in row.iter().zip(&w) {
+                                v += t * f64::from(prev[i]);
+                            }
+                        }
+                        v as f32
+                    })
+                    .collect();
+                w.push(out);
+            }
+            w.into_iter().map(Samples::Float).collect()
+        }
+        // J-14, J-15: as the irreversible, each prediction's partial sum rounded down after
+        // its divisor t_jj, a power of 2.
+        Transform::Dependency {
+            array,
+            reversible: true,
+        } => {
+            let c = ints()?;
+            let mut w: Vec<Vec<i32>> = Vec::with_capacity(m);
+            for j in 0..m {
+                let o = offset(j) as i64;
+                // Row j: t_j0 .. t_j(j-1), then t_jj.
+                let row = array.as_ref().filter(|_| j > 0).map(|t| {
+                    let start = (j - 1) * (j + 2) / 2;
+                    &t[start..start + j + 1]
+                });
+                let out: Vec<i32> = (0..len)
+                    .map(|i| {
+                        let y = i64::from(c[j][i]) + o;
+                        let v = match row {
+                            Some(row) => {
+                                let d = row[j] as i64;
+                                let mut s = d / 2;
+                                for (t, prev) in row[..j].iter().zip(&w) {
+                                    s += *t as i64 * i64::from(prev[i]);
+                                }
+                                s.div_euclid(d) + y
+                            }
+                            None => y,
+                        };
+                        v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+                    })
+                    .collect();
+                w.push(out);
+            }
+            w.into_iter().map(Samples::Int).collect()
+        }
+        // J.3.2.1: each sample's components its subbands, lowest first, synthesized along the
+        // component axis from `origin`, then offset.
+        Transform::Wavelet {
+            kernel,
+            levels,
+            origin,
+        } => {
+            let lows = dwt::component_lows(u64::from(*origin), m, *levels);
+            let reversible = match kernel {
+                ComponentKernel::Irreversible97 => false,
+                ComponentKernel::Reversible53 => true,
+                ComponentKernel::Atk(a) => a.reversible,
+            };
+            if reversible {
+                let c = ints()?;
+                let mut w = vec![vec![0_i32; len]; m];
+                let (mut line, mut scratch) = (vec![0_i32; m], Vec::new());
+                for i in 0..len {
+                    for (x, input) in line.iter_mut().zip(&c) {
+                        *x = input[i];
+                    }
+                    match kernel {
+                        ComponentKernel::Atk(a) => dwt::component_synthesis(
+                            &mut line,
+                            u64::from(*origin),
+                            *levels,
+                            |x, cas| dwt::atk_line_i32(x, cas, a),
+                            &mut scratch,
+                        ),
+                        _ => dwt::component_synthesis(
+                            &mut line,
+                            u64::from(*origin),
+                            *levels,
+                            dwt::line_53_slice,
+                            &mut scratch,
+                        ),
+                    }
+                    for (j, out) in w.iter_mut().enumerate() {
+                        out[i] = (i64::from(line[j]) + offset(j) as i64)
+                            .clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                            as i32;
+                    }
+                }
+                w.into_iter().map(Samples::Int).collect()
+            } else {
+                let c = floats();
+                let mut w = vec![vec![0_f32; len]; m];
+                let (mut line, mut scratch) = (vec![0_f32; m], Vec::new());
+                for i in 0..len {
+                    // The engine's lines scale highs by 2/K, folding in the subband gain its
+                    // dequantization leaves out; these subbands are the standard's, so their
+                    // highs are halved first, to the standard's 1/K.
+                    for (j, (x, input)) in line.iter_mut().zip(&c).enumerate() {
+                        *x = if j < lows { input[i] } else { 0.5 * input[i] };
+                    }
+                    match kernel {
+                        ComponentKernel::Atk(a) => dwt::component_synthesis(
+                            &mut line,
+                            u64::from(*origin),
+                            *levels,
+                            |x, cas| dwt::atk_line_f32(x, cas, a),
+                            &mut scratch,
+                        ),
+                        _ => dwt::component_synthesis(
+                            &mut line,
+                            u64::from(*origin),
+                            *levels,
+                            dwt::line_97_slice,
+                            &mut scratch,
+                        ),
+                    }
+                    for (j, out) in w.iter_mut().enumerate() {
+                        out[i] = line[j] + offset(j) as f32;
+                    }
+                }
+                w.into_iter().map(Samples::Float).collect()
+            }
+        }
+    })
+}
+
 /// Decode `params` of `cs`.
 pub(crate) fn decode(
     cs: &Codestream<'_>,
@@ -1149,19 +1405,15 @@ pub(crate) fn decode(
     for &c in &order {
         wanted[c] = true;
     }
-    if cs.main.global.array_mct || cs.main.array_mct.is_some() {
+    let part2_stages =
+        cs.main.global.part2_mct && cs.main.part2_mct.as_ref().is_some_and(|s| !s.is_empty());
+    if part2_stages {
         // Part 2's transform may take any component to make another.
         wanted.iter_mut().for_each(|w| *w = true);
     }
-    // The offsets Part 2's transform states stand for the components' level shifts.
-    let mut level: Vec<Option<i64>> = vec![None; n];
-    for k in cs.main.array_mct.iter().flatten() {
-        if let Some(o) = &k.offsets {
-            for (&c, &v) in k.outputs.iter().zip(o) {
-                level[c] = Some(v as i32 as i64);
-            }
-        }
-    }
+    // With Part 2's transform the components are not level shifted: its offsets stand for
+    // the shifts (T.801 J.2.1, where MCO states no stage the shifts are made).
+    let level: Vec<Option<i64>> = vec![part2_stages.then_some(0); n];
     if cs.main.global.mct && order.iter().any(|&c| c < 3) {
         // The colour transform needs all three.
         wanted[..3].iter_mut().for_each(|w| *w = true);

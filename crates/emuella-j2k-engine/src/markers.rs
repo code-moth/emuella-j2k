@@ -143,18 +143,50 @@ pub(crate) struct Global {
     pub order: u8,
     pub layers: u16,
     pub mct: bool,
-    /// Part 2's array-based transform, by the main header's MCO.
-    pub array_mct: bool,
+    /// Part 2's multiple component transform, array-based or wavelet-based (SGcod 2, 4 or 6,
+    /// T.801 Table A.8), by the main header's MCO.
+    pub part2_mct: bool,
 }
 
-/// One collection of an array-based multiple component transform stage: its input and output
-/// components, its decorrelation matrix (outputs by inputs, row by row) and its offsets.
+/// A wavelet kernel of Part 2's wavelet-based component transform (T.801 Table A.39).
+#[derive(Debug, Clone)]
+pub(crate) enum ComponentKernel {
+    Irreversible97,
+    Reversible53,
+    Atk(Kernel),
+}
+
+/// The transform of one component collection (T.801 J.3).
+#[derive(Debug, Clone)]
+pub(crate) enum Transform {
+    /// Irreversible decorrelation (J.3.1.1.1): outputs by inputs, row by row; none for the
+    /// identity.
+    Decorrelation(Option<Vec<f64>>),
+    /// Dependency (J.3.1.2): each output from its input, offset, and the outputs before it,
+    /// weighted by the lower triangle row by row (t10, t20, t21, ...); where reversible, each
+    /// row ends in its divisor (t11, t22, ...), a power of 2. None for no prediction.
+    Dependency {
+        array: Option<Vec<f64>>,
+        reversible: bool,
+    },
+    /// Wavelet-based (J.3.2): the inputs the subbands, lowest first, of `levels` levels of a
+    /// one-dimensional transform over components `origin` to `origin` + M - 1.
+    Wavelet {
+        kernel: ComponentKernel,
+        levels: u8,
+        origin: u32,
+    },
+}
+
+/// One component collection of a stage of Part 2's multiple component transform (T.801
+/// J.2.3): its input and output intermediate components, its transform, and the offsets
+/// added to its outputs.
 #[derive(Debug, Clone)]
 pub(crate) struct Collection {
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
-    pub matrix: Option<Vec<f32>>,
-    pub offsets: Option<Vec<f32>>,
+    pub transform: Transform,
+    pub offsets: Option<Vec<f64>>,
 }
 
 /// What COD or COC states for one component.
@@ -248,8 +280,9 @@ pub(crate) struct MainParams {
     pub poc: Vec<Poc>,
     /// PPM's packed packet headers, one run for each tile-part in codestream order.
     pub ppm: Option<Vec<Vec<u8>>>,
-    /// Part 2's array-based transform: its collections in decoding order, by MCO.
-    pub array_mct: Option<Vec<Collection>>,
+    /// Part 2's multiple component transform: its stages in decoding order, by MCO, each its
+    /// collections. None where there is no MCO; no stages where MCO states none.
+    pub part2_mct: Option<Vec<Vec<Collection>>>,
     /// Part 2's decompositions and kernels.
     pub tables: Tables,
     /// Part 2's non-linear point transform of each component.
@@ -688,7 +721,7 @@ fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
     if layers == 0 {
         return corrupt("COD states no quality layers");
     }
-    if mct > 2 {
+    if !matches!(mct, 0 | 1 | 2 | 4 | 6) {
         return corrupt(format!("multiple component transform {mct}"));
     }
     Ok((
@@ -698,7 +731,7 @@ fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
             order,
             layers,
             mct: mct == 1,
-            array_mct: mct == 2,
+            part2_mct: mct & 6 != 0,
         },
         parse_style(seg, 5, scod, tables)?,
     ))
@@ -786,7 +819,7 @@ fn parse_poc(seg: &[u8], count: usize) -> Result<Vec<Poc>> {
 
 /// An MCT marker segment: its index, its array type (0 dependency, 1 decorrelation, 2
 /// offset) and its elements as single precision. One segment to an array.
-fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f32>)> {
+fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f64>)> {
     if be16(seg, 0)? != 0 {
         return unsupported("an MCT array over several marker segments");
     }
@@ -799,40 +832,38 @@ fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f32>)> {
         ((imct >> 8) & 3) as u8,
         (imct >> 10) & 3,
     );
+    if kind == 3 {
+        return corrupt("an MCT array of type 3 (a reserved value)");
+    }
     let data = &seg[6..];
-    let values = match element {
-        0 => data
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| f32::from(i16::from_be_bytes([b[0], b[1]])))
-            .collect(),
-        1 => data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32)
-            .collect(),
-        2 => data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-            .collect(),
-        _ => data
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&b| f64::from_be_bytes(b) as f32)
-            .collect(),
-    };
+    let size = [2, 4, 4, 8][usize::from(element)];
+    if !data.len().is_multiple_of(size) {
+        return corrupt("an MCT array whose bytes are not a whole number of elements");
+    }
+    let values = data
+        .chunks_exact(size)
+        .map(|b| match element {
+            0 => f64::from(i16::from_be_bytes([b[0], b[1]])),
+            1 => f64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+            2 => f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+            _ => f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        })
+        .collect();
     Ok((index, kind, values))
 }
 
-/// An MCC marker segment: its index and its collections, each (kind, inputs, outputs, matrix
-/// index, offset index, reversible).
-#[allow(clippy::type_complexity)]
-fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<(u8, Vec<usize>, Vec<usize>, u8, u8, bool)>)> {
+/// One component collection as MCC states it (T.801 Table A.34): Xmcc's type, the input and
+/// output components, Tmcc, and Omcc for a wavelet-based transform.
+struct RawCollection {
+    kind: u8,
+    inputs: Vec<usize>,
+    outputs: Vec<usize>,
+    t: u32,
+    origin: u32,
+}
+
+/// An MCC marker segment: its index and its collections.
+fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<RawCollection>)> {
     if be16(seg, 0)? != 0 || be16(seg, 3)? != 0 {
         return unsupported("an MCC stage over several marker segments");
     }
@@ -857,7 +888,7 @@ fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<(u8, Vec<usize>, Vec<usize>, u8, u8,
             .collect()
     };
     for _ in 0..count {
-        let kind = byte(seg, at)?;
+        let kind = byte(seg, at)? & 3;
         at += 1;
         let inputs = list(&mut at)?;
         let outputs = list(&mut at)?;
@@ -865,16 +896,155 @@ fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<(u8, Vec<usize>, Vec<usize>, u8, u8,
             | (u32::from(byte(seg, at + 1)?) << 8)
             | u32::from(byte(seg, at + 2)?);
         at += 3;
-        out.push((
+        let origin = if kind == 3 {
+            let o = be32(seg, at)?;
+            at += 4;
+            o
+        } else {
+            0
+        };
+        out.push(RawCollection {
             kind,
             inputs,
             outputs,
-            (t & 0xff) as u8,
-            ((t >> 8) & 0xff) as u8,
-            (t >> 16) & 1 != 0,
-        ));
+            t,
+            origin,
+        });
+    }
+    if at != seg.len() {
+        return corrupt("an MCC whose collections do not fill it");
     }
     Ok((index, out))
+}
+
+/// A stage's collection as its transform reads it (T.801 J.3), its arrays found by index and
+/// type among the main header's MCT segments and its kernel among its ATK segments.
+fn resolve_collection(
+    raw: &RawCollection,
+    arrays: &[(u8, u8, Vec<f64>)],
+    tables: &Tables,
+) -> Result<Collection> {
+    let array = |i: u32, kind: u8| -> Result<Option<Vec<f64>>> {
+        let i = (i & 0xff) as u8;
+        if i == 0 {
+            return Ok(None);
+        }
+        arrays
+            .iter()
+            .find(|a| a.0 == i && a.1 == kind)
+            .map(|a| Some(a.2.clone()))
+            .ok_or_else(|| {
+                Error::Corrupt(format!("MCC names MCT array {i} of type {kind}, not given"))
+            })
+    };
+    let (n, m) = (raw.inputs.len(), raw.outputs.len());
+    if n == 0 || m == 0 {
+        return corrupt("an MCC collection with no inputs or no outputs");
+    }
+    let integral = |v: &[f64]| {
+        v.iter()
+            .all(|x| x.fract() == 0.0 && x.abs() < 2_147_483_648.0)
+    };
+    let offsets = array(raw.t >> 8, 2)?;
+    if offsets.as_ref().is_some_and(|v| v.len() < m) {
+        return corrupt("MCT offsets fewer than the outputs");
+    }
+    let transform = match raw.kind {
+        1 => {
+            if raw.t & 0x1_0000 != 0 {
+                return unsupported("Part 2's reversible decorrelation transform (J.3.1.1.3)");
+            }
+            let matrix = array(raw.t, 1)?;
+            if matrix.as_ref().is_some_and(|t| t.len() != n * m) || (matrix.is_none() && n != m) {
+                return corrupt("an MCT matrix of another size than its components");
+            }
+            Transform::Decorrelation(matrix)
+        }
+        0 => {
+            let reversible = raw.t & 0x1_0000 != 0;
+            if n != m {
+                return corrupt("a dependency transform of another number of outputs than inputs");
+            }
+            let array = array(raw.t, 0)?;
+            if let Some(a) = &array {
+                let want = if reversible {
+                    m * (m + 1) / 2 - 1
+                } else {
+                    m * (m - 1) / 2
+                };
+                if a.len() != want {
+                    return corrupt(format!(
+                        "a dependency array of {} elements for {m} components",
+                        a.len()
+                    ));
+                }
+                if reversible {
+                    if !integral(a) {
+                        return corrupt("a reversible dependency array of other than integers");
+                    }
+                    // Each row's divisor, t_ii, the last of its row.
+                    let mut at = 0;
+                    for i in 1..m {
+                        at += i + 1;
+                        let d = a[at - 1];
+                        if !(d >= 1.0 && (d as u64).is_power_of_two()) {
+                            return corrupt(format!(
+                                "a reversible dependency divisor of {d}, not a power of 2"
+                            ));
+                        }
+                    }
+                }
+            }
+            if reversible && offsets.as_ref().is_some_and(|o| !integral(o)) {
+                return corrupt("a reversible transform's offsets of other than integers");
+            }
+            Transform::Dependency { array, reversible }
+        }
+        3 => {
+            if n != m {
+                return corrupt("a wavelet transform of another number of outputs than inputs");
+            }
+            let levels = ((raw.t >> 16) & 0x3f) as u8;
+            if levels > 32 {
+                return corrupt(format!("a component wavelet transform of {levels} levels"));
+            }
+            let kernel = match (raw.t & 0xff) as u8 {
+                0 => ComponentKernel::Irreversible97,
+                1 => ComponentKernel::Reversible53,
+                k => ComponentKernel::Atk(
+                    tables
+                        .atk
+                        .iter()
+                        .find(|a| a.index == k)
+                        .cloned()
+                        .ok_or_else(|| Error::Corrupt(format!("MCC names ATK {k}, not given")))?,
+                ),
+            };
+            let reversible = match &kernel {
+                ComponentKernel::Irreversible97 => false,
+                ComponentKernel::Reversible53 => true,
+                ComponentKernel::Atk(k) => k.reversible,
+            };
+            if reversible && offsets.as_ref().is_some_and(|o| !integral(o)) {
+                return corrupt("a reversible transform's offsets of other than integers");
+            }
+            if u64::from(raw.origin) + m as u64 > u64::from(u32::MAX) + 1 {
+                return corrupt("a component wavelet transform past the reference grid");
+            }
+            Transform::Wavelet {
+                kernel,
+                levels,
+                origin: raw.origin,
+            }
+        }
+        _ => return corrupt("an MCC collection of type 2 (a reserved value)"),
+    };
+    Ok(Collection {
+        inputs: raw.inputs.clone(),
+        outputs: raw.outputs.clone(),
+        transform,
+        offsets,
+    })
 }
 
 /// Read the main header and walk the tile-parts.
@@ -893,12 +1063,11 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     let mut roi = Vec::new();
     let mut poc = Vec::new();
     let mut ppm: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut arrays: Vec<(u8, u8, Vec<f32>)> = Vec::new();
+    let mut arrays: Vec<(u8, u8, Vec<f64>)> = Vec::new();
     let mut tables = Tables::default();
     let mut cod_seg: Option<Vec<u8>> = None;
     let mut coc_segs: Vec<Vec<u8>> = Vec::new();
-    #[allow(clippy::type_complexity)]
-    let mut stages: Vec<(u8, Vec<(u8, Vec<usize>, Vec<usize>, u8, u8, bool)>)> = Vec::new();
+    let mut stages: Vec<(u8, Vec<RawCollection>)> = Vec::new();
     let mut stage_order: Option<Vec<u8>> = None;
     let mut depths: Option<Vec<u8>> = None;
     let mut nlt_segs: Vec<(u16, u8, Nlt)> = Vec::new();
@@ -1011,66 +1180,38 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         }
     }
     let nlt = resolve_nlt(&nlt_segs, &header.components)?;
-    let array_mct = match stage_order {
+    let part2_mct = match stage_order {
         None => None,
         Some(order) => {
             let n = header.components.len();
-            let array = |i: u8, kind: u8| -> Result<Option<Vec<f32>>> {
-                if i == 0 {
-                    return Ok(None);
-                }
-                arrays
-                    .iter()
-                    .find(|a| a.0 == i && a.1 == kind)
-                    .map(|a| Some(a.2.clone()))
-                    .ok_or_else(|| {
-                        Error::Corrupt(format!("MCC names MCT array {i}, which is not given"))
-                    })
-            };
-            let mut out = Vec::new();
-            for i in order {
+            let mut out = Vec::with_capacity(order.len());
+            for (k, i) in order.into_iter().enumerate() {
                 let (_, collections) = stages.iter().find(|s| s.0 == i).ok_or_else(|| {
                     Error::Corrupt(format!("MCO names MCC stage {i}, which is not given"))
                 })?;
-                for (kind, inputs, outputs, m, o, reversible) in collections {
-                    if *kind != 1 {
-                        return unsupported(format!(
-                            "a multiple component transform of kind {kind} (dependency or wavelet)"
-                        ));
-                    }
-                    if *reversible {
-                        return unsupported(
-                            "a reversible array-based multiple component transform",
-                        );
-                    }
-                    if inputs.iter().chain(outputs).any(|&c| c >= n) {
-                        return corrupt("MCC names a component SIZ does not state");
-                    }
-                    let matrix = array(*m, 1)?;
-                    if matrix
-                        .as_ref()
-                        .is_some_and(|m| m.len() != inputs.len() * outputs.len())
-                        || (matrix.is_none() && inputs.len() != outputs.len())
-                    {
-                        return corrupt("an MCT matrix of another size than its components");
-                    }
-                    let offsets = array(*o, 2)?;
-                    if offsets.as_ref().is_some_and(|v| v.len() < outputs.len()) {
-                        return corrupt("MCT offsets fewer than the outputs");
-                    }
-                    out.push(Collection {
-                        inputs: inputs.clone(),
-                        outputs: outputs.clone(),
-                        matrix,
-                        offsets,
-                    });
+                let stage = collections
+                    .iter()
+                    .map(|raw| resolve_collection(raw, &arrays, &tables))
+                    .collect::<Result<Vec<_>>>()?;
+                // The first stage's inputs are the codestream's components (J.2.2).
+                if k == 0 && stage.iter().flat_map(|c| &c.inputs).any(|&c| c >= n) {
+                    return corrupt("MCC names a component SIZ does not state");
                 }
+                let mut written = std::collections::HashSet::new();
+                if !stage
+                    .iter()
+                    .flat_map(|c| &c.outputs)
+                    .all(|&c| written.insert(c))
+                {
+                    return corrupt("an MCC stage writing one component twice");
+                }
+                out.push(stage);
             }
             Some(out)
         }
     };
-    if global.array_mct && array_mct.is_none() {
-        return corrupt("COD asks for an array-based transform with no MCO");
+    if global.part2_mct && part2_mct.is_none() {
+        return corrupt("COD asks for Part 2's component transform with no MCO");
     }
     let main_end = at;
     let qcd = qcd.ok_or_else(|| Error::Corrupt("the main header has no QCD".into()))?;
@@ -1163,7 +1304,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             roi,
             poc,
             ppm,
-            array_mct,
+            part2_mct,
             tables,
             nlt,
         },

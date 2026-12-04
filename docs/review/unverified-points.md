@@ -76,10 +76,28 @@ That edition predates the later corrigenda and amendments, which this review has
         it a2HX.
       - Derived quantization (style 1) with DFS or ADS: E-5 with F.2.4's n_b, counted from
         the lowest band (ε_b = ε_0 − (n_LL − n_b)), refused where that is a half-level.
+- [ ] Annex J's dependency and wavelet-based transforms, and stages, are decoded from the
+      text (`markers.rs`, `tile.rs`), checked against the annex's equations worked
+      independently in `tests/component_transforms.rs`, but against no independent
+      codestream (Kakadu's would be the one to try). Readings and slips to confirm:
+      - J.3.1.2.1 gives oᵢ = 1 where no offset array is named; read as 0, as for every other
+        transform.
+      - J-16 (forward reversible dependency, informative) writes C₂ from W₁ and adds the
+        prediction; Figure J.12 subtracts it from Wⱼ. Only the inverse (J-15) is used.
+      - Offsets: added after each collection's transform (decorrelation, wavelet), or to
+        its inputs before prediction (dependency, J-11). Where MCO names any stage, no
+        component is level shifted (J.2.1). **Behaviour change:** before, an array-based
+        transform's offsets stood in for the level shifts of the components they named and
+        other components were shifted as usual (OpenJPEG's reading); an unsigned component
+        no offset names now gets no shift.
+      - Each stage reads the previous stage's components and writes a new set; a component
+        no collection writes is null (zeros). Before, collections ran in place one after
+        another.
+      - The wavelet-based transform's subbands use the standard's normalization (1/K on the
+        highs), unlike the spatial transform's, where the engine folds the subband gain in.
 - [ ] Not implemented yet: DCO (Annex B), variable scalar and TCQ quantization (C, D),
-      visual masking (E), NLT gamma and table types (K), ROI shapes (L), dependency and
-      wavelet component transforms (J). Kakadu writes dependency/wavelet MCT in practice, so
-      these matter most, and are being worked on next.
+      visual masking (E), NLT gamma and table types (K), ROI shapes (L), the reversible
+      decorrelation component transform (J.3.1.1.3).
 
 ## T.801 Annex M (JPX) — engine `jpx.rs`, `compose.rs`
 
