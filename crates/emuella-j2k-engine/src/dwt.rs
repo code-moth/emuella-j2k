@@ -957,9 +957,95 @@ pub(crate) fn standard_inverse_line_97(x: &mut [f64]) {
     step(x, true, -1.586_134_342_059_924);
 }
 
+/// The synthesis of one region of `plane`: its rows where it splits across, then its columns
+/// where it splits down, each line laid out by position from its lows and highs and lifted by
+/// `line` (F.3's 2D_SR, and Part 2's one-way splits of F.3.3).
+#[allow(clippy::too_many_arguments)]
+fn synthesize<T: Copy + Default>(
+    plane: &mut [T],
+    stride: usize,
+    (x, y, w, h): (usize, usize, usize, usize),
+    (casx, casy): (usize, usize),
+    (lowx, lowy): (usize, usize),
+    (across, down): (bool, bool),
+    line: &impl Fn(&mut [T], usize),
+    a: &mut Vec<T>,
+    b: &mut Vec<T>,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    a.resize(w.max(h), T::default());
+    b.resize(w.max(h), T::default());
+    if across {
+        for row in 0..h {
+            let at = (y + row) * stride + x;
+            let row = &mut plane[at..at + w];
+            interleave(row, &mut b[..w], lowx, casx);
+            line(&mut b[..w], casx);
+            row.copy_from_slice(&b[..w]);
+        }
+    }
+    if down {
+        for col in 0..w {
+            for row in 0..h {
+                a[row] = plane[(y + row) * stride + x + col];
+            }
+            interleave(&a[..h], &mut b[..h], lowy, casy);
+            line(&mut b[..h], casy);
+            for row in 0..h {
+                plane[(y + row) * stride + x + col] = b[row];
+            }
+        }
+    }
+}
+
+/// The analysis [`synthesize`] undoes: columns, then rows, each line lifted by `line` and
+/// laid out lows first.
+#[allow(clippy::too_many_arguments)]
+fn analyse<T: Copy + Default>(
+    plane: &mut [T],
+    stride: usize,
+    (x, y, w, h): (usize, usize, usize, usize),
+    (casx, casy): (usize, usize),
+    (across, down): (bool, bool),
+    line: &impl Fn(&mut [T], usize),
+    a: &mut Vec<T>,
+    b: &mut Vec<T>,
+) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    a.resize(w.max(h), T::default());
+    b.resize(w.max(h), T::default());
+    if down {
+        for col in 0..w {
+            for row in 0..h {
+                a[row] = plane[(y + row) * stride + x + col];
+            }
+            line(&mut a[..h], casy);
+            deinterleave(&a[..h], &mut b[..h], low_count(h, casy), casy);
+            for row in 0..h {
+                plane[(y + row) * stride + x + col] = b[row];
+            }
+        }
+    }
+    if across {
+        for row in 0..h {
+            let at = (y + row) * stride + x;
+            let row = &mut plane[at..at + w];
+            a[..w].copy_from_slice(row);
+            line(&mut a[..w], casx);
+            deinterleave(&a[..w], row, low_count(w, casx), casx);
+        }
+    }
+}
+
 /// The inverse transform of `plane` through `res` where a level may split one way alone
-/// (Part 2's DFS) or the kernel is ATK's: each level's rows where it splits across, then its
-/// columns where it splits down, each line laid out by position and lifted by `line`.
+/// (Part 2's DFS), its sub-bands split again (ADS), or the kernel is ATK's: each level's
+/// sub-bands split again first, those inside first (F.3.2's MOD_2D_SR), then the level's rows
+/// where it splits across and its columns where it splits down, each line laid out by
+/// position and lifted by `line`.
 pub(crate) fn inverse_general<T: Copy + Default>(
     plane: &mut [T],
     stride: usize,
@@ -969,6 +1055,19 @@ pub(crate) fn inverse_general<T: Copy + Default>(
     let mut a = Vec::new();
     let mut b = Vec::new();
     for r in 1..res.len() {
+        for n in &res[r].inner {
+            synthesize(
+                plane,
+                stride,
+                (n.x, n.y, n.w, n.h),
+                (n.casx, n.casy),
+                (n.lowx, n.lowy),
+                (n.across, n.down),
+                &line,
+                &mut a,
+                &mut b,
+            );
+        }
         let (p, q) = (&res[r - 1], &res[r]);
         let (rw, rh) = ((q.x1 - q.x0) as usize, (q.y1 - q.y0) as usize);
         let (pw, ph) = ((p.x1 - p.x0) as usize, (p.y1 - p.y0) as usize);
@@ -1090,9 +1189,10 @@ pub(crate) fn atk_line_i32(x: &mut [i32], cas: usize, kernel: &crate::markers::K
     }
 }
 
-/// The forward transform of `plane` through `res` where a level may split one way alone or the
-/// kernel is ATK's: from the finest level down, its columns where it splits down, then its rows
-/// where it splits across, each line lifted by `line` and laid out lows first.
+/// The forward transform of `plane` through `res` where a level may split one way alone, its
+/// sub-bands split again, or the kernel is ATK's: from the finest level down, its columns where
+/// it splits down, then its rows where it splits across, each line lifted by `line` and laid
+/// out lows first; then its sub-bands split again, the outer first.
 pub(crate) fn forward_general<T: Copy + Default>(
     plane: &mut [T],
     stride: usize,
@@ -1129,6 +1229,18 @@ pub(crate) fn forward_general<T: Copy + Default>(
                 line(&mut a[..rw], casx);
                 deinterleave(&a[..rw], row, low_count(rw, casx), casx);
             }
+        }
+        for n in q.inner.iter().rev() {
+            analyse(
+                plane,
+                stride,
+                (n.x, n.y, n.w, n.h),
+                (n.casx, n.casy),
+                (n.across, n.down),
+                &line,
+                &mut a,
+                &mut b,
+            );
         }
     }
 }
@@ -1234,6 +1346,7 @@ mod tests {
                         y1: (y0 + h as u32).div_ceil(d),
                         bands: Vec::new(),
                         split: (true, true),
+                        inner: Vec::new(),
                     }
                 })
                 .collect();

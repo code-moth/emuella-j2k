@@ -98,11 +98,6 @@ pub(crate) fn round_even_for_tests(v: f32) -> f32 {
     round_even(v)
 }
 
-/// ⌈a / 2ⁿ⌉ for a signed `a`.
-fn ceil_pow2_signed(a: i64, n: u32) -> i64 {
-    -((-a) >> n.min(63))
-}
-
 /// A codeword segment of a Part 1 code-block (B.10.7).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Seg {
@@ -152,10 +147,22 @@ pub(crate) struct Precinct {
 }
 
 pub(crate) struct Band {
-    /// 0 LL, 1 HL, 2 LH, 3 HH.
+    /// For Tier-1's contexts, by the primary orientation (T.801 F.1.6, Table F.1): 0 LL, 1
+    /// HL, 2 LH, 3 HH.
     pub kind: u8,
     pub x0: u32,
     pub y0: u32,
+    /// Where the band's first coefficient lies in the tile-component's plane, its sub-bands
+    /// laid out lows first, each resolution's over the one below.
+    pub ox: u32,
+    pub oy: u32,
+    /// Each split across, and down, from the tile-component to the band, the first first:
+    /// whether the band lies in its high half.
+    pub path_x: Vec<bool>,
+    pub path_y: Vec<bool>,
+    /// The high halves on its level's splits (Part 1's gain exponent: 0 LL, 1 HL or LH, 2
+    /// HH; more where sub-levels split high halves again).
+    pub highs: u8,
     /// Mb: magnitude bit-planes (E-2).
     pub mb: u8,
     /// Half OpenJPEG's step size, for irreversible dequantization.
@@ -172,6 +179,57 @@ pub(crate) struct Res {
     /// Whether the level that makes this resolution from the one below splits it across and
     /// down: both for every level but where Part 2's DFS says otherwise.
     pub split: (bool, bool),
+    /// Part 2's sub-bands of this resolution split again (ADS), each after those inside it.
+    pub inner: Vec<Inner>,
+}
+
+/// A sub-band split again within its level (Part 2's ADS): where it lies in the plane, its
+/// size, its origin's parity each way, how many of its coefficients are low each way, and
+/// which ways it splits.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Inner {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+    pub casx: usize,
+    pub casy: usize,
+    pub lowx: usize,
+    pub lowy: usize,
+    pub across: bool,
+    pub down: bool,
+}
+
+/// A region of the resolution `region` (x0, x1, y0, y1) after `steps`: its bounds, where it
+/// lies in the plane from `origin`, and its splits across and down, each its low count before
+/// the split (F.3.3: low halves from ⌈u/2⌉, high from ⌊u/2⌋).
+fn follow(
+    region: (u64, u64, u64, u64),
+    steps: &[crate::decomp::Step],
+) -> ((u64, u64, u64, u64), (u64, u64)) {
+    let (mut x0, mut x1, mut y0, mut y1) = region;
+    let (mut ox, mut oy) = (0, 0);
+    for s in steps {
+        if s.across() {
+            let low = x1.div_ceil(2) - x0.div_ceil(2);
+            if s.high_x {
+                ox += low;
+                (x0, x1) = (x0 / 2, x1 / 2);
+            } else {
+                (x0, x1) = (x0.div_ceil(2), x1.div_ceil(2));
+            }
+        }
+        if s.down() {
+            let low = y1.div_ceil(2) - y0.div_ceil(2);
+            if s.high_y {
+                oy += low;
+                (y0, y1) = (y0 / 2, y1 / 2);
+            } else {
+                (y0, y1) = (y0.div_ceil(2), y1.div_ceil(2));
+            }
+        }
+    }
+    ((x0, x1, y0, y1), (ox, oy))
 }
 
 /// The horizontal and vertical splits of the first `k` levels of a decomposition (the
@@ -216,24 +274,23 @@ pub(crate) fn make_comp(
     let samples = (tcx1 - tcx0).saturating_mul(tcy1 - tcy0);
     let budget = (samples / 8 + (1 << 16)).min(1 << 21);
     let mut made = 0_u64;
+    let plan = crate::decomp::plan(style.levels, &style.decomposition, style.ads.as_ref())?;
+    // Derived quantization (E-5, with F.2.4's n_b): a band's exponent the lowest band's less
+    // the levels between them, counted in halves where a split goes one way alone.
+    let depth2 = |r: u32| {
+        let (nx, ny) = splits(&style.decomposition, levels, levels - r);
+        nx + ny
+    };
+    let lowest2 = depth2(0);
     for r in 0..=levels {
         let (nx, ny) = splits(&style.decomposition, levels, levels - r);
         let (x0, y0) = (ceil_pow2(tcx0, nx), ceil_pow2(tcy0, ny));
         let (x1, y1) = (ceil_pow2(tcx1, nx), ceil_pow2(tcy1, ny));
-        // The level that makes this resolution, and which ways it splits.
-        let kind_of_level = if r == 0 {
-            1
-        } else {
-            style
-                .decomposition
-                .get((levels - r) as usize)
-                .copied()
-                .unwrap_or(1)
-        };
         let (sx, sy) = if r == 0 {
             (false, false)
         } else {
-            (kind_of_level != 3, kind_of_level != 2)
+            let t = plan.res_split[r as usize];
+            (t != 3, t != 2)
         };
         let (ppx, ppy) = style.precincts[r as usize];
         let (ppx, ppy) = (u32::from(ppx), u32::from(ppy));
@@ -248,48 +305,45 @@ pub(crate) fn make_comp(
         if u64::from(pw) * u64::from(ph) > 1 << 24 {
             return corrupt("a resolution with more than 2^24 precincts");
         }
-        // Precincts on the band's grid, and the code-block size within them: halved along
-        // each way the level splits.
-        let (tlx, tly) = ((x0 >> ppx) << ppx, (y0 >> ppy) << ppy);
-        let (cbgw, tlbx) = if sx {
-            (ppx - 1, tlx.div_ceil(2))
-        } else {
-            (ppx, tlx)
-        };
-        let (cbgh, tlby) = if sy {
-            (ppy - 1, tly.div_ceil(2))
-        } else {
-            (ppy, tly)
-        };
-        let xcb = u32::from(style.cbw).min(cbgw);
-        let ycb = u32::from(style.cbh).min(cbgh);
-        let kinds: &[u8] = match (r, sx, sy) {
-            (0, _, _) => &[0],
-            (_, true, true) => &[1, 2, 3],
-            (_, true, false) => &[1],
-            _ => &[2],
-        };
-        let mut bands = Vec::with_capacity(kinds.len());
-        for &kind in kinds {
-            let (xob, yob) = (u64::from(kind & 1), u64::from(kind >> 1));
-            let axis = |a: u64, ob: u64, split: bool, n: u32| -> u64 {
-                if split {
-                    let n = n + 1;
-                    let half = 1_i64 << (n - 1).min(62);
-                    ceil_pow2_signed(a as i64 - half * ob as i64, n).max(0) as u64
-                } else {
-                    ceil_pow2(a, n)
-                }
-            };
-            let (bx0, by0, bx1, by1) = (
-                axis(tcx0, xob, sx, nx),
-                axis(tcy0, yob, sy, ny),
-                axis(tcx1, xob, sx, nx),
-                axis(tcy1, yob, sy, ny),
-            );
+        let band_plans = &plan.bands[r as usize];
+        let mut bands = Vec::with_capacity(band_plans.len());
+        for bp in band_plans {
+            let ((bx0, bx1, by0, by1), (ox, oy)) = follow((x0, x1, y0, y1), &bp.steps);
+            // Precincts on the band's grid, halved along each way a split on its way halves
+            // it (Table F.2), and code-blocks no larger.
+            let (dx, dy) = bp.steps.iter().fold((0, 0), |(a, b), s| {
+                (a + u32::from(s.across()), b + u32::from(s.down()))
+            });
+            if dx > ppx || dy > ppy {
+                return corrupt(format!(
+                    "a precinct of 2^{ppx} by 2^{ppy} at resolution {r} over sub-bands {dx} and \
+                     {dy} splits deep"
+                ));
+            }
+            let (cbgw, cbgh) = (ppx - dx, ppy - dy);
+            let (tlbx, tlby) = ((x0 >> ppx) << cbgw, (y0 >> ppy) << cbgh);
+            let xcb = u32::from(style.cbw).min(cbgw);
+            let ycb = u32::from(style.cbh).min(cbgh);
             let index = qi;
             qi += 1;
-            let (exp, mant) = quant.step(index)?;
+            let (exp, mant) = if quant.style == 1 {
+                let n2 = depth2(r)
+                    + bp.steps
+                        .iter()
+                        .map(|s| 1 + u32::from(s.split == 1))
+                        .sum::<u32>();
+                let fewer = lowest2 - n2.min(lowest2);
+                if fewer % 2 != 0 {
+                    return unsupported(
+                        "derived quantization of a sub-band an odd number of half-levels from \
+                         the lowest",
+                    );
+                }
+                let (e, m) = quant.step(0)?;
+                (e.saturating_sub((fewer / 2) as u8), m)
+            } else {
+                quant.step(index)?
+            };
             let mb = i32::from(exp) + i32::from(quant.guard) - 1;
             if !(0..=30).contains(&mb) {
                 return unsupported(format!("{mb} magnitude bit-planes in a subband"));
@@ -346,15 +400,53 @@ pub(crate) fn make_comp(
                     zbp: TagTree::new(cw as usize, ch as usize),
                 });
             }
+            let mut path_x = vec![false; nx as usize];
+            let mut path_y = vec![false; ny as usize];
+            for s in &bp.steps {
+                if s.across() {
+                    path_x.push(s.high_x);
+                }
+                if s.down() {
+                    path_y.push(s.high_y);
+                }
+            }
+            let highs = bp
+                .steps
+                .iter()
+                .map(|s| u8::from(s.across() && s.high_x) + u8::from(s.down() && s.high_y))
+                .sum();
             bands.push(Band {
-                kind,
+                kind: bp.kind,
                 x0: bx0 as u32,
                 y0: by0 as u32,
+                ox: ox as u32,
+                oy: oy as u32,
+                path_x,
+                path_y,
+                highs,
                 mb: mb as u8,
                 half_step: 0.5_f32 * step,
                 precincts,
             });
         }
+        let inner = plan.inner[r as usize]
+            .iter()
+            .map(|n| {
+                let ((u0, u1, v0, v1), (ox, oy)) = follow((x0, x1, y0, y1), &n.steps);
+                Inner {
+                    x: ox as usize,
+                    y: oy as usize,
+                    w: (u1 - u0) as usize,
+                    h: (v1 - v0) as usize,
+                    casx: (u0 & 1) as usize,
+                    casy: (v0 & 1) as usize,
+                    lowx: (u1.div_ceil(2) - u0.div_ceil(2)) as usize,
+                    lowy: (v1.div_ceil(2) - v0.div_ceil(2)) as usize,
+                    across: n.split != 3,
+                    down: n.split != 2,
+                }
+            })
+            .collect();
         res.push(Res {
             x0: x0 as u32,
             y0: y0 as u32,
@@ -362,6 +454,7 @@ pub(crate) fn make_comp(
             y1: y1 as u32,
             bands,
             split: (sx, sy),
+            inner,
         });
         grid.push(ResGrid {
             lx: nx,
@@ -870,18 +963,9 @@ fn decode_tile(
         let roi = params.roi[c];
         let ht = style.cb_style & 0x40 != 0;
         let mut jobs = Vec::new();
-        for (r, res) in comp.res.iter().enumerate().take(top + 1) {
-            let (offx, offy) = if r == 0 {
-                (0, 0)
-            } else {
-                let prev = &comp.res[r - 1];
-                ((prev.x1 - prev.x0) as usize, (prev.y1 - prev.y0) as usize)
-            };
+        for res in comp.res.iter().take(top + 1) {
             for band in &res.bands {
-                let (ox, oy) = (
-                    if band.kind & 1 != 0 { offx } else { 0 },
-                    if band.kind & 2 != 0 { offy } else { 0 },
-                );
+                let (ox, oy) = (band.ox as usize, band.oy as usize);
                 for prc in &band.precincts {
                     for block in &prc.blocks {
                         if block.data.is_empty() {
@@ -918,7 +1002,7 @@ fn decode_tile(
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], |x, cas| {
                     dwt::atk_line_i32(x, cas, k)
                 });
-            } else if style.decomposition.is_empty() {
+            } else if style.decomposition.is_empty() && style.ads.is_none() {
                 dwt::inverse_53(&mut plane, w, &comp.res[..=top], threads);
             } else {
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], dwt::line_53_slice);
@@ -940,7 +1024,7 @@ fn decode_tile(
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], |x, cas| {
                     dwt::atk_line_f32(x, cas, k)
                 });
-            } else if style.decomposition.is_empty() {
+            } else if style.decomposition.is_empty() && style.ads.is_none() {
                 dwt::inverse_97(&mut plane, w, &comp.res[..=top], threads);
             } else {
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], dwt::line_97_slice);

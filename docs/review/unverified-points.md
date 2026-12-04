@@ -50,10 +50,36 @@ That edition predates the later corrigenda and amendments, which this review has
 - [x] ? DFS's Sdfs (Table A.25) is listed as 16 bits, but Equation A-2 (Ldfs = 4 + ⌈Idfs/4⌉)
       only adds up with 8. We write and read 16 bits, as Kakadu writes and OpenJPH reads.
       Check a later edition.
-- [ ] Not implemented yet, the text now being at hand: DCO (Annex B), variable scalar and TCQ
-      quantization (C, D), visual masking (E), ADS (F), NLT gamma and table types (K), ROI
-      shapes (L), dependency and wavelet component transforms (J). Kakadu writes ADS and
-      dependency/wavelet MCT in practice, so these matter most, and are being worked on next.
+- [ ] ADS (Annex F) is implemented from the text, decoder and encoder (`decomp.rs`,
+      `tile.rs`, `dwt.rs`), and checked only against itself and Figure F.14 / Table F.5's worked
+      example: no independent ADS codestream was available. Readings to confirm, ideally
+      against Kakadu's output:
+      - One index names both markers: a COD/COC levels byte of 0x81–0xFF (Table A.9) takes
+        NL and dR from the DFS of that index and dθ and dS from the ADS of that index (a
+        tile's ADS, else the main header's), in either header. A tile-part COD/COC naming an
+        ADS with no DFS of its index is refused, since nothing then gives NL. The encoder
+        writes DFS 1 and ADS 1 in the main header, with COCs naming 1 in the main header and in
+        each tile's first tile-part header.
+      - Figure F.11's index wrap-around: read as "once the array is used up, use the last
+        level's entries again", as Figure F.14's example needs (the figure's literal
+        `i ≥ I − 1` would give its third level the second's split). A dS with elements no
+        level reads is refused, in place of the figure's final check, which cannot hold once
+        the indices wrap.
+      - LEV_S reads dS for a split's sub-bands from the last (HH, LH, HL), as Figure F.13's
+        `j = J − 1` down and the worked example need.
+      - Packet and QCD order: each split's sub-bands from j = 0, depth first (F.2.4's O() after
+        its reversal).
+      - Table F.2 gives ⌈x/2⌉ for high bands' sizes; the interleave of Figure F.22 places them
+        from ⌊u/2⌋, which the engine follows. Table F.2's ⌈·⌉ for H rows looks like a
+        misprint.
+      - Figure F.14 labels the second level's high band a2XH; its dR of 2 and Table F.5 make
+        it a2HX.
+      - Derived quantization (style 1) with DFS or ADS: E-5 with F.2.4's n_b, counted from
+        the lowest band (ε_b = ε_0 − (n_LL − n_b)), refused where that is a half-level.
+- [ ] Not implemented yet: DCO (Annex B), variable scalar and TCQ quantization (C, D),
+      visual masking (E), NLT gamma and table types (K), ROI shapes (L), dependency and
+      wavelet component transforms (J). Kakadu writes dependency/wavelet MCT in practice, so
+      these matter most, and are being worked on next.
 
 ## T.801 Annex M (JPX) — engine `jpx.rs`, `compose.rs`
 

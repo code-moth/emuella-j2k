@@ -21,9 +21,9 @@
 //!
 //! HTJ2K codestreams mixing HT and Part 1 code-blocks (HTMIX) are decoded and written: each
 //! block's first lengths tell which coder made it (T.814 B.10.7.2), and the encoder keeps the
-//! smaller of the two codings of each block. Of Part 2, arbitrary decompositions (DFS), wavelet
-//! kernels (ATK), array-based component transforms and the NLT binary complement are decoded and
-//! written; its other extensions are refused by name.
+//! smaller of the two codings of each block. Of Part 2, arbitrary decompositions (DFS) and their
+//! sub-levels (ADS), wavelet kernels (ATK), array-based component transforms and the NLT binary
+//! complement are decoded and written; its other extensions are refused by name.
 //!
 //! JPX files' compositing layers and composition (ISO/IEC 15444-2 Annex M) are rendered, frame
 //! by frame, by [`jpx_render`] and [`JpxScene`].
@@ -32,6 +32,7 @@
 
 mod blocks;
 mod compose;
+mod decomp;
 mod dwt;
 mod encode;
 mod ht;
@@ -56,7 +57,7 @@ pub use compose::{
 };
 pub use encode::{
     ArrayMct, ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, Jp2Boxes, Kernel,
-    NonLinearity, PackedHeaders, Progression, ProgressionChange, Roi, TileParts, encode,
+    NonLinearity, PackedHeaders, Progression, ProgressionChange, Roi, SubLevels, TileParts, encode,
 };
 pub use jp2::{Jp2Info, Palette, apply_jp2, codestream_of};
 pub use jpx::{Jpx, JpxCodestream, JpxLayerParams, JpxParams, color_space_name, jpx, jpx_file};

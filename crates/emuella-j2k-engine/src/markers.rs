@@ -26,19 +26,18 @@ const MCT: u16 = 0xff74;
 const MCC: u16 = 0xff75;
 const MCO: u16 = 0xff77;
 const CBD: u16 = 0xff78;
-// Part 2's arbitrary decompositions (A.3.3) and wavelet kernels (A.3.5).
+// Part 2's arbitrary decompositions (A.3.3, A.3.4) and wavelet kernels (A.3.5).
 const DFS: u16 = 0xff72;
+const ADS: u16 = 0xff73;
 const ATK: u16 = 0xff79;
 // Part 2's non-linear point transform (A.3.10 and Annex K, with Amendment 3's binary
 // complement).
 const NLT: u16 = 0xff76;
 // Part 2's marker segments the engine knows by code and refuses, named for the message: the
-// variable DC offset (Annex B), visual masking (Annex E), the arbitrary decomposition style
-// (Annex F) and precinct-dependent quantization. QPD's and QPC's codes are from memory, to be
-// checked against T.801 (only the message depends on them: any other code is refused too).
+// variable DC offset (Annex B), visual masking (Annex E) and precinct-dependent quantization
+// (T.801 Table A.19).
 const DCO: u16 = 0xff70;
 const VMS: u16 = 0xff71;
-const ADS: u16 = 0xff73;
 const QPD: u16 = 0xff5a;
 const QPC: u16 = 0xff5b;
 const SOT: u16 = 0xff90;
@@ -50,7 +49,6 @@ fn part2_refused(marker: u16) -> Option<&'static str> {
     Some(match marker {
         DCO => "Part 2's variable DC offset (DCO)",
         VMS => "Part 2's visual masking (VMS)",
-        ADS => "Part 2's arbitrary decomposition style (ADS)",
         QPD | QPC => "Part 2's precinct-dependent quantization (QPD or QPC)",
         _ => return None,
     })
@@ -173,6 +171,8 @@ pub(crate) struct Style {
     /// Part 2's decomposition of each level, the first (finest) first: 1 both ways, 2
     /// horizontally alone, 3 vertically alone. Empty where every level is both ways.
     pub decomposition: Vec<u8>,
+    /// Part 2's sub-level decompositions (ADS), where the coding style names one.
+    pub ads: Option<Ads>,
     /// Part 2's wavelet kernel, where ATK gives it in place of the 5-3 or the 9-7.
     pub kernel: Option<Kernel>,
 }
@@ -189,6 +189,16 @@ pub(crate) struct Kernel {
     pub k: f32,
     /// Each lifting step in reconstruction order: (coefficients, offset B, shift E).
     pub steps: Vec<(Vec<f32>, i32, u32)>,
+}
+
+/// An ADS marker segment (T.801 A.3.4): its index, each level's most sub-levels, dθ (from the
+/// finest level; the last stands for the levels past it), and the sub-level structure, dS, in
+/// the order F.2.5's LEV_S reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ads {
+    pub index: u8,
+    pub theta: Vec<u8>,
+    pub structure: Vec<u8>,
 }
 
 /// What QCD or QCC states for one component: the guard bits and each subband's exponent and
@@ -370,6 +380,9 @@ fn parse_siz(seg: &[u8]) -> Result<Header> {
 pub(crate) struct Tables {
     pub dfs: Vec<(u16, Vec<u8>)>,
     pub atk: Vec<Kernel>,
+    /// The ADS segments in force: the main header's, those of a tile's first tile-part
+    /// header taking the place of any with the same index.
+    pub ads: Vec<Ads>,
 }
 
 fn parse_style(seg: &[u8], at: usize, scod: u8, tables: &Tables) -> Result<Style> {
@@ -378,19 +391,32 @@ fn parse_style(seg: &[u8], at: usize, scod: u8, tables: &Tables) -> Result<Style
     let cbh = byte(seg, at + 2)?;
     let cb_style = byte(seg, at + 3)?;
     let transform = byte(seg, at + 4)?;
-    let (levels, decomposition) = if levels_byte & 0x80 != 0 {
-        let index = u16::from(levels_byte & 0x0f);
-        let types = tables
-            .dfs
-            .iter()
-            .find(|d| d.0 == index)
-            .map(|d| d.1.clone())
-            .ok_or_else(|| {
-                Error::Corrupt(format!("a coding style names DFS {index}, not given"))
-            })?;
-        (types.len() as u8, types)
+    // T.801 Table A.9: 0x81 to 0xFF name decomposition style 1 to 127: in the main header
+    // a DFS, in a tile-part header an ADS. The engine reads one index as naming both: the DFS
+    // of that index (in the main header) gives the levels and their splits, the ADS of that
+    // index (the tile's, else the main header's) the sub-levels.
+    let (levels, decomposition, ads) = if levels_byte & 0x80 != 0 {
+        let index = levels_byte & 0x7f;
+        if index == 0 {
+            return corrupt("a coding style names decomposition style 0 (a reserved value)");
+        }
+        let dfs = tables.dfs.iter().find(|d| d.0 == u16::from(index));
+        let ads = tables.ads.iter().find(|a| a.index == index).cloned();
+        match (dfs, ads) {
+            (Some(d), ads) => (d.1.len() as u8, d.1.clone(), ads),
+            (None, Some(_)) => {
+                return unsupported(format!(
+                    "a coding style naming ADS {index} with no DFS {index} to give its levels"
+                ));
+            }
+            (None, None) => {
+                return corrupt(format!(
+                    "a coding style names decomposition style {index}, neither DFS nor ADS"
+                ));
+            }
+        }
     } else {
-        (levels_byte, Vec::new())
+        (levels_byte, Vec::new(), None)
     };
     if levels > 32 {
         return corrupt(format!("{levels} decomposition levels, more than 32"));
@@ -436,7 +462,43 @@ fn parse_style(seg: &[u8], at: usize, scod: u8, tables: &Tables) -> Result<Style
         reversible: kernel.as_ref().map_or(transform == 1, |k| k.reversible),
         precincts,
         decomposition,
+        ads,
         kernel,
+    })
+}
+
+/// An ADS marker segment: Sads, IOads and DOads, ISads and DSads, each string two bits an
+/// element, big-endian, each string padded to a byte as A.3.4's figure lays them out. Its
+/// Equation A-3 counts the two strings' elements together, a byte short of that layout where
+/// their remainders share one; the figure's layout is read and its length checked.
+fn parse_ads(seg: &[u8]) -> Result<Ads> {
+    let index = byte(seg, 0)?;
+    if !(1..=127).contains(&index) {
+        return corrupt(format!("ADS index {index}"));
+    }
+    let elements = |count: usize, from: usize| -> Result<Vec<u8>> {
+        (0..count)
+            .map(|d| Ok((byte(seg, from + d / 4)? >> (6 - 2 * (d % 4))) & 3))
+            .collect()
+    };
+    let io = usize::from(byte(seg, 1)?);
+    let theta = elements(io, 2)?;
+    let at = 2 + io.div_ceil(4);
+    let is = usize::from(byte(seg, at)?);
+    let structure = elements(is, at + 1)?;
+    if seg.len() != at + 1 + is.div_ceil(4) {
+        return corrupt(format!(
+            "an ADS of {} bytes for {io} and {is} elements",
+            seg.len() + 2
+        ));
+    }
+    if theta.contains(&0) {
+        return corrupt("an ADS whose levels have no sub-level (a DOads element of 0)");
+    }
+    Ok(Ads {
+        index,
+        theta,
+        structure,
     })
 }
 
@@ -873,6 +935,11 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             COD => cod_seg = Some(seg),
             COC => coc_segs.push(seg),
             DFS => tables.dfs.push(parse_dfs(&seg)?),
+            ADS => {
+                let a = parse_ads(&seg)?;
+                tables.ads.retain(|b| b.index != a.index);
+                tables.ads.push(a);
+            }
             ATK => tables.atk.push(parse_atk(&seg)?),
             QCD => qcd = Some(parse_quant(&seg, 0)?),
             QCC => {
@@ -1113,6 +1180,10 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     let mut global = main.global;
     let mut tile_cod: Option<Style> = None;
     let mut tile_coc: Vec<Option<Style>> = vec![None; count];
+    // COD and COC are read once the first tile-part's header is, so an ADS after them counts.
+    let mut cod_seg: Option<Vec<u8>> = None;
+    let mut coc_segs: Vec<Vec<u8>> = Vec::new();
+    let mut tables = main.tables.clone();
     let mut tile_qcd: Option<Quant> = None;
     let mut tile_qcc: Vec<Option<Quant>> = vec![None; count];
     let mut roi = main.roi.clone();
@@ -1150,19 +1221,13 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 COD | COC | QCD | QCC | RGN if !first => {
                     return corrupt("coding parameters in a tile's later tile-part");
                 }
-                COD => {
-                    let (g, s) = parse_cod(seg, &main.tables)?;
-                    global = g;
-                    tile_cod = Some(s);
-                    // A tile's COD outranks the main header's COC.
-                }
-                COC => {
-                    let (c, next) = component_index(seg, 0, count)?;
-                    let scoc = check_scoc(byte(seg, next)?)?;
-                    let s = parse_style(seg, next + 1, scoc, &main.tables)?;
-                    *tile_coc
-                        .get_mut(c)
-                        .ok_or_else(|| Error::Corrupt("COC names no component".into()))? = Some(s);
+                COD => cod_seg = Some(seg.to_vec()),
+                COC => coc_segs.push(seg.to_vec()),
+                ADS if !first => return corrupt("an ADS in a tile's later tile-part"),
+                ADS => {
+                    let a = parse_ads(seg)?;
+                    tables.ads.retain(|b| b.index != a.index);
+                    tables.ads.push(a);
                 }
                 QCD => tile_qcd = Some(parse_quant(seg, 0)?),
                 QCC => {
@@ -1188,6 +1253,22 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 _ => return refuse_marker(marker, "a tile-part header"),
             }
             at += 2 + len;
+        }
+        if first {
+            if let Some(seg) = cod_seg.take() {
+                let (g, s) = parse_cod(&seg, &tables)?;
+                global = g;
+                // A tile's COD outranks the main header's COC.
+                tile_cod = Some(s);
+            }
+            for seg in coc_segs.drain(..) {
+                let (c, next) = component_index(&seg, 0, count)?;
+                let scoc = check_scoc(byte(&seg, next)?)?;
+                let s = parse_style(&seg, next + 1, scoc, &tables)?;
+                *tile_coc
+                    .get_mut(c)
+                    .ok_or_else(|| Error::Corrupt("COC names no component".into()))? = Some(s);
+            }
         }
         if let Some(runs) = &main.ppm {
             packed_ppm

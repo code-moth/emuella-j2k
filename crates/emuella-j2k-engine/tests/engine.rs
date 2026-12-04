@@ -839,6 +839,221 @@ fn part2_round_trips() {
     }
 }
 
+/// Part 2's sub-levels (ADS, T.801 Annex F): sub-bands split again within their level, on
+/// their own and with DFS's one-way levels, ATK, HT, precincts, tiles, layers and a region
+/// of interest; lossless exactly, quantized within a bound. The lower resolutions, which no
+/// sub-level touches, decode as without the ADS.
+#[test]
+fn sub_levels_round_trip() {
+    use emuella_j2k_engine::{EncodeParams, Kernel, Progression, Roi, SubLevels};
+    let base = EncodeParams {
+        width: 157,
+        height: 101,
+        levels: 3,
+        x0: 3,
+        y0: 5,
+        ..Default::default()
+    };
+    let lossy = EncodeParams {
+        reversible: false,
+        step: 1.0 / 512.0,
+        ..base.clone()
+    };
+    // Figure F.14's decomposition: dR 1, 2, 3; dθ 3 then 1; dS 3, 2, 0, 3, 0, 0, 2, 0, 3.
+    let figure = SubLevels {
+        most: vec![3, 1],
+        splits: vec![3, 2, 0, 3, 0, 0, 2, 0, 3],
+    };
+    let full = SubLevels {
+        most: vec![2],
+        splits: Vec::new(),
+    };
+    let cases: Vec<(&str, f64, EncodeParams)> = vec![
+        (
+            "figure F.14, 5-3",
+            f64::INFINITY,
+            EncodeParams {
+                decomposition: vec![1, 2, 3],
+                sub_levels: Some(figure.clone()),
+                ..base.clone()
+            },
+        ),
+        (
+            "figure F.14, 9-7",
+            40.0,
+            EncodeParams {
+                decomposition: vec![1, 2, 3],
+                sub_levels: Some(figure.clone()),
+                ..lossy.clone()
+            },
+        ),
+        (
+            "every sub-band split once more, Part 1 levels, tiles",
+            f64::INFINITY,
+            EncodeParams {
+                sub_levels: Some(full.clone()),
+                tile_size: Some((64, 48)),
+                tile_origin: (1, 2),
+                ..base.clone()
+            },
+        ),
+        (
+            "HL split across, HH down, again each level, HT, precincts, RPCL",
+            f64::INFINITY,
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![2],
+                    splits: vec![3, 0, 2],
+                }),
+                ht: true,
+                precincts: vec![(5, 5)],
+                progression: Progression::Rpcl,
+                ..base.clone()
+            },
+        ),
+        (
+            "ATK 9-7, sub-levels, layers",
+            34.0,
+            EncodeParams {
+                kernel: Some(Kernel::irreversible_97()),
+                sub_levels: Some(full.clone()),
+                layers: vec![0.5, 2.0, 8.0],
+                ..lossy.clone()
+            },
+        ),
+        (
+            "region of interest",
+            f64::INFINITY,
+            EncodeParams {
+                sub_levels: Some(figure.clone()),
+                decomposition: vec![1, 2, 3],
+                roi: Some(Roi {
+                    x0: 40,
+                    y0: 30,
+                    x1: 90,
+                    y1: 70,
+                    components: Vec::new(),
+                }),
+                ..base.clone()
+            },
+        ),
+    ];
+    for (name, floor, params) in cases {
+        let (bytes, max, psnr) = round_trip(3, 8, false, &params);
+        if floor.is_infinite() {
+            assert_eq!(max, 0, "{name}");
+        } else {
+            assert!(psnr > floor, "{name}: {psnr} dB");
+        }
+        let (cs, _) = emuella_j2k_engine::codestream_of(&bytes).unwrap();
+        // Rsiz: Part 2's arbitrary decomposition bit (with ATK's and HT's where used).
+        let rsiz = u16::from_be_bytes([cs[6], cs[7]]);
+        assert_eq!(rsiz & 0x80ff & !0x00c0, 0x8020, "{name}: Rsiz {rsiz:#06x}");
+        // ADS 1 in the main header, as given; a DFS beside it; and each tile's first
+        // tile-part naming decomposition style 1 by a COC for each component.
+        let segs = main_segments(cs);
+        let sub = params.sub_levels.as_ref().unwrap();
+        let ads: Vec<_> = segs.iter().filter(|s| s.1 == 0xff73).collect();
+        assert_eq!(ads.len(), 1, "{name}");
+        assert_eq!(ads[0].2[0], 1);
+        assert_eq!(usize::from(ads[0].2[1]), sub.most.len());
+        assert!(segs.iter().any(|s| s.1 == 0xff72), "{name}: DFS");
+        let tiles = cs.windows(2).filter(|w| *w == [0xff, 0x90]).count();
+        let tile_cocs = cs
+            .windows(5)
+            .filter(|w| w[0] == 0xff && w[1] == 0x53)
+            .count();
+        assert!(
+            tile_cocs >= 3 * (tiles + 1),
+            "{name}: {tile_cocs} COCs, {tiles} tiles"
+        );
+        // The lower resolutions match those of the same codestream without sub-levels.
+        if params.reversible && params.roi.is_none() {
+            let plain = EncodeParams {
+                sub_levels: None,
+                decomposition: if params.decomposition.is_empty() {
+                    vec![1; 3]
+                } else {
+                    params.decomposition.clone()
+                },
+                ..params.clone()
+            };
+            let (plain_bytes, _, _) = round_trip(3, 8, false, &plain);
+            for reduce in 1..=3 {
+                let dp = DecodeParams {
+                    reduce,
+                    ..DecodeParams::default()
+                };
+                let a = decode_file(&bytes, &dp).unwrap();
+                let b = decode_file(&plain_bytes, &dp).unwrap();
+                assert_eq!(hash(&a), hash(&b), "{name}: reduced by {reduce}");
+            }
+        }
+    }
+}
+
+/// Sub-levels the encoder cannot write are refused as requests: precincts too small for
+/// their splits, a structure too short, and values out of range.
+#[test]
+fn sub_levels_it_cannot_write_are_refused() {
+    use emuella_j2k_engine::{EncodeComponent, EncodeParams, SubLevels};
+    let samples: Vec<i32> = (0..64 * 64).map(|i| i % 251).collect();
+    let input = [EncodeComponent {
+        samples: &samples,
+        precision: 8,
+        signed: false,
+        dx: 1,
+        dy: 1,
+    }];
+    let base = EncodeParams {
+        width: 64,
+        height: 64,
+        levels: 2,
+        ..Default::default()
+    };
+    for (name, params) in [
+        (
+            "precincts too small",
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![3],
+                    splits: Vec::new(),
+                }),
+                precincts: vec![(2, 2)],
+                ..base.clone()
+            },
+        ),
+        (
+            "a structure too short",
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![2],
+                    splits: vec![1, 1],
+                }),
+                ..base.clone()
+            },
+        ),
+        (
+            "most sub-levels 4",
+            EncodeParams {
+                sub_levels: Some(SubLevels {
+                    most: vec![4],
+                    splits: Vec::new(),
+                }),
+                ..base.clone()
+            },
+        ),
+    ] {
+        assert!(
+            matches!(
+                emuella_j2k_engine::encode(&input, &params),
+                Err(Error::Request(_))
+            ),
+            "{name}"
+        );
+    }
+}
+
 /// The main header's marker segments of a codestream: (offset of the marker, marker, body).
 fn main_segments(cs: &[u8]) -> Vec<(usize, u16, Vec<u8>)> {
     let mut out = Vec::new();
@@ -1040,8 +1255,8 @@ fn the_binary_complement_round_trips() {
 }
 
 /// The Part 2 features the engine does not read are refused by name, never misread: NLT's
-/// other styles and malformed NLTs, DCO, VMS, ADS, Part 2's quantization styles, coding-style
-/// bits and regions of interest.
+/// other styles and malformed NLTs, DCO, VMS, Part 2's quantization styles, coding-style bits
+/// and regions of interest; and malformed ADS segments.
 #[test]
 fn part2_features_it_does_not_read_are_refused() {
     use emuella_j2k_engine::{EncodeComponent, EncodeParams};
@@ -1109,7 +1324,9 @@ fn part2_features_it_does_not_read_are_refused() {
     // The marker segments of Part 2 the engine knows by name and does not read.
     unsupported(&with_segment(&cs, 0xff70, &[0, 0]), "DCO");
     unsupported(&with_segment(&cs, 0xff71, &[0, 0]), "VMS");
-    unsupported(&with_segment(&cs, 0xff73, &[0, 0]), "ADS");
+    // ADS is read: one of index 0, or whose strings run past its length, is corrupt.
+    corrupt(&with_segment(&cs, 0xff73, &[0, 0, 0]), "ADS index 0");
+    corrupt(&with_segment(&cs, 0xff73, &[1, 4, 0x55]), "a short ADS");
     unsupported(&with_segment(&cs, 0xff5a, &[0, 0]), "QPD");
     // Part 2's quantization styles, a bit of Scod past EPH, Scoc past precincts, and a
     // region of interest of another shape than max-shift's.

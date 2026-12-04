@@ -8,6 +8,11 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's arbitrary decomposition styles (ADS, T.801 Annex F), decoded and encoded: sub-bands
+  of a level split again, to three sub-levels, both ways or one; with DFS's one-way levels,
+  ATK, HT, precincts, tiles, layers and regions of interest. `EncodeParams::sub_levels`
+  (`SubLevels`: each level's most sub-levels, dθ, and the splits, dS) in the Rust API.
+- DFS and ADS indices up to 127 (Table A.9); the decoder read four bits of the index.
 - Documentation suite under `docs/`: overview, getting started, manuals (CLI, Rust, C, Python,
   JavaScript, JPIP, encoding, colour, containers, limits and errors), reference (architecture,
   standards, verification, performance, FAQ), release notes, and this changelog.

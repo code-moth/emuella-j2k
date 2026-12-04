@@ -46,7 +46,7 @@ engine; "Encode" means `engine::encode`. Clause references are to the ITU-T edit
 | Trellis-coded quantization (D) | refused | — |
 | Visual masking (E) | refused | — |
 | Downsampling factor styles, DFS (F) | ✓ (no level of type 0) | ✓ |
-| Arbitrary decomposition styles, ADS (F) | refused | — |
+| Arbitrary decomposition styles, ADS (F) | ✓ (named with a DFS of the same index) | ✓ (Rust API) |
 | Whole-sample symmetric kernels, ATK (G) | ✓ | ✓ (rev53, irv53, irv97) |
 | Arbitrary kernels (H) | refused | — |
 | Single sample overlap, code-block anchors (I) | refused | — |
