@@ -38,6 +38,13 @@ brackets are pull requests in the original development repository, which is not 
   small tiles, settings per component, ROI per tile, refinement in later HT layers), the Part 2
   extensions the decoder refuses, speed work and the crates.io release.
 
+### Changed
+- HTJ2K cleanup decoding is faster: each quad row's codewords, MEL events and UVLC values
+  are decoded before its MagSgn bits, the UVLC prefixes of a quad pair come from one table,
+  each quad's magnitude bits are read with one refill check, and the bit readers test eight
+  bytes for stuffing at once. Bretagne2 lossless decodes in about 168 ms on one thread,
+  from about 205 (the blocks about 83 ms, from 120); samples are unchanged.
+
 ### Fixed
 - Part 2's multiple component transform follows T.801 J.2: each stage's collections read the
   stage before (they ran in place one after another), and with any stage no component is

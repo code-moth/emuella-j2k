@@ -62,11 +62,14 @@ hand, so each can be implemented from it.
   region or a reduced resolution. Using PLT, where present, to go straight to the packets a
   request needs would save that walk on large tiles.
 
-- **HTJ2K block decoding.** HTJ2K is where the decoder is furthest behind: about
-  220 ms lossless against about 139 ms for OpenJPH without SIMD on the same image. The
-  block decoder's time follows branch mispredictions and its chain of dependent bit
-  reads, not its instruction count. A real gain probably needs a restructured MagSgn
-  decode that reads a quad pair with fewer dependent steps.
+- **HTJ2K block decoding.** The cleanup pass now decodes each quad row in two passes
+  (codewords, MEL and UVLC, then MagSgn), with the UVLC prefixes from one table and the
+  bit readers' stuffing tests made a word at a time. On Bretagne2 lossless that took the
+  whole decode from about 205 to 168 ms on one thread, the blocks from about 120 to 83 ms.
+  What is left is mostly the MagSgn pass's arithmetic on each sample (about 55 ms), which
+  wider lanes would help, and outside the blocks about 85 ms (packet headers, the wavelet,
+  plane zeroing, the colour transform and output). OpenJPH without SIMD took about 139 ms
+  on a different machine; it has not been measured beside this.
 - **Tile-component planes built without zeroing.** Each decode zeroes the whole plane
   before the blocks fill it, though the blocks cover it exactly. Building it row by row,
   with a coverage check and a fallback, would save a few milliseconds per decode.
