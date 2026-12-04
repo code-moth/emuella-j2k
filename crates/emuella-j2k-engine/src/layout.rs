@@ -239,7 +239,11 @@ fn layout_of(cs: &Codestream<'_>, tile: u32, params: &markers::TileParams) -> Re
         layers: params.global.layers,
         mct: params.global.mct,
         array_mct: params.global.part2_mct
-            && cs.main.part2_mct.as_ref().is_some_and(|s| !s.is_empty()),
+            && params
+                .part2_mct
+                .as_ref()
+                .or(cs.main.part2_mct.as_ref())
+                .is_some_and(|s| !s.is_empty()),
         eph: params.global.eph,
         components,
         order,

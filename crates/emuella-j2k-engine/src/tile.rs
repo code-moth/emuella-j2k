@@ -1047,8 +1047,14 @@ fn apply_vms(plane: &mut [f32], w: usize, res: &[Res], v: &markers::Vms, precisi
 /// A tile's decoded components, those not wanted `None`.
 type DecodedTile = Vec<Option<(TileComp, Samples)>>;
 
-/// A decoded tile with the DC offsets and NLTs its header puts in force, where it has them.
-type TileOut = (DecodedTile, Option<Vec<f64>>, Option<Vec<markers::Nlt>>);
+/// A decoded tile with the DC offsets and NLTs its header puts in force, where it has them,
+/// and whether Part 2's component transform has stages in it (no level shift then).
+type TileOut = (
+    DecodedTile,
+    Option<Vec<f64>>,
+    Option<Vec<markers::Nlt>>,
+    bool,
+);
 
 /// A tile-component's samples at the resolution asked.
 pub(crate) enum Samples {
@@ -1074,10 +1080,19 @@ fn decode_tile(
             (0..cs.header.components.len()).map(|_| None).collect(),
             None,
             None,
+            false,
         ));
     }
     let params = markers::tile_params(cs, t)?;
     let dco = params.dco.clone();
+    let stages = params
+        .part2_mct
+        .as_ref()
+        .or(cs.main.part2_mct.as_ref())
+        .filter(|s| params.global.part2_mct && !s.is_empty());
+    // Part 2's transform may take any component to make another.
+    let all = vec![true; wanted.len()];
+    let wanted = if stages.is_some() { &all[..] } else { wanted };
     let rect = cs.header.tile_rect(t);
     let mut comps = (0..cs.header.components.len())
         .map(|c| {
@@ -1324,7 +1339,8 @@ fn decode_tile(
             }
         }
     }
-    Ok((out, dco, params.nlt))
+    let staged = stages.is_some();
+    Ok((out, dco, params.nlt, staged))
 }
 
 /// One intermediate component of Part 2's multiple component transform: its samples, or
@@ -1684,15 +1700,6 @@ pub(crate) fn decode(
     for &c in &order {
         wanted[c] = true;
     }
-    let part2_stages =
-        cs.main.global.part2_mct && cs.main.part2_mct.as_ref().is_some_and(|s| !s.is_empty());
-    if part2_stages {
-        // Part 2's transform may take any component to make another.
-        wanted.iter_mut().for_each(|w| *w = true);
-    }
-    // With Part 2's transform the components are not level shifted: its offsets stand for
-    // the shifts (T.801 J.2.1, where MCO states no stage the shifts are made).
-    let level: Vec<Option<i64>> = vec![part2_stages.then_some(0); n];
     if cs.main.global.mct && order.iter().any(|&c| c < 3) {
         // The colour transform needs all three.
         wanted[..3].iter_mut().for_each(|w| *w = true);
@@ -1751,7 +1758,7 @@ pub(crate) fn decode(
         for p in p0..=p1 {
             stop.check()?;
             let t = q * h.tiles_across + p;
-            let (comps, dco, tile_nlt) = decode_tile(
+            let (comps, dco, tile_nlt, staged) = decode_tile(
                 cs,
                 t,
                 &wanted,
@@ -1776,11 +1783,11 @@ pub(crate) fn decode(
                 let shift = match offset {
                     Some(o) if fraction.is_none() => o as i64,
                     Some(_) => 0,
-                    None => level[c].unwrap_or(if comp.signed {
-                        0
-                    } else {
-                        1_i64 << (comp.precision - 1)
-                    }),
+                    // With Part 2's transform the components are not level shifted: its offsets
+                    // stand for the shifts (T.801 J.2.1; where MCO states no stage, the tile's
+                    // shifts are made).
+                    None if staged || comp.signed => 0,
+                    None => 1_i64 << (comp.precision - 1),
                 };
                 let (lo, hi) = if comp.signed {
                     (

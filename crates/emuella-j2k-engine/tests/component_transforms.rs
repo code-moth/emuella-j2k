@@ -814,12 +814,84 @@ fn transform_segments_in_tile_headers() {
         ],
     );
     check(&own, &t2, &o2);
-    // A tile MCO of no stages against the main header's one: not decoded.
+    // A tile MCO of no stages against the main header's one turns the transform off there,
+    // and the tile's components are level shifted as usual (J.2.1).
     let off = in_tile_header(&base, &[mco(&[])]);
-    assert!(matches!(decoded(&off), Err(Error::Unsupported(_))));
+    assert_eq!(decoded(&off).unwrap(), planes);
+    // A tile MCO naming the main header's stage where the main header's MCO states none
+    // turns it on there, with no level shift.
+    let mut quiet = main.to_vec();
+    *quiet.last_mut().unwrap() = mco(&[]);
+    let quiet = with_transform(&cs, &quiet, 2);
+    assert_eq!(decoded(&quiet).unwrap(), planes);
+    check(&in_tile_header(&quiet, &[mco(&[1])]), &t, &o);
     // A tile MCO naming a stage nowhere given: corrupt.
     let missing = in_tile_header(&base, &[mco(&[9])]);
     assert!(matches!(decoded(&missing), Err(Error::Corrupt(_))));
+}
+
+/// Tiles of one image may turn Part 2's transform on and off apart, each level shifted or not
+/// by its own stages: an 8-column tile with it off beside a 5-column one with it on.
+#[test]
+fn tiles_turn_the_transform_on_and_off_apart() {
+    let planes = components(3);
+    let input: Vec<_> = planes
+        .iter()
+        .map(|s| EncodeComponent {
+            samples: s,
+            precision: 8,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        })
+        .collect();
+    let cs = emuella_j2k_engine::encode(
+        &input,
+        &EncodeParams {
+            width: W,
+            height: H,
+            tile_size: Some((8, H)),
+            levels: 2,
+            mct: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (t, o) = (
+        vec![vec![0, 0, 0], vec![3, 2, 0], vec![-1, 5, 8]],
+        vec![128, -20, 40],
+    );
+    let main = [
+        mct(1, 0, &[3.0, 2.0, -1.0, 5.0, 8.0], false),
+        mct(2, 2, &[128.0, -20.0, 40.0], false),
+        mcc(
+            1,
+            &[Coll {
+                kind: 0,
+                inputs: vec![0, 1, 2],
+                outputs: vec![0, 1, 2],
+                t: 0x01_02_01,
+                origin: None,
+            }],
+        ),
+        mco(&[1]),
+    ];
+    // The first tile's MCO states no stage.
+    let file = in_tile_header(&with_transform(&cs, &main, 2), &[mco(&[])]);
+    let on = reversible_dependency(&codestream_components(&planes), &t, &o);
+    let got = decoded(&file).unwrap();
+    for c in 0..3 {
+        let want: Vec<i32> = (0..(W * H) as usize)
+            .map(|i| {
+                if i as u32 % W < 8 {
+                    planes[c][i]
+                } else {
+                    on[c][i].clamp(0, 255) as i32
+                }
+            })
+            .collect();
+        assert_eq!(got[c], want, "component {c}");
+    }
 }
 
 /// CBD may list more or fewer components than SIZ (the stages may create others); such

@@ -1974,17 +1974,9 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         let order = tile_mco.or_else(|| main.mco.clone()).ok_or_else(|| {
             Error::Corrupt("a tile's component transform segments with no MCO".into())
         })?;
-        let tile_stages = resolve_stages(&order, &stages, &arrays, &tables, count)?;
-        // The components are level shifted or not by the main header's stages, for the whole
-        // image: a tile that turns them on or off is not decoded.
-        let main_some = main.part2_mct.as_ref().is_some_and(|s| !s.is_empty());
-        if main_some != !tile_stages.is_empty() {
-            return unsupported(
-                "a tile whose MCO turns Part 2's component transform on or off against the \
-                 main header's",
-            );
-        }
-        Some(tile_stages)
+        // A tile's MCO may state no stage where the main header's states some, or the reverse:
+        // its components are level shifted or not by its own (J.2.1).
+        Some(resolve_stages(&order, &stages, &arrays, &tables, count)?)
     };
     let tile_has_dco = tile_dco.is_some();
     let dco = tile_dco.or_else(|| main.dco.clone());

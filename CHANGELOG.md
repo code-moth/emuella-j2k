@@ -8,6 +8,9 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2: a tile whose MCO turns the multiple component transform on or off against the
+  main header's (T.801 A.3.9), decoded, each tile level shifted by its own stages. Such
+  codestreams were refused.
 - Part 2's NLT in tile-part headers (T.801 A.3.10), decoded: a tile's own non-linear point
   transform outranks the main header's for that tile. Such codestreams were refused.
 - Part 2's visual masking (VMS, T.801 Annex E), decoded: the inverse extended non-linearity

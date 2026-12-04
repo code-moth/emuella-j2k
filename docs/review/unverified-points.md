@@ -150,8 +150,8 @@ unless Annex O's examples settle them.
       - MCT, MCC and MCO in a tile's first tile-part header override the main header's
         (A.3.7–A.3.9; MCT by Imct's low ten bits, Cor. 4); MCT and MCC series (Zmct/Ymct,
         Zmcc/Ymcc/Qmcc) are joined in Z order within one header. **Done.** A tile whose MCO
-        turns the transform on or off against the main header is refused: the components'
-        level shifts are decided once for the image.
+        turns the transform on or off against the main header is decoded, each tile's
+        components level shifted by its own stages (J.2.1). **Done.**
       - CBD with another count than SIZ (A.3.6: the components "in the order in which they
         are created") is allowed; now refused as unsupported (it was corrupt), since output
         components SIZ does not describe are not made.

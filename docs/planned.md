@@ -46,7 +46,6 @@ can be implemented from it.
   create beyond those SIZ describes. (ADS, the dependency, wavelet and reversible
   decorrelation (SERM) component transforms, and MCT/MCC/MCO in tile-part headers and in
   series of segments are now read.)
-- **A tile whose MCO turns the component transform on or off** against the main header's.
 - **The QPD and QPC marker segments** (precinct-dependent quantization). (Variable scalar
   and trellis-coded quantization, styles 3 to 5, 9 and 10, are now read.)
 - **ROI shapes (rectangles and ellipses, Annex L).**
