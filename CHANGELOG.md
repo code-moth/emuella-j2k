@@ -8,6 +8,9 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- JPX writer: compositing layer extensions (`JpxParams::extensions`, `JpxExtensionParams`,
+  `JpxGroupParams`; `jclx` with `jlxi`, T.801 M.11.21–22) and a multiple codestream box
+  (`JpxParams::multiple_codestreams`; `j2cx` with `j2ci`, M.11.23–24).
 - Trellis coded quantization and gamma- and table-style NLTs in the CLI (`--tcq`, `--nlt
   gamma:...`, `--nlt table:...`), Python (`tcq`, `nlt=('gamma', ...)` or `('table', ...)`),
   C (`tcq`, `EJ2K_NLT_GAMMA` and `EJ2K_NLT_TABLE` with `nlt_params`, appended to

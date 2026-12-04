@@ -62,7 +62,10 @@ pub use encode::{
     NonLinearity, PackedHeaders, Progression, ProgressionChange, Roi, SubLevels, TileParts, encode,
 };
 pub use jp2::{Jp2Info, Palette, apply_jp2, codestream_of};
-pub use jpx::{Jpx, JpxCodestream, JpxLayerParams, JpxParams, color_space_name, jpx, jpx_file};
+pub use jpx::{
+    Jpx, JpxCodestream, JpxExtensionParams, JpxGroupParams, JpxLayerParams, JpxParams,
+    color_space_name, jpx, jpx_file,
+};
 pub use layout::{
     ComponentLayout, Packet, PacketKey, ResolutionLayout, TileLayout, TilePackets, main_header_bin,
     tile_layout, tile_packets,

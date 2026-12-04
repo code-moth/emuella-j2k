@@ -4,7 +4,9 @@
 
 use std::borrow::Cow;
 
-use crate::compose::{ColourParams, Composition, Opacity, PixelFormat, Registration};
+use crate::compose::{
+    ColourParams, Composition, InstructionSet, Opacity, PixelFormat, Registration,
+};
 use crate::jp2::{Jp2Info, boxes, header_box, name, next_box};
 use crate::{Error, Result};
 
@@ -413,6 +415,40 @@ pub struct JpxParams {
     /// layers on it, frame by frame. Every instruction set's instructions must carry the same
     /// fields.
     pub composition: Option<Composition>,
+    /// Compositing layer extensions boxes (`jclx`, M.11.21), after the top-level headers, in
+    /// order; they need a composition. The last `Σ repeat · codestreams` codestreams are
+    /// theirs, the earlier ones the top level's (with `layers` empty, a layer each).
+    pub extensions: Vec<JpxExtensionParams>,
+    /// The extensions' codestreams in one multiple codestream box (`j2cx` with its `j2ci`,
+    /// M.11.23), the top level's before it as they are. Not with `fragment_size`.
+    pub multiple_codestreams: bool,
+}
+
+/// A compositing layer extensions box a JPX file is written with (M.11.21): `repeat` (Mjclx,
+/// at least 1) replicas, each of `codestreams` codestreams (Cjclx) and the groups' layers.
+/// The replicas' codestreams must match the first's in size and components (their headers
+/// are written once).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JpxExtensionParams {
+    pub repeat: u32,
+    pub codestreams: usize,
+    /// Its compositing groups, at least one; each but the last with instruction sets (a
+    /// presentation thread).
+    pub groups: Vec<JpxGroupParams>,
+    /// LIFE-START (M.11.22), in milliseconds from the composition's first frame: needed where
+    /// a group has instruction sets.
+    pub life_start_ms: Option<u32>,
+}
+
+/// A compositing group of a [`JpxExtensionParams`]: its layers, then its instruction sets.
+/// A layer's registered codestreams are numbered as the reader takes them (M.11.21's Cmap):
+/// the top level's as they are, the extension's first replica's from the top level's count
+/// on (whichever extension it is); the reader shifts them replica by replica. A layer of no
+/// registration is the codestream of its own number.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JpxGroupParams {
+    pub layers: Vec<JpxLayerParams>,
+    pub sets: Vec<InstructionSet>,
 }
 
 /// One compositing layer a JPX file is written with.
@@ -494,9 +530,52 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
     if params.fragment_size == Some(0) {
         return Err(Error::Request("fragments of 0 bytes".into()));
     }
+    // The extensions' codestreams, after the top level's.
+    let mut extended = 0_usize;
+    for (e, x) in params.extensions.iter().enumerate() {
+        let request = |m: &str| Err(Error::Request(format!("extension {e}: {m}")));
+        if x.repeat == 0 || x.groups.is_empty() {
+            return request("a repetition of 0, or no compositing group");
+        }
+        if let Some(g) = x.groups[..x.groups.len() - 1]
+            .iter()
+            .position(|g| g.sets.is_empty())
+        {
+            return request(&format!(
+                "group {g} without instruction sets, before the last (M.11.21)"
+            ));
+        }
+        if x.groups.iter().any(|g| g.layers.is_empty()) {
+            return request("a compositing group of no layer");
+        }
+        if x.groups.iter().any(|g| !g.sets.is_empty()) && x.life_start_ms.is_none() {
+            return request("presentation threads without LIFE-START");
+        }
+        extended = (x.repeat as usize)
+            .checked_mul(x.codestreams)
+            .and_then(|n| n.checked_add(extended))
+            .ok_or_else(|| Error::Request("too many extension codestreams".into()))?;
+    }
+    if !params.extensions.is_empty() && params.composition.is_none() {
+        return Err(Error::Request(
+            "compositing layer extensions without a composition".into(),
+        ));
+    }
+    if extended >= codestreams.len() {
+        return Err(Error::Request(format!(
+            "{} codestreams, {extended} of them the extensions': none at the top level",
+            codestreams.len()
+        )));
+    }
+    if params.multiple_codestreams && params.fragment_size.is_some() {
+        return Err(Error::Request(
+            "a multiple codestream box with fragments".into(),
+        ));
+    }
+    let top = codestreams.len() - extended;
     let defaults;
     let layers = if params.layers.is_empty() {
-        defaults = vec![JpxLayerParams::default(); codestreams.len()];
+        defaults = vec![JpxLayerParams::default(); top];
         &defaults[..]
     } else {
         &params.layers[..]
@@ -642,13 +721,16 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
         ]
         .concat(),
     ));
-    for image in &images {
+    let jpch = |image: &Vec<u8>| {
         let own = if *image == images[0] {
             &[][..]
         } else {
             &image[..]
         };
-        out.extend(boxed(b"jpch", own));
+        boxed(b"jpch", own)
+    };
+    for image in &images[..top] {
+        out.extend(jpch(image));
     }
     for l in layer_boxes {
         out.extend(l);
@@ -656,9 +738,142 @@ pub fn jpx_file(codestreams: &[&[u8]], params: &JpxParams) -> Result<Vec<u8>> {
     if let Some(c) = &params.composition {
         out.extend(composition_box(c)?);
     }
+    // A reader takes codestream registration in all layers or none (M.11.10).
+    let top_registered = layers.iter().any(|l| !l.codestreams.is_empty());
+    if params.extensions.iter().any(|x| {
+        x.groups
+            .iter()
+            .flat_map(|g| &g.layers)
+            .any(|l| l.codestreams.is_empty() == top_registered)
+    }) {
+        return Err(Error::Request(
+            "codestream registration in some layers and not others".into(),
+        ));
+    }
+    // The compositing layer extensions boxes: info, the first replica's codestream headers,
+    // then each group's layer headers and instruction sets.
+    let mut base = top;
+    let mut next_layer = layers.len();
+    for (e, x) in params.extensions.iter().enumerate() {
+        let request = |m: String| Err(Error::Request(format!("extension {e}: {m}")));
+        let c = x.codestreams;
+        for r in 1..x.repeat as usize {
+            for k in 0..c {
+                if images[base + r * c + k] != images[base + k] {
+                    return request(format!(
+                        "replica {r}'s codestream {k} of another size or components than the \
+                         first replica's"
+                    ));
+                }
+            }
+        }
+        // Registered codestreams as written: the top level's, then this box's first replica's.
+        let view: Vec<Vec<(u32, bool)>> = formats[..top]
+            .iter()
+            .chain(&formats[base..base + c])
+            .cloned()
+            .collect();
+        let size = params
+            .composition
+            .as_ref()
+            .map_or((0, 0), |c| (c.width, c.height));
+        let mut body = Vec::new();
+        let mut threads = 0_u32;
+        let mut frames: Option<usize> = None;
+        let mut groups = Vec::new();
+        let mut layer_count = 0_u32;
+        for (g, group) in x.groups.iter().enumerate() {
+            for l in &group.layers {
+                let n = next_layer;
+                next_layer += 1;
+                let (space, header, _) = if l.codestreams.is_empty() {
+                    layer_header(n, l, &formats, None)?
+                } else {
+                    layer_header(n, l, &view, None)?
+                };
+                let group_box = match l.colour_params {
+                    Some(p) => boxed(
+                        b"cgrp",
+                        &[
+                            boxed(b"colr", &[&[5, 1, 1][..], &p.to_bytes()].concat()),
+                            colr(space),
+                        ]
+                        .concat(),
+                    ),
+                    None if space != spaces[0] => boxed(b"cgrp", &colr(space)),
+                    None => Vec::new(),
+                };
+                groups.extend(boxed(b"jplh", &[group_box, header].concat()));
+                layer_count += 1;
+            }
+            for (n, set) in group.sets.iter().enumerate() {
+                groups.extend(inst_box(n, set)?);
+            }
+            if !group.sets.is_empty() {
+                threads += 1;
+                let thread = Composition {
+                    width: size.0,
+                    height: size.1,
+                    loops: 0,
+                    sets: group.sets.clone(),
+                };
+                let made = crate::compose::unroll(&thread, x.repeat as usize * group.layers.len())
+                    .frames
+                    .len();
+                if frames.is_some_and(|f| f != made) {
+                    return request(format!(
+                        "group {g}'s thread makes {made} frames, another thread {}",
+                        frames.unwrap_or(0)
+                    ));
+                }
+                frames = Some(made);
+            }
+        }
+        // The other replicas' layers follow the first's.
+        next_layer += (x.repeat as usize - 1) * layer_count as usize;
+        let mut info: Vec<u8> = [
+            x.repeat,
+            c as u32,
+            layer_count,
+            threads,
+            frames.unwrap_or(0) as u32,
+        ]
+        .iter()
+        .flat_map(|v| v.to_be_bytes())
+        .collect();
+        if threads > 0 {
+            info.extend_from_slice(&x.life_start_ms.unwrap_or(0).to_be_bytes());
+        }
+        body.extend(boxed(b"jlxi", &info));
+        for image in &images[base..base + c] {
+            body.extend(jpch(image));
+        }
+        body.extend(groups);
+        out.extend(boxed(b"jclx", &body));
+        base += x.repeat as usize * c;
+    }
+    if next_layer > usize::from(u16::MAX) {
+        return Err(Error::Request(
+            "more compositing layers than a file lists".into(),
+        ));
+    }
     let Some(size) = params.fragment_size else {
-        for cs in codestreams {
+        for cs in &codestreams[..top] {
             out.extend(boxed(b"jp2c", cs));
+        }
+        if params.multiple_codestreams && top < codestreams.len() {
+            let mut body = boxed(
+                b"j2ci",
+                &[(extended as u32).to_be_bytes(), 0_u32.to_be_bytes()].concat(),
+            );
+            for cs in &codestreams[top..] {
+                body.extend(boxed(b"jp2c", cs));
+            }
+            out.extend(boxed(b"j2cx", &body));
+        } else {
+            for cs in &codestreams[top..] {
+                out.extend(boxed(b"jp2c", cs));
+            }
         }
         return Ok(out);
     };
@@ -1038,6 +1253,14 @@ fn composition_box(c: &Composition) -> Result<Vec<u8>> {
         .concat(),
     );
     for (n, set) in c.sets.iter().enumerate() {
+        body.extend(inst_box(n, set)?);
+    }
+    Ok(boxed(b"comp", &body))
+}
+
+/// An instruction set box (`inst`, M.11.10.2), set `n` of its box.
+fn inst_box(n: usize, set: &InstructionSet) -> Result<Vec<u8>> {
+    {
         let kind = |i: &crate::Instruction| {
             u16::from(i.offset.is_some())
                 | u16::from(i.size.is_some()) << 1
@@ -1088,7 +1311,6 @@ fn composition_box(c: &Composition) -> Result<Vec<u8>> {
                 put(code);
             }
         }
-        body.extend(boxed(b"inst", &inst));
+        Ok(boxed(b"inst", &inst))
     }
-    Ok(boxed(b"comp", &body))
 }

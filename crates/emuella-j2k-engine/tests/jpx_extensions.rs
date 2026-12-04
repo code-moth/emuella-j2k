@@ -6,8 +6,8 @@
 
 use emuella_j2k_engine::{
     Composition, EncodeComponent, EncodeParams, Error, FrameRef, Instruction, InstructionSet,
-    JpxLayerParams, JpxParams, Life, Registration, RenderOptions, Rotation, encode, jpx, jpx_file,
-    jpx_scene,
+    JpxExtensionParams, JpxGroupParams, JpxLayerParams, JpxParams, Life, Registration,
+    RenderOptions, Rotation, encode, jpx, jpx_file, jpx_scene,
 };
 
 /// A lossless 8-bit codestream of one `w` by `h` plane.
@@ -500,4 +500,137 @@ fn malformed_extensions_are_refused() {
         0,
     );
     assert!(matches!(r, Err(Error::Limit(_))), "{r:?}");
+}
+
+/// The writer's compositing layer extensions and multiple codestream box: the files the
+/// reader tests build box by box, written by `jpx_file` and read back alike.
+#[test]
+fn extensions_are_written_as_read() {
+    let thread_set = InstructionSet {
+        repeat: InstructionSet::FOREVER,
+        tick: 10,
+        instructions: vec![Instruction {
+            life: Some(Life {
+                ticks: 2,
+                persist: false,
+                next_use: 0,
+            }),
+            ..Default::default()
+        }],
+    };
+    let composition = Composition {
+        width: 4,
+        height: 4,
+        loops: 0,
+        sets: vec![InstructionSet {
+            instructions: vec![Instruction {
+                life: Some(Life {
+                    ticks: 1,
+                    persist: true,
+                    next_use: 0,
+                }),
+                ..Default::default()
+            }],
+            tick: 10,
+            ..Default::default()
+        }],
+    };
+    let streams: Vec<Vec<u8>> = std::iter::once(flat(1))
+        .chain((0..6).map(|k| flat(10 + k)))
+        .collect();
+    let refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+    let layer = |codestreams: Vec<Registration>| JpxLayerParams {
+        codestreams,
+        ..Default::default()
+    };
+    let reg = |codestream: u16| Registration {
+        codestream,
+        xr: 1,
+        yr: 1,
+        xo: 0,
+        yo: 0,
+    };
+    for (registered, multiple) in [(false, true), (false, false), (true, true)] {
+        let mut params = JpxParams {
+            composition: Some(composition.clone()),
+            multiple_codestreams: multiple,
+            extensions: vec![JpxExtensionParams {
+                repeat: 3,
+                codestreams: 2,
+                groups: vec![
+                    JpxGroupParams {
+                        layers: vec![layer(if registered { vec![reg(1)] } else { vec![] })],
+                        sets: vec![thread_set.clone()],
+                    },
+                    JpxGroupParams {
+                        layers: vec![layer(if registered { vec![reg(2)] } else { vec![] })],
+                        sets: Vec::new(),
+                    },
+                ],
+                life_start_ms: Some(10),
+            }],
+            ..Default::default()
+        };
+        if registered {
+            params.layers = vec![layer(vec![reg(0)])];
+        }
+        let file = jpx_file(&refs, &params).unwrap();
+        let what = format!("registered {registered}, multiple {multiple}");
+        assert_eq!(file.windows(4).any(|w| w == b"j2cx"), multiple, "{what}");
+        assert_eq!(jpx(&file).unwrap().codestreams.len(), 7, "{what}");
+        let scene = jpx_scene(&file).unwrap();
+        assert_eq!(scene.layers.len(), 7, "{what}");
+        let x = &scene.extensions[0];
+        assert_eq!((x.repeat, x.codestream_headers, x.layers), (3, 2, 2));
+        assert_eq!((x.frames, x.life_start_ms), (3, Some(10)));
+        assert_eq!(x.threads[0].layers, vec![1, 3, 5], "{what}");
+        let values: Vec<i32> = scene
+            .presentation(0)
+            .iter()
+            .map(|&f| scene.render_frame(f, &opts()).unwrap().planes[0].data[0])
+            .collect();
+        assert_eq!(values, vec![1, 10, 12, 14], "{what}");
+    }
+    // Refused: no composition, a thread without LIFE-START, replicas of other sizes, mixed
+    // registration, too many extension codestreams.
+    let base = JpxParams {
+        composition: Some(composition.clone()),
+        extensions: vec![JpxExtensionParams {
+            repeat: 3,
+            codestreams: 2,
+            groups: vec![JpxGroupParams {
+                layers: vec![layer(vec![])],
+                sets: vec![thread_set.clone()],
+            }],
+            life_start_ms: Some(0),
+        }],
+        ..Default::default()
+    };
+    assert!(jpx_file(&refs, &base).is_ok());
+    let refused = |p: &JpxParams, streams: &[&[u8]]| {
+        assert!(
+            matches!(jpx_file(streams, p), Err(Error::Request(_))),
+            "{p:?}"
+        );
+    };
+    refused(
+        &JpxParams {
+            composition: None,
+            ..base.clone()
+        },
+        &refs,
+    );
+    let mut p = base.clone();
+    p.extensions[0].life_start_ms = None;
+    refused(&p, &refs);
+    let mut odd = refs.clone();
+    let big = stream(8, 8, &[5; 64]);
+    odd[4] = &big;
+    refused(&base, &odd);
+    let mut p = base.clone();
+    p.extensions[0].groups[0].layers = vec![layer(vec![reg(1)])];
+    refused(&p, &refs);
+    let mut p = base;
+    p.extensions[0].repeat = 4;
+    refused(&p, &refs);
 }
