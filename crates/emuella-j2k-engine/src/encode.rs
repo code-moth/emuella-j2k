@@ -643,6 +643,11 @@ pub struct EncodeParams {
     /// Part 1's code-block style (bypass 0x01, reset 0x02, terminate each pass 0x04, causal
     /// 0x08, predictable termination 0x10, segmentation symbols 0x20).
     pub code_block_style: u8,
+    /// Part 2's block coder extension (T.801 (06/2021) Annex P, from Amendment 4), with
+    /// bypass in `code_block_style`: the raw passes start at the 2nd (1), 3rd (2) or 4th (3)
+    /// significant bit-plane instead of Part 1's 5th (0, the default). Written as Scod bit
+    /// 5 and SXcod, with Rsiz 0xC000 and a CAP marker (Ccap2 bit 15). Not with HT.
+    pub bypass_extension: u8,
     /// SOP before each packet, EPH after each packet header.
     pub sop: bool,
     pub eph: bool,
@@ -723,6 +728,7 @@ impl Default for EncodeParams {
             nlt: None,
             array_mct: None,
             code_block_style: 0,
+            bypass_extension: 0,
             sop: false,
             eph: false,
             tile_parts: TileParts::One,
@@ -1053,13 +1059,16 @@ fn floor_log2(n: u32) -> u32 {
 }
 
 /// The passes of each segment a code-block style terminates (B.10.7).
-pub(crate) fn segment_passes(style: u8, passes: u16) -> Vec<u16> {
+/// A code-block's passes in each codeword segment, by `style` (the style byte, with SXcod in
+/// bits 8 and 9: where bypass's raw passes start, Annex P of T.801).
+pub(crate) fn segment_passes(style: u16, passes: u16) -> Vec<u16> {
     if style & 0x04 != 0 {
         return vec![1; usize::from(passes)];
     }
     if style & 0x01 != 0 {
-        let mut out = vec![passes.min(10)];
-        let mut left = passes.saturating_sub(10);
+        let first = bypass_start(style);
+        let mut out = vec![passes.min(first)];
+        let mut left = passes.saturating_sub(first);
         let mut raw = true;
         while left > 0 {
             let take = left.min(if raw { 2 } else { 1 });
@@ -1070,6 +1079,13 @@ pub(crate) fn segment_passes(style: u8, passes: u16) -> Vec<u16> {
         return out;
     }
     vec![passes]
+}
+
+/// The first coding pass selective arithmetic bypass leaves raw: Part 1's 10, or with
+/// T.801 Annex P's SXcod (bits 8 and 9 of `style`) 1, 4 or 7, the 2nd, 3rd or 4th
+/// significant bit-plane's significance pass.
+pub(crate) fn bypass_start(style: u16) -> u16 {
+    [10, 1, 4, 7][usize::from((style >> 8) & 3)]
 }
 
 /// The passes for packet headers' Table B.4.
@@ -1457,13 +1473,14 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         levels: params.levels,
         cbw: params.code_block.0,
         cbh: params.code_block.1,
-        cb_style: if params.ht && params.mixed {
-            0xc0 | (params.code_block_style & 0x3f)
-        } else if params.ht {
-            0x40 | (params.code_block_style & 0x08)
-        } else {
-            params.code_block_style & 0x3f
-        },
+        cb_style: u16::from(params.bypass_extension) << 8
+            | u16::from(if params.ht && params.mixed {
+                0xc0 | (params.code_block_style & 0x3f)
+            } else if params.ht {
+                0x40 | (params.code_block_style & 0x08)
+            } else {
+                params.code_block_style & 0x3f
+            }),
         reversible: params.reversible,
         precincts: if precincts.is_empty() {
             vec![(15, 15); usize::from(params.levels) + 1]
@@ -1592,6 +1609,14 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
 
     if params.mixed && (!params.ht || params.code_block_style & 0x05 != 0) {
         return request("HTMIX needs HT, and Part 1 blocks that neither bypass nor end each pass");
+    }
+    if params.bypass_extension != 0
+        && (params.bypass_extension > 3 || params.ht || params.code_block_style & 0x05 != 0x01)
+    {
+        return request(
+            "the block coder extension needs 1 to 3, Part 1 blocks, and bypass without \
+             terminating each pass",
+        );
     }
     if !params.decomposition.is_empty()
         && (params.decomposition.len() != usize::from(params.levels)
@@ -2023,7 +2048,8 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     .map_err(|e| Error::Request(format!("a code-block: {e:?}")))?,
                 subband,
                 available_bitplanes: mb,
-                code_block_style: style.cb_style & 0x3f,
+                code_block_style: (style.cb_style & 0x3f) as u8,
+                bypass_extension: (style.cb_style >> 8) as u8,
             };
             let mut data = Vec::new();
             let mut lens = Vec::new();
@@ -2180,8 +2206,14 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     let assemble = |parts: &[TilePart], layers: usize| -> Vec<u8> {
         let mut out = vec![0xff, 0x4f];
         let mut siz = Vec::new();
+        // T.801 Table A.2: Part 2 capabilities extended by CAP set both top bits.
         let rsiz = params.cinema.map_or(0, Cinema::rsiz)
             | if params.ht { 0x4000_u16 } else { 0 }
+            | if params.bypass_extension != 0 {
+                0xc000
+            } else {
+                0
+            }
             | part2_capabilities(params);
         siz.extend_from_slice(&rsiz.to_be_bytes());
         for v in [x1, y1, params.x0, params.y0, tw, th, tx0, ty0] {
@@ -2207,6 +2239,11 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             let mixed = if params.mixed { 0xc000 } else { 0 };
             cap.extend_from_slice(&(mixed | 0x0020_u16 | magb as u16).to_be_bytes());
             marker(&mut out, 0xff50, &cap);
+        } else if params.bypass_extension != 0 {
+            // Pcap bit 30 (Part 2), Ccap2 bit 15: block coder extensions (Table A.49).
+            let mut cap = 0x4000_0000_u32.to_be_bytes().to_vec();
+            cap.extend_from_slice(&0x8000_u16.to_be_bytes());
+            marker(&mut out, 0xff50, &cap);
         }
         let transform = if params.kernel.is_some() {
             2
@@ -2216,7 +2253,12 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         let mut cod = vec![
             u8::from(!precincts.is_empty())
                 | if params.sop { 2 } else { 0 }
-                | if params.eph { 4 } else { 0 },
+                | if params.eph { 4 } else { 0 }
+                | if params.bypass_extension != 0 {
+                    0x20
+                } else {
+                    0
+                },
             order,
         ];
         cod.extend_from_slice(&(layers as u16).to_be_bytes());
@@ -2229,11 +2271,15 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             params.levels,
             params.code_block.0 - 2,
             params.code_block.1 - 2,
-            style.cb_style,
+            style.cb_style as u8,
             transform,
         ]);
         if !precincts.is_empty() {
             cod.extend(precincts.iter().map(|&(x, y)| (y << 4) | x));
+        }
+        // SXcod after SPcod (T.801 (06/2021) Figure A.1bis).
+        if params.bypass_extension != 0 {
+            cod.extend_from_slice(&u16::from(params.bypass_extension).to_be_bytes());
         }
         if let Some(k) = &params.kernel {
             marker(&mut out, 0xff79, &k.body());
@@ -2309,7 +2355,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     0x81,
                     params.code_block.0 - 2,
                     params.code_block.1 - 2,
-                    style.cb_style,
+                    style.cb_style as u8,
                     transform,
                 ]);
                 if !precincts.is_empty() {

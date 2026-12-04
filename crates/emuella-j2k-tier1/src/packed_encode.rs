@@ -330,7 +330,8 @@ pub(super) fn encode(
         });
     }
     let pass_count = 1 + 3 * u16::from(planes - 1);
-    let style = CodeBlockStyle::from_bits(spec.code_block_style);
+    let style = CodeBlockStyle::from_bits(spec.code_block_style)
+        .with_bypass_extension(spec.bypass_extension);
     let start = output.len();
     let mut segment_first_pass = 0;
     let mut encoder = ArithmeticEncoder::new(output);
@@ -562,6 +563,7 @@ mod tests {
                     subband: Subband::LowLow,
                     available_bitplanes: 1,
                     code_block_style: 0,
+                    bypass_extension: 0,
                 };
                 let source = alloc::vec![0; usize::from(width) * usize::from(height)];
                 let (context, _) = scratch.prepare(&source, usize::from(width), spec);
@@ -602,6 +604,7 @@ mod tests {
             subband: Subband::HighLow,
             available_bitplanes: 1,
             code_block_style: 0,
+            bypass_extension: 0,
         };
         let source = alloc::vec![1; 33 * 5];
         for raw in [false, true] {
@@ -679,6 +682,7 @@ mod tests {
                 subband: Subband::HighHigh,
                 available_bitplanes: 1,
                 code_block_style: 0,
+                bypass_extension: 0,
             };
             let (width, height) = (usize::from(width), usize::from(height));
             let source = (0..width * height)

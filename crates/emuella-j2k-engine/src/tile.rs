@@ -483,14 +483,17 @@ fn floor_log2(n: u32) -> u32 {
     31 - n.max(1).leading_zeros()
 }
 
-/// A new segment's most passes (B.10.7.1), from the style and the segment before it.
-fn max_passes(cb_style: u8, previous: Option<&Seg>) -> u16 {
+/// A new segment's most passes (B.10.7.1), from the style and the segment before it. With
+/// bypass the first segment runs to the first raw pass (Part 1's 10, or where T.801 Annex
+/// P's SXcod in bits 8 and 9 moves it), then raw pairs and cleanups alternate.
+fn max_passes(cb_style: u16, previous: Option<&Seg>) -> u16 {
     if cb_style & 0x04 != 0 {
         1
     } else if cb_style & 0x01 != 0 {
+        let first = crate::encode::bypass_start(cb_style);
         match previous {
-            None => 10,
-            Some(p) if p.max_passes == 1 || p.max_passes == 10 => 2,
+            None => first,
+            Some(p) if p.max_passes == 1 || p.max_passes == first => 2,
             Some(_) => 1,
         }
     } else {
@@ -524,7 +527,7 @@ pub(crate) struct Streams<'a> {
 pub(crate) fn read_packet(
     comp: &mut TileComp,
     id: PacketId,
-    cb_style: u8,
+    cb_style: u16,
     sop: bool,
     eph: bool,
     s: &mut Streams<'_>,
@@ -676,7 +679,7 @@ pub(crate) fn read_packet(
 fn part1_lengths(
     block: &mut Block,
     n: u32,
-    cb_style: u8,
+    cb_style: u16,
     bits: &mut Bits<'_>,
     mut first: Option<(u32, u32)>,
 ) -> Result<Contribution> {
@@ -723,7 +726,7 @@ fn part1_lengths(
 fn mixed_lengths(
     block: &mut Block,
     n: u32,
-    cb_style: u8,
+    cb_style: u16,
     bits: &mut Bits<'_>,
 ) -> Result<Contribution> {
     let start = block.signalled;

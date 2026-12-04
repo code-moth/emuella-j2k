@@ -1370,8 +1370,32 @@ fn part2_features_it_does_not_read_are_refused() {
         &with_segment(&cs, 0xff5e, &[0, 2, 2, 0, 0, 0, 0]),
         "ellipse",
     );
-    // An NLT in a tile-part header.
+    // Rsiz's arbitrary shaped ROI and precinct-dependent quantization (T.801 (06/2021)
+    // Table A.2), named; the same bits without Part 2's mean nothing of the kind.
+    for (rsiz, name) in [
+        (0x8400_u16, "arbitrary shaped"),
+        (0x8800, "precinct-dependent"),
+    ] {
+        let mut b = cs.clone();
+        b[6..8].copy_from_slice(&rsiz.to_be_bytes());
+        unsupported(&b, name);
+        b[6..8].copy_from_slice(&(rsiz & 0x0fff).to_be_bytes());
+        assert!(decode_cs(&b).is_ok(), "Rsiz {:#06x}", rsiz & 0x0fff);
+    }
+    // An RLT in a tile-part header (A.3.14) is skipped, as PLT is: the same samples.
     let sot = cs.windows(2).position(|w| w == [0xff, 0x90]).unwrap();
+    {
+        let mut b = cs[..sot + 12].to_vec();
+        // Srlt 2^31 (16-bit lengths), one length.
+        b.extend_from_slice(&[0xff, 0x94, 0, 8, 0x80, 0, 0, 0, 0, 1]);
+        b.extend_from_slice(&cs[sot + 12..]);
+        let psot = u32::from_be_bytes(b[sot + 6..sot + 10].try_into().unwrap());
+        if psot != 0 {
+            b[sot + 6..sot + 10].copy_from_slice(&(psot + 10).to_be_bytes());
+        }
+        assert_eq!(decode_cs(&b).unwrap(), decode_cs(&cs).unwrap());
+    }
+    // An NLT in a tile-part header.
     let mut b = cs[..sot + 12].to_vec();
     b.extend_from_slice(&[0xff, 0x76, 0, 6, 0, 0, 7, 3]);
     b.extend_from_slice(&cs[sot + 12..]);
@@ -1380,6 +1404,100 @@ fn part2_features_it_does_not_read_are_refused() {
         b[sot + 6..sot + 10].copy_from_slice(&(psot + 8).to_be_bytes());
     }
     unsupported(&b, "tile-part header");
+}
+
+/// Part 2's block coder extension (T.801 (06/2021) Annex P): bypass's raw passes from the
+/// 2nd, 3rd or 4th significant bit-plane. Lossless exactly, in layers each better than the
+/// one before, written with Scod bit 5 and SXcod, Rsiz 0xC000 and a CAP with Ccap2 bit 15;
+/// refused without bypass, with HT, or past 3.
+#[test]
+fn the_block_coder_extension_round_trips() {
+    use emuella_j2k_engine::EncodeParams;
+    let base = EncodeParams {
+        width: 97,
+        height: 83,
+        code_block: (4, 4),
+        code_block_style: 0x01,
+        layers: vec![0.5, 2.0, f64::INFINITY],
+        ..Default::default()
+    };
+    let mut sizes = Vec::new();
+    for sx in 0..=3_u8 {
+        let params = EncodeParams {
+            bypass_extension: sx,
+            ..base.clone()
+        };
+        let (cs, max, _) = round_trip(3, 10, false, &params);
+        assert_eq!(max, 0, "SXcod {sx}");
+        sizes.push(cs.len());
+        let rsiz = u16::from_be_bytes([cs[6], cs[7]]);
+        let segs = main_segments(&cs);
+        let cap = segs.iter().find(|s| s.1 == 0xff50);
+        let (_, _, cod) = segs.iter().find(|s| s.1 == 0xff52).unwrap();
+        if sx == 0 {
+            assert_eq!((rsiz, cap.is_some(), cod[0] & 0x20), (0, false, 0));
+        } else {
+            assert_eq!(rsiz, 0xc000);
+            assert_eq!(cap.unwrap().2, [0x40, 0, 0, 0, 0x80, 0]);
+            assert_eq!(cod[0] & 0x20, 0x20);
+            assert_eq!(&cod[cod.len() - 2..], &[0, sx]);
+        }
+        // Each layer decodes, each better than the last.
+        let full = decode_cs(&cs).unwrap();
+        let mut last = 0.0;
+        for layers in 1..=2 {
+            let part = decode_file(
+                &cs,
+                &DecodeParams {
+                    layers: Some(layers),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let mut sum = 0.0;
+            for (a, b) in part.iter().zip(&full) {
+                for (x, y) in a.data.iter().zip(&b.data) {
+                    sum += f64::from(x - y).powi(2);
+                }
+            }
+            let psnr = 10.0 * (1023.0_f64.powi(2) * (3 * 97 * 83) as f64 / sum).log10();
+            assert!(psnr > last, "SXcod {sx}, layer {layers}: {psnr:.2} dB");
+            last = psnr;
+        }
+    }
+    // Fewer coded passes are arithmetic coded the earlier bypass starts: the files differ.
+    assert!(sizes.windows(2).all(|w| w[0] != w[1]), "{sizes:?}");
+    for bad in [
+        EncodeParams {
+            bypass_extension: 1,
+            code_block_style: 0,
+            ..base.clone()
+        },
+        EncodeParams {
+            bypass_extension: 1,
+            code_block_style: 0x05,
+            ..base.clone()
+        },
+        EncodeParams {
+            bypass_extension: 4,
+            ..base.clone()
+        },
+        EncodeParams {
+            bypass_extension: 1,
+            ht: true,
+            ..base.clone()
+        },
+    ] {
+        let p = pattern(97, 83, 0, 8);
+        let input = [emuella_j2k_engine::EncodeComponent {
+            samples: &p,
+            precision: 8,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        }];
+        assert!(emuella_j2k_engine::encode(&input, &bad).is_err());
+    }
 }
 
 /// The encoder's threads change nothing it writes: transforms, blocks and layers alike.

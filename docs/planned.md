@@ -55,14 +55,6 @@ can be implemented from it.
 - **ROI shapes (rectangles and ellipses, Annex L).**
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
   4, with an extra SPcod/SPcoc field; Annex I), refused today when set.
-- **Block coder extensions (Scod bit 5 and SXcod; Annex P, from Amendment 4).** Raw
-  significance and refinement passes starting from the 2nd, 3rd or 4th significant
-  bit-plane instead of the 5th. A small change to Tier-1's bypass start, for decoding and
-  encoding.
-- **RLT (precinct lengths in tile-part headers, new in 2021).** Refused today as an unknown
-  marker; skipping it by its length, as PLT is skipped, would let such files decode.
-- **Rsiz 0x0400 (arbitrary shaped ROI) and 0x0800 (precinct-dependent quantization)** are
-  ignored today; they should be refused by name until implemented.
 
 ## JPX file format (Annex M)
 

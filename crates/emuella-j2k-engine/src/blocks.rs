@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 pub(crate) struct BlockInput<'a> {
     pub block: &'a Block,
     pub band: &'a Band,
-    pub cb_style: u8,
+    pub cb_style: u16,
     pub ht: bool,
     pub roi: u8,
 }

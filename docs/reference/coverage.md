@@ -57,6 +57,8 @@ engine; "Encode" means `engine::encode`. Clause references are to the ITU-T edit
 | Arbitrarily shaped ROI (L) | refused | — |
 | JPX file format (M) | ✓ codestreams, fragments, layers, `creg`, `opct`, composition, animation, reader requirements | ✓ |
 | Precinct-dependent quantization (QPD/QPC) | refused | — |
+| Block coder extensions, SXcod (P) | ✓ | ✓ (Rust API) |
+| Precinct lengths in tile-part headers, RLT (A.3.14) | skipped, as PLT | — |
 
 ## ITU-T T.802 | ISO/IEC 15444-3 — Motion JPEG 2000
 

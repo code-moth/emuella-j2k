@@ -72,7 +72,7 @@ pub struct TileLayout {
     /// Every packet in the tile's order.
     pub order: Vec<PacketKey>,
     comps: Vec<TileComp>,
-    cb_styles: Vec<u8>,
+    cb_styles: Vec<u16>,
 }
 
 /// One packet's bytes: SOP left out, a packed header (PPM or PPT) put back in front of its body.

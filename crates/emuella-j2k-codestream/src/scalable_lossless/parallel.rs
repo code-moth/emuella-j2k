@@ -224,6 +224,7 @@ fn encode_block<const BYPASS: bool>(
         subband: spec.kind.tier1_subband(),
         available_bitplanes,
         code_block_style: u8::from(BYPASS),
+        bypass_extension: 0,
     };
     let encoded = if BYPASS {
         tier1::encode_baseline_code_block_segments_with_strided_scratch(

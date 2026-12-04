@@ -53,6 +53,7 @@ fn cases(pattern: usize) -> Vec<Replay> {
                     subband,
                     available_bitplanes: bits,
                     code_block_style: CodeBlockStyle::NONE.bits(),
+                    bypass_extension: 0,
                 };
                 let mut bytes = Vec::new();
                 let encoded = encode_baseline_code_block_with_scratch(

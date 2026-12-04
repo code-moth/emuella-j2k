@@ -128,21 +128,26 @@ unless Annex O's examples settle them.
       - MCT/MCC in tile-part headers and series of segments (Zmct/Ymct, Zmcc/Ymcc) are
         specified in A.3.7/A.3.8; a tile MCT overrides the main one when Imct's low ten bits
         match (Cor. 4).
-- [ ] New in the consolidated text, not handled yet:
+- [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though
         Lsot stays 10 there: a misprint one way or the other), and the top two bits `11`
-        for "Part 2 capabilities extended by CAP". The decoder ignores 0x0400 and 0x0800
-        today; it should refuse them by name.
+        for "Part 2 capabilities extended by CAP". **Done:** 0x0400 and 0x0800 are refused by
+        name (they were ignored).
       - Scod bit 5 (Table A.5): block coder extensions, a 16-bit SXcod after SPcod (Figure
         A.1bis, Table A.11bis, Annex P, from Amd. 4; Ccap2 bit 15). SXcod 1, 2, 3 start the
         raw SP/MR passes at the 2nd, 3rd or 4th significant bit-plane instead of the 5th,
-        terminating the CP before. Refused today as a reserved bit; small to add.
+        terminating the CP before. **Done, decoded and encoded:** raw from coding pass 1, 4
+        or 7 (Part 1's 10); the first codeword segment ends there, then raw pairs and
+        cleanups alternate as in Part 1. SXcod applies to every component under its COD,
+        COC's included ("the applicable COD", P.2). The encoder writes Rsiz 0xC000 and a CAP
+        with Pcap bit 30 and Ccap2 0x8000. Readings to confirm, ideally against Kakadu: that
+        SXcod sits after the precinct sizes (Figure A.1bis puts it after SPcod) and that a
+        COC inherits its COD's SXcod. No independent codestream was available.
       - SSO: Tables A.7 and A.11 make the SSO field 16 bits; A.2.3's prose still says 8.
         Refused either way today.
       - RLT (0xFF94, A.3.14): precinct lengths in tile-part headers, informational like PLT.
-        Tile-part headers only. Refused today as an unknown marker; it could be skipped by
-        its length, as PLT is.
+        **Done:** skipped in tile-part headers, as PLT is.
 
 ## T.801 Annex M (JPX) — engine `jpx.rs`, `compose.rs`
 

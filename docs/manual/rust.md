@@ -161,7 +161,7 @@ let jp2 = engine::encode(&comps, &params)?;
 | Tiles | `tile_size` [one tile], `tile_origin` [(0, 0)], `tile_parts` [`TileParts::One`; `ByResolution`, `ByComponent`] |
 | Wavelet | `reversible` [true], `step` [1/256 of the range], `levels` [5], `decomposition` [none: Part 2 DFS, one entry per level], `kernel` [none: Part 2 ATK, `Kernel::reversible_53()`, `irreversible_53()`, `irreversible_97()`] |
 | Components | `mct` [true], `array_mct` [none: Part 2 matrix and offsets], `nlt` [none: `NonLinearity::BinaryComplement`] |
-| Blocks | `code_block` [(6, 6) exponents: 64×64], `code_block_style` [0], `ht` [false], `mixed` [false], `guard_bits` [2] |
+| Blocks | `code_block` [(6, 6) exponents: 64×64], `code_block_style` [0], `bypass_extension` [0: Part 2 Annex P, with bypass, 1–3 start raw passes at the 2nd–4th bit-plane], `ht` [false], `mixed` [false], `guard_bits` [2] |
 | Packets | `precincts` [none: maximal], `progression` [`Lrcp`], `progression_changes` [none], `sop`, `eph`, `tlm` [false], `plt` [false], `packed_headers` [`Inline`; `Main` for PPM, `TileParts` for PPT] |
 | Rate | `layers` [one layer, every pass; bits per pixel, rising, `f64::INFINITY` for every pass], `layer_psnr` [none; dB, rising] |
 | ROI | `roi` [none: `Roi { x0, y0, x1, y1, components }`, max-shift] |

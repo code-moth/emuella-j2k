@@ -12,6 +12,8 @@ const COC: u16 = 0xff53;
 const TLM: u16 = 0xff55;
 const PLM: u16 = 0xff57;
 const PLT: u16 = 0xff58;
+/// Part 2's precinct lengths in a tile-part header (T.801 (06/2021) A.3.14), informational.
+const RLT: u16 = 0xff94;
 const QCD: u16 = 0xff5c;
 const QCC: u16 = 0xff5d;
 const RGN: u16 = 0xff5e;
@@ -146,6 +148,10 @@ pub(crate) struct Global {
     /// Part 2's multiple component transform, array-based or wavelet-based (SGcod 2, 4 or 6,
     /// T.801 Table A.8), by the main header's MCO.
     pub part2_mct: bool,
+    /// Part 2's block coder extension (Scod bit 5 and SXcod's low two bits, T.801 (06/2021)
+    /// Table A.11bis, Annex P): where selective arithmetic bypass starts, 0 for Part 1's.
+    /// It applies to every component's style under this COD, COC's included.
+    pub sxcod: u8,
 }
 
 /// A wavelet kernel of Part 2's wavelet-based component transform (T.801 Table A.39).
@@ -196,7 +202,9 @@ pub(crate) struct Style {
     /// Code-block width and height exponents.
     pub cbw: u8,
     pub cbh: u8,
-    pub cb_style: u8,
+    /// The code-block style byte (SPcod's, Table A.19), and in bits 8 and 9 the SXcod of
+    /// the COD in force ([`Global::sxcod`]).
+    pub cb_style: u16,
     pub reversible: bool,
     /// Precinct width and height exponents, resolution 0 first.
     pub precincts: Vec<(u8, u8)>,
@@ -342,8 +350,18 @@ fn parse_siz(seg: &[u8]) -> Result<Header> {
     // Part 2's single sample overlap (T.801 Table A.2 bit 4, Annex I.3) adds a byte to
     // SPcod and SPcoc and has no marker segment of its own, so only Rsiz tells it apart.
     let rsiz = be16(seg, 0)?;
-    if rsiz & 0x8010 == 0x8010 {
-        return unsupported("Part 2's single sample overlap (SSO), which Rsiz states");
+    if rsiz & 0x8000 != 0 {
+        // T.801 Table A.2: capabilities that change the syntax or that no decode can do
+        // without, named rather than ignored.
+        for (bit, name) in [
+            (0x0010, "single sample overlap (SSO)"),
+            (0x0400, "arbitrary shaped region of interest"),
+            (0x0800, "precinct-dependent quantization"),
+        ] {
+            if rsiz & bit != 0 {
+                return unsupported(format!("Part 2's {name}, which Rsiz states"));
+            }
+        }
     }
     let x1 = be32(seg, 2)?;
     let y1 = be32(seg, 6)?;
@@ -491,7 +509,7 @@ fn parse_style(seg: &[u8], at: usize, scod: u8, tables: &Tables) -> Result<Style
         levels,
         cbw: cbw + 2,
         cbh: cbh + 2,
-        cb_style,
+        cb_style: u16::from(cb_style),
         reversible: kernel.as_ref().map_or(transform == 1, |k| k.reversible),
         precincts,
         decomposition,
@@ -703,10 +721,10 @@ fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<
 
 fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
     let scod = byte(seg, 0)?;
-    if scod & 0xf8 != 0 {
+    if scod & 0xd8 != 0 {
         // Part 1 reserves these bits; Part 2 makes bits 3 and 4 the code-block anchor
-        // points (T.801 Table A.5, Annex I.2), which the engine does not read, and reserves
-        // the rest.
+        // points (T.801 Table A.5, Annex I.2), which the engine does not read, bit 5 the
+        // block coder extension (read below), and reserves the rest.
         return unsupported(format!(
             "coding style Scod {scod:#04x} (Part 2's code-block anchor points, or a reserved \
              bit)"
@@ -724,6 +742,25 @@ fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
     if !matches!(mct, 0 | 1 | 2 | 4 | 6) {
         return corrupt(format!("multiple component transform {mct}"));
     }
+    let mut style = parse_style(seg, 5, scod, tables)?;
+    // T.801 (06/2021) Figure A.1bis: with Scod bit 5, a 16-bit SXcod follows SPcod (its
+    // five bytes and, with precincts, one a resolution).
+    let sxcod = if scod & 0x20 != 0 {
+        let at = 10
+            + if scod & 1 != 0 {
+                usize::from(style.levels) + 1
+            } else {
+                0
+            };
+        let sx = be16(seg, at)?;
+        if sx & !3 != 0 {
+            return unsupported(format!("block coder extension SXcod {sx:#06x}"));
+        }
+        sx as u8
+    } else {
+        0
+    };
+    style.cb_style |= u16::from(sxcod) << 8;
     Ok((
         Global {
             sop: scod & 2 != 0,
@@ -732,8 +769,9 @@ fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
             layers,
             mct: mct == 1,
             part2_mct: mct & 6 != 0,
+            sxcod,
         },
-        parse_style(seg, 5, scod, tables)?,
+        style,
     ))
 }
 
@@ -1389,7 +1427,8 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                     .get_or_insert_with(Vec::new)
                     .extend(parse_poc(seg, count)?),
                 PPT => ppt.push((byte(seg, 0)?, seg[1..].to_vec())),
-                PLT | COM => {}
+                // RLT, like PLT, only locates packets; the engine walks the headers instead.
+                PLT | RLT | COM => {}
                 NLT => return unsupported("Part 2's NLT in a tile-part header"),
                 _ => return refuse_marker(marker, "a tile-part header"),
             }
@@ -1424,13 +1463,16 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     if global.mct && count < 3 {
         return corrupt("COD asks for a colour transform with fewer than three components");
     }
+    // The COD in force (the tile's, else the main header's) gives every style its SXcod.
     let styles = (0..count)
         .map(|c| {
-            tile_coc[c]
+            let mut s = tile_coc[c]
                 .clone()
                 .or_else(|| tile_cod.clone())
                 .or_else(|| main.coc[c].clone())
-                .unwrap_or_else(|| main.style.clone())
+                .unwrap_or_else(|| main.style.clone());
+            s.cb_style = (s.cb_style & 0xff) | u16::from(global.sxcod) << 8;
+            s
         })
         .collect();
     let quants = (0..count)

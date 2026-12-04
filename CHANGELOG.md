@@ -8,6 +8,14 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's block coder extensions (T.801 (06/2021) Annex P, from Amendment 4), decoded and
+  encoded: with bypass, SXcod 1 to 3 starts the raw passes at the 2nd, 3rd or 4th
+  significant bit-plane instead of the 5th. `EncodeParams::bypass_extension` in the Rust
+  API writes Scod bit 5 and SXcod, Rsiz 0xC000 and a CAP marker (Ccap2 bit 15). The Tier-1
+  crate's `CodeBlockStyle::with_bypass_extension` and `CodeBlockEncodeSpec::bypass_extension`
+  carry it.
+- RLT marker segments (precinct lengths in tile-part headers, new in T.801 (06/2021)) are
+  skipped as PLT is; such codestreams were refused.
 - Part 2's dependency (irreversible and reversible) and wavelet-based (5-3, 9-7, ATK)
   multiple component transforms (T.801 J.3.1.2, J.3.2), decoded, with stages that read the
   stage before and null components; COD's SGcod values 4 and 6 (Table A.8).
@@ -46,6 +54,9 @@ brackets are pull requests in the original development repository, which is not 
   from about 205 (the blocks about 83 ms, from 120); samples are unchanged.
 
 ### Fixed
+- Decoder: Rsiz stating Part 2's arbitrary shaped region of interest (0x0400) or
+  precinct-dependent quantization (0x0800, which changes SOT's syntax) is refused by name;
+  both were ignored.
 - JPX files follow T.801 (06/2021), with its Cor. 3 and Cor. 4: an instruction set's
   LIFE, PERSIST and NEXT-USE flag is ITYP 0x0008 (Table M.38), not 0x0004, in the reader and
   the writer; a set typed with the reserved 0x0004 is now refused. Animated JPX files
