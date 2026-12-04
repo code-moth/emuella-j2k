@@ -134,7 +134,11 @@ fn partial_blocks_take_the_approximate_reconstruction() {
     let cs = codestream(0, vec![0.3, f64::INFINITY]);
     let tcq = restyled(&cs, 10);
     let part1 = decoded(&cs, Some(1));
-    assert_ne!(part1, decoded(&cs, None), "the first layer leaves bit-planes out");
+    assert_ne!(
+        part1,
+        decoded(&cs, None),
+        "the first layer leaves bit-planes out"
+    );
     let got = decoded(&tcq, Some(1));
     // Part 1's reconstruction less 128, in half steps of 8: odd where the lowest bit was
     // decoded (then cleared for TCQ), even where it was not (then the same).
