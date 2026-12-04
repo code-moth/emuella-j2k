@@ -1283,18 +1283,21 @@ fn part2_features_it_does_not_read_are_refused() {
     let corrupt = |bytes: &[u8], what: &str| {
         assert!(matches!(decode_cs(bytes), Err(Error::Corrupt(_))), "{what}")
     };
-    // NLT: the gamma and table styles, a depth other than the component's, reserved values,
-    // another length, and two for one component.
+    // NLT: the gamma and table styles; a depth or sign other than the component's (K.2.3),
+    // reserved values, another length, and two for one component, all corrupt.
     unsupported(&with_segment(&cs, 0xff76, &[0, 0, 7, 1, 0, 0]), "gamma");
     unsupported(
         &with_segment(&cs, 0xff76, &[0, 0, 7, 2, 0, 0]),
         "lookup-table",
     );
-    unsupported(
+    corrupt(
         &with_segment(&cs, 0xff76, &[0xff, 0xff, 0x87, 3]),
-        "bit depth",
+        "a sign other than the component's",
     );
-    unsupported(&with_segment(&cs, 0xff76, &[0, 0, 8, 0]), "bit depth");
+    corrupt(
+        &with_segment(&cs, 0xff76, &[0, 0, 8, 0]),
+        "a depth other than the component's",
+    );
     corrupt(
         &with_segment(&cs, 0xff76, &[0x40, 0, 7, 3]),
         "a reserved Cnlt",

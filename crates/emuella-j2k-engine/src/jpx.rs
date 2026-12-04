@@ -241,8 +241,8 @@ pub struct JpxLayerParams {
     pub codestreams: Vec<Registration>,
     /// The registration grid's size (XS, YS), with `codestreams`.
     pub grid: (u16, u16),
-    /// An opacity box (`opct`, Annex M). Chroma key values are written in as many bytes as
-    /// their channels' bits need.
+    /// An opacity box (`opct`, Annex M). A chroma key has one value for each of the layer's
+    /// channels, written in as many bytes as its channel's bits need.
     pub opacity: Option<Opacity>,
     /// A channel definition box (`cdef`): (channel, type, association); not with `opacity`.
     pub channel_definitions: Vec<(u16, u16, u16)>,
@@ -607,7 +607,8 @@ fn layer_header(
         Some(Opacity::Last) => out.extend(boxed(b"opct", &[0])),
         Some(Opacity::LastPremultiplied) => out.extend(boxed(b"opct", &[1])),
         Some(Opacity::ChromaKey(keys)) => {
-            if keys.is_empty() || keys.len() > channels.len().min(255) {
+            // M.11.7.6: NCH shall equal the number of channels in the layer.
+            if keys.len() != channels.len() || keys.len() > 255 {
                 return request(format!(
                     "a chroma key of {} values for {} channels",
                     keys.len(),

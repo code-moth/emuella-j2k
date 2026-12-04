@@ -39,7 +39,8 @@ unless Annex O's examples settle them.
 - [x] ✓ NLT type 3 (binary complement) formula `min(-2^(b-1) - z - 1, -1)` for z < 0, identity
       otherwise (K.2.3 of Amd. 3 and of 2021; Tnlt 3 in Table A.44, Lnlt = 6 as for Tnlt 0).
       K.2.3 also requires BDnlt to equal the input's depth and sign (BDcbd, or Ssiz without
-      a component transform): not checked by the decoder yet.
+      a component transform). **Checked:** the decoder compares it with CBD's depth, else
+      SIZ's, and now refuses a mismatch as corrupt (it said unsupported).
 - [ ] NLT gamma (Tnlt 1) and LUT (Tnlt 2), for implementing them: Cor. 4 corrects K-4 to
       Aₛ = (f_y / f_z^E)·A and brackets K-2/K-5's fractions (2021 has both). As printed in
       2021, K-3 gives f = 2^b − 1 for signed and unsigned components alike, and Table A.46's
@@ -51,7 +52,7 @@ unless Annex O's examples settle them.
 - [x] ✓ QPD/QPC marker codes 0xFF5A/0xFF5B (Table A.19, A.3.11, A.3.12).
 - [x] ✗ COD/COC Scod bits as SSO / code-block anchor flags (Table A.5): only Scod bits 3 and 4
       are defined, as the anchor offsets zx and zy (Annex I.2); bits 5 to 7 stay reserved.
-      Single sample overlap is not a Scod bit: Rsiz bit 4 (0x0010) adds an 8-bit field to
+      Single sample overlap is not a Scod bit: Rsiz bit 4 (0x0010) adds a 16-bit field to
       SPcod/SPcoc after the transform (Tables A.7, A.11). **Fixed:** the decoder now refuses
       a Part 2 Rsiz with the SSO bit set, which it would otherwise have misread, and still
       refuses Scod bits 3 to 7 and Scoc bits 1 to 7.
@@ -145,7 +146,7 @@ unless Annex O's examples settle them.
         SXcod sits after the precinct sizes (Figure A.1bis puts it after SPcod) and that a
         COC inherits its COD's SXcod. No independent codestream was available.
       - SSO: Tables A.7 and A.11 make the SSO field 16 bits; A.2.3's prose still says 8.
-        Refused either way today.
+        Refused either way today; the decoder's comment and the entry above now say 16.
       - RLT (0xFF94, A.3.14): precinct lengths in tile-part headers, informational like PLT.
         **Done:** skipped in tile-part headers, as PLT is.
 
@@ -154,8 +155,9 @@ unless Annex O's examples settle them.
 Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and Amd. 3.
 
 - [x] ✓ `opct` box (M.11.7.6, Table M.34): Otyp 0/1/2; NCH and CVᵢ only for Otyp 2; each CVᵢ
-      in whole bytes, sign-extended. NCH shall equal the layer's channel count; the writer
-      accepts fewer keys than channels (should refuse).
+      in whole bytes, sign-extended. NCH shall equal the layer's channel count. **Fixed:** the
+      writer refuses a chroma key with fewer values than channels (it accepted them); the
+      reader still accepts fewer.
 - [x] ✓ `creg` box (M.11.7.7, Table M.35): XS, YS 16 bits; CDN 16; XR, YR, XO, YO 8 each;
       XO < XS and YO < YS. ✓ Layer size: the intersection of the scaled, offset
       codestreams "grown out" to whole registration grid points.

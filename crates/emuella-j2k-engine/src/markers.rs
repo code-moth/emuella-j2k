@@ -347,8 +347,9 @@ fn component_index(seg: &[u8], at: usize, count: usize) -> Result<(usize, usize)
 }
 
 fn parse_siz(seg: &[u8]) -> Result<Header> {
-    // Part 2's single sample overlap (T.801 Table A.2 bit 4, Annex I.3) adds a byte to
-    // SPcod and SPcoc and has no marker segment of its own, so only Rsiz tells it apart.
+    // Part 2's single sample overlap (T.801 Table A.2 bit 4, Annex I.3) adds a 16-bit field
+    // to SPcod and SPcoc (Tables A.7 and A.11; A.2.3's prose says 8 bits) and has no marker
+    // segment of its own, so only Rsiz tells it apart.
     let rsiz = be16(seg, 0)?;
     if rsiz & 0x8000 != 0 {
         // T.801 Table A.2: capabilities that change the syntax or that no decode can do
@@ -686,7 +687,8 @@ fn parse_nlt(seg: &[u8]) -> Result<(u16, u8, Nlt)> {
 
 /// Each component's non-linear point transform: its own NLT, else the one for every
 /// component (Cnlt 65535), else none. Each must state the component's bit depth and sign
-/// (CBD's, where there is one, else SIZ's), which the two styles read keep.
+/// (CBD's, where there is one, else SIZ's), which the two styles read keep. K.2.3 requires
+/// it, so a file that states another is corrupt.
 fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<Nlt>> {
     let mut out = vec![None; components.len()];
     let mut all = None;
@@ -712,7 +714,7 @@ fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<
                 return Ok(Nlt::None);
             };
             if u32::from(bd & 0x7f) + 1 != comp.precision || (bd & 0x80 != 0) != comp.signed {
-                return unsupported("an NLT whose bit depth or sign differs from its component's");
+                return corrupt("an NLT whose bit depth or sign differs from its component's");
             }
             Ok(kind)
         })

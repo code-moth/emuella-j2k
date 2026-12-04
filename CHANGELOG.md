@@ -54,6 +54,11 @@ brackets are pull requests in the original development repository, which is not 
   from about 205 (the blocks about 83 ms, from 120); samples are unchanged.
 
 ### Fixed
+- JPX writer: a chroma key (`Opacity::ChromaKey`) must have one value for each of the
+  layer's channels (T.801 M.11.7.6); fewer were written, as an `opct` box the standard
+  forbids.
+- Decoder: an NLT marker segment whose bit depth or sign differs from its input's (CBD's,
+  else SIZ's) is refused as corrupt, as K.2.3 requires; it was refused as unsupported.
 - Decoder: Rsiz stating Part 2's arbitrary shaped region of interest (0x0400) or
   precinct-dependent quantization (0x0800, which changes SOT's syntax) is refused by name;
   both were ignored.

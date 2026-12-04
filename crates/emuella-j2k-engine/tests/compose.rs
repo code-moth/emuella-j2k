@@ -731,6 +731,18 @@ fn hostile_compositions_fail_cleanly() {
         ..Default::default()
     };
     assert!(jpx_file(&[&s], &key).is_err());
+    // A chroma key needs one value for each of the layer's channels (M.11.7.6), no fewer.
+    let one = plane(4, 4, |_, _| 1);
+    let rgb = stream(4, 4, &[one.clone(), one.clone(), one]);
+    let keys = |k: Vec<i64>| JpxParams {
+        layers: vec![JpxLayerParams {
+            opacity: Some(Opacity::ChromaKey(k)),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(jpx_file(&[&rgb], &keys(vec![1, 2])).is_err());
+    assert!(jpx_file(&[&rgb], &keys(vec![1, 2, 3])).is_ok());
     // Truncated and odd boxes read as errors, never panics.
     let file = write(Composition {
         width: 4,
