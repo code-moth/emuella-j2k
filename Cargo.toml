@@ -24,7 +24,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
-# Compatibility floor; development and verification use the root 1.99.0 pin.
+# Compatibility floor; development and verification use the root 1.97.1 pin.
 rust-version = "1.97.1"
 license = "Apache-2.0"
 readme = "README.md"

@@ -3,7 +3,7 @@ name = "emuella-j2k-codestream-fuzz"
 version = "0.0.0"
 description = "Coverage-guided fuzz targets for Emuella codestream and container parsers."
 edition = "2024"
-# Compatibility floor; development and verification use the root 1.99.0 pin.
+# Compatibility floor; development and verification use the root 1.97.1 pin.
 rust-version = "1.97.1"
 license = "Apache-2.0"
 repository = "https://github.com/emuella/emuella-j2k"
