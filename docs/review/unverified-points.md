@@ -20,7 +20,12 @@ Mark each item ✓ (confirmed), ✗ (wrong: open an issue) or ? (not found in th
 ## ITU-T T.801 | ISO/IEC 15444-2 (Part 2) — engine `markers.rs`, `encode.rs`, `tile.rs`
 
 Checked on 4 December 2026 against ITU-T T.801 (08/2002), identical to ISO/IEC 15444-2:2003.
-That edition predates the later corrigenda and amendments, which this review has not seen.
+Checked again the same day against the second edition, ITU-T T.801 (06/2021) | ISO/IEC
+15444-2:2021, which consolidates Cor. 3 (2005), Amd. 2 (2005), Cor. 4 (2006), Amd. 4 (2012)
+and Amd. 3 (2013); those five were read too. Where this list says "2021", the text is the
+second edition's. Figures F.11, F.13, F.14 and Table F.2, and Annex J's equations, are
+unchanged from 2002 in every point below, so readings of them that were open stay open
+unless Annex O's examples settle them.
 
 - [x] ✗ **Rsiz capability bits** (Table A.2): arbitrary decomposition (DFS, ADS) is 0x0020,
       arbitrary kernels (ATK) 0x0040, whole-sample symmetric kernels 0x0080, multiple
@@ -31,9 +36,15 @@ That edition predates the later corrigenda and amendments, which this review has
       committee draft had them right.
 - [x] ✓ NLT marker segment layout (Lnlt, Cnlt, BDnlt, Tnlt; Table A.41), Cnlt = 65535 meaning
       "all components" (Table A.42), BDnlt's depth and sign (Table A.43).
-- [ ] ? NLT type 3 (binary complement) formula `min(-2^(b-1) - z - 1, -1)` (from the Amd 3:2015
-      sample pages). **Affects samples.** Not in the 2002 text, which defines Tnlt 0 to 2
-      only (Table A.44); it needs Amendment 3 or a later edition.
+- [x] ✓ NLT type 3 (binary complement) formula `min(-2^(b-1) - z - 1, -1)` for z < 0, identity
+      otherwise (K.2.3 of Amd. 3 and of 2021; Tnlt 3 in Table A.44, Lnlt = 6 as for Tnlt 0).
+      K.2.3 also requires BDnlt to equal the input's depth and sign (BDcbd, or Ssiz without
+      a component transform): not checked by the decoder yet.
+- [ ] NLT gamma (Tnlt 1) and LUT (Tnlt 2), for implementing them: Cor. 4 corrects K-4 to
+      Aₛ = (f_y / f_z^E)·A and brackets K-2/K-5's fractions (2021 has both). As printed in
+      2021, K-3 gives f = 2^b − 1 for signed and unsigned components alike, and Table A.46's
+      Npoints field holds the number of points − 1 while K.2.2 counts Npoints points: read
+      the field as points − 1. No rounding of K-5's result to integers is stated.
 - [x] ✗ Quantization style numbers (Table A.12): variable deadzone is 3 to 5 and trellis-coded
       9 and 10; 6 to 8 are reserved, not Part 2 styles. **Fixed:** 6 to 8 are now refused as
       corrupt, the others still as unsupported.
@@ -49,7 +60,8 @@ That edition predates the later corrigenda and amendments, which this review has
       only when reversible. The encoder and decoder agree with it.
 - [x] ? DFS's Sdfs (Table A.25) is listed as 16 bits, but Equation A-2 (Ldfs = 4 + ⌈Idfs/4⌉)
       only adds up with 8. We write and read 16 bits, as Kakadu writes and OpenJPH reads.
-      Check a later edition.
+      **2021 leaves this as it was** (16 bits, values 0–15, A-2 unchanged); its minimum Ldfs
+      of 5 fits 16 bits with Idfs = 0. Keep 16.
 - [ ] ADS (Annex F) is implemented from the text, decoder and encoder (`decomp.rs`,
       `tile.rs`, `dwt.rs`), and checked only against itself and Figure F.14 / Table F.5's worked
       example: no independent ADS codestream was available. Readings to confirm, ideally
@@ -64,16 +76,24 @@ That edition predates the later corrigenda and amendments, which this review has
         level's entries again", as Figure F.14's example needs (the figure's literal
         `i ≥ I − 1` would give its third level the second's split). A dS with elements no
         level reads is refused, in place of the figure's final check, which cannot hold once
-        the indices wrap.
-      - LEV_S reads dS for a split's sub-bands from the last (HH, LH, HL), as Figure F.13's
-        `j = J − 1` down and the worked example need.
+        the indices wrap. **Partly settled by Annex O (2021):** the FBI decomposition
+        (Figure O.15, Table O.1: NL = 5, dθ = 2321, dS = 11101111111111111) reads every
+        dS element yet fails the figure's literal closing check, so that check cannot be
+        meant as drawn; it and the SPACL decomposition (Figure O.31: NL = 4, dθ = 21) reuse
+        dθ's last entry for later levels. Both are now tests in `decomp.rs`
+        (`the_fbi_decomposition`, `the_spacl_decomposition`) and pass. Neither has a dR or dS
+        short enough to tell `i ≥ I − 1` from "used up", so that reading stays open.
+      - ✓ LEV_S reads dS for a split's sub-bands from the last (HH, LH, HL), as Figure F.13's
+        `j = J − 1` down and the worked example need. **Confirmed by Figure O.15:** level 2's
+        first dS element (0) leaves a2HH whole and splits a2HL and a2LH.
       - Packet and QCD order: each split's sub-bands from j = 0, depth first (F.2.4's O() after
         its reversal).
       - Table F.2 gives ⌈x/2⌉ for high bands' sizes; the interleave of Figure F.22 places them
         from ⌊u/2⌋, which the engine follows. Table F.2's ⌈·⌉ for H rows looks like a
         misprint.
       - Figure F.14 labels the second level's high band a2XH; its dR of 2 and Table F.5 make
-        it a2HX.
+        it a2HX. 2021 repeats the label in F.14 and in Figure O.1, but draws it as a tall
+        band right of a3XL/a3XH, which is a horizontal split's high band: HX.
       - Derived quantization (style 1) with DFS or ADS: E-5 with F.2.4's n_b, counted from
         the lowest band (ε_b = ε_0 − (n_LL − n_b)), refused where that is a half-level.
 - [ ] Annex J's dependency and wavelet-based transforms, and stages, are decoded from the
@@ -81,9 +101,10 @@ That edition predates the later corrigenda and amendments, which this review has
       independently in `tests/component_transforms.rs`, but against no independent
       codestream (Kakadu's would be the one to try). Readings and slips to confirm:
       - J.3.1.2.1 gives oᵢ = 1 where no offset array is named; read as 0, as for every other
-        transform.
+        transform. (Still oᵢ = 1 in 2021.)
       - J-16 (forward reversible dependency, informative) writes C₂ from W₁ and adds the
         prediction; Figure J.12 subtracts it from Wⱼ. Only the inverse (J-15) is used.
+        (Unchanged in 2021.)
       - Offsets: added after each collection's transform (decorrelation, wavelet), or to
         its inputs before prediction (dependency, J-11). Where MCO names any stage, no
         component is level shifted (J.2.1). **Behaviour change:** before, an array-based
@@ -97,21 +118,68 @@ That edition predates the later corrigenda and amendments, which this review has
         highs), unlike the spatial transform's, where the engine folds the subband gain in.
 - [ ] Not implemented yet: DCO (Annex B), variable scalar and TCQ quantization (C, D),
       visual masking (E), NLT gamma and table types (K), ROI shapes (L), the reversible
-      decorrelation component transform (J.3.1.1.3).
+      decorrelation component transform (J.3.1.1.3). Notes from 2021 for when they are:
+      - SERM (J.3.1.1.3) has a worked vector in O.3.2: the inverse array, in MCT order,
+        [119 603 256; −5 256 −178; 256 −420 145; −105 605 −256] (scale 256 a row, offsets 0)
+        takes C = (31, 41, 177) back to W = (136, 87, 83). The decoder subtracts the
+        off-diagonal sums (O.3.2).
+      - DCO values that are IEEE floats are big-endian (Cor. 4, Table A.21). DCO shall not be
+        used with the multiple component transform (Table A.2, note b).
+      - MCT/MCC in tile-part headers and series of segments (Zmct/Ymct, Zmcc/Ymcc) are
+        specified in A.3.7/A.3.8; a tile MCT overrides the main one when Imct's low ten bits
+        match (Cor. 4).
+- [ ] New in the consolidated text, not handled yet:
+      - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
+        quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though
+        Lsot stays 10 there: a misprint one way or the other), and the top two bits `11`
+        for "Part 2 capabilities extended by CAP". The decoder ignores 0x0400 and 0x0800
+        today; it should refuse them by name.
+      - Scod bit 5 (Table A.5): block coder extensions, a 16-bit SXcod after SPcod (Figure
+        A.1bis, Table A.11bis, Annex P, from Amd. 4; Ccap2 bit 15). SXcod 1, 2, 3 start the
+        raw SP/MR passes at the 2nd, 3rd or 4th significant bit-plane instead of the 5th,
+        terminating the CP before. Refused today as a reserved bit; small to add.
+      - SSO: Tables A.7 and A.11 make the SSO field 16 bits; A.2.3's prose still says 8.
+        Refused either way today.
+      - RLT (0xFF94, A.3.14): precinct lengths in tile-part headers, informational like PLT.
+        Tile-part headers only. Refused today as an unknown marker; it could be skipped by
+        its length, as PLT is.
 
 ## T.801 Annex M (JPX) — engine `jpx.rs`, `compose.rs`
 
-- [ ] `opct` box: OTyp values 0/1/2, NCH and chroma-key value sizes. **Affects compositing.**
-- [ ] `creg` box: XS, YS, then per codestream CDN, XR, YR, XO, YO, and their sizes.
-      **Affects compositing.**
-- [ ] `inst` box: ITYP bits; LIFE's persistence flag as bit 31; LIFE 0x7FFFFFFF meaning
-      forever; REPT 65535 meaning repeat forever; NEXT-USE semantics. `copt` LOOP 255 =
-      forever.
-- [ ] Reader requirements standard feature numbers (Table M.14) — taken from Kakadu's public
-      API documentation: 8–11 opacity, 17–33 compositing/animation/scaling, 45–61 colour spaces.
-- [ ] Choices the text may settle: layer size as the codestreams' intersection rounded out,
-      nearest sampling for registration, transparent black canvas, instructions without
-      timing persisting in one frame, no frames without instructions.
+Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and Amd. 3.
+
+- [x] ✓ `opct` box (M.11.7.6, Table M.34): Otyp 0/1/2; NCH and CVᵢ only for Otyp 2; each CVᵢ
+      in whole bytes, sign-extended. NCH shall equal the layer's channel count; the writer
+      accepts fewer keys than channels (should refuse).
+- [x] ✓ `creg` box (M.11.7.7, Table M.35): XS, YS 16 bits; CDN 16; XR, YR, XO, YO 8 each;
+      XO < XS and YO < YS. ✓ Layer size: the intersection of the scaled, offset
+      codestreams "grown out" to whole registration grid points.
+- [x] ✗ **`inst` box ITYP bits** (Table M.38): XO/YO 0x0001, WIDTH/HEIGHT 0x0002,
+      LIFE/NEXT-USE/PERSIST **0x0008**, crop 0x0020, ROT 0x0040 (Amd. 3, Table M.40bis);
+      0x0004 is reserved. The engine reads and writes LIFE as 0x0004, so its animated JPX
+      files mis-declare their instructions and other writers' timed instructions are
+      refused. ROT is not read. **To fix.** ✓ PERSIST as LIFE's top bit, LIFE 2³¹−1 a pause
+      without end, REPT 65535 without end, NEXT-USE as described.
+- [x] ✗ `copt`: Cor. 3 renames LOOP to **GREPT**: repeats *after* the first showing (0 = shown
+      once), 255 without end. The engine treats 255 right and shows any other value once;
+      `jpx info` prints "loop n". Finite repeats not carried out.
+- [x] ✗ **Reader requirements features** (Table M.14 as replaced by Cor. 4, same in 2021).
+      Cor. 4: "Writers shall not include" deprecated features. The writer emits deprecated
+      8, 12, 18, 19, 20, 22, 24, 27, 29, 31, 45 and 46. 25 means "Animation" and should be
+      listed with 26 when the first layer does not cover the area, not replaced by it. sYCC
+      has no feature (70 is deprecated). Other features now defined: 62 non-square samples,
+      71 e-sYCC, 72 Part 2 baseline, 80–82 pixel formats, 84 block coder extensions, 86
+      HTJ2K (T.814) codestreams. **To fix.**
+- [x] ✗ `ftyp` MinV shall be 1 in a JPX file (M.8, Cor. 4); the writer puts 0. **To fix.**
+- [x] ✗ `colr` APPROX 0 is illegal in a JPX file (M.11.7.2); the writer's enumerated `colr`
+      boxes put 0. Use 1 (accurate). **To fix.**
+- [x] Choices: the render area's background is application defined (M.5, M.11.10), so
+      transparent black stands; resampling for registration and scaling is not specified
+      (nearest stands). Instructions without LIFE persist (PERSIST's default is true).
+- [ ] Not read yet: `pxfm` pixel format (M.11.7.8: integer, fixed point, IEEE float, RGBE
+      mantissa/exponent; floats pair with NLT type 3), `jclx`/`jlxi` compositing layer
+      extensions and `j2cx`/`j2ci` multiple codestream boxes (Amd. 3), `colr` METH 5
+      (H.273 parameters, new in 2021).
 
 ## ITU-T T.808 | ISO/IEC 15444-9 (JPIP) — `crates/emuella-j2k-jpip` — **checked against the text**
 

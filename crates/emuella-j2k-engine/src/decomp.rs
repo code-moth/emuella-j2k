@@ -305,6 +305,72 @@ mod tests {
         assert_eq!(inner, vec!["HL:LX", "HL", "LH", "HH:XH", "HH"]);
     }
 
+    /// Figure O.15 and Table O.1 of T.801 (06/2021), the FBI fingerprint decomposition:
+    /// NL = 5, dR empty (both ways at every level), dθ = 2, 3, 2, 1 (the fifth level reusing
+    /// the last), dS = 1, 1, 1, 0, 1 × 13. Its a2HH stays whole while a2HL and a2LH split to
+    /// depth 3, which only reading dS from HH first gives. Every dS element is read, yet
+    /// Figure F.11's closing check (iS = IS after the last level) would fail here, since iS
+    /// moves back after the third level: the engine's replacement check accepts it.
+    #[test]
+    fn the_fbi_decomposition() {
+        let ads = Ads {
+            index: 1,
+            theta: vec![2, 3, 2, 1],
+            structure: vec![1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+        };
+        let p = plan(5, &[], Some(&ads)).unwrap();
+        let names: Vec<Vec<String>> = p
+            .bands
+            .iter()
+            .map(|r| r.iter().map(name).collect())
+            .collect();
+        let two = |a: &str| -> Vec<String> {
+            ["LL", "HL", "LH", "HH"]
+                .iter()
+                .map(|b| format!("{a}:{b}"))
+                .collect()
+        };
+        let three = |a: &str| -> Vec<String> {
+            ["LL", "HL", "LH", "HH"]
+                .iter()
+                .flat_map(|b| two(&format!("{a}:{b}")))
+                .collect()
+        };
+        // Resolutions 1 and 2 (levels 5 and 4): a5HL..a5HH and a4HL..a4HH, whole.
+        assert_eq!(names[1], vec!["HL", "LH", "HH"]);
+        assert_eq!(names[2], vec!["HL", "LH", "HH"]);
+        // Resolution 3 (level 3): a3HL:LL .. a3HH:HH (Table O.1's a8 to a19).
+        let level3: Vec<String> = ["HL", "LH", "HH"].iter().flat_map(|b| two(b)).collect();
+        assert_eq!(names[3], level3);
+        // Resolution 4 (level 2): a2HL:LL:LL .. a2LH:HH:HH (a20 to a51), then a2HH whole.
+        let mut level2 = three("HL");
+        level2.extend(three("LH"));
+        level2.push("HH".into());
+        assert_eq!(names[4], level2);
+        // Resolution 5 (level 1): a1HL:LL .. a1HH:HH.
+        assert_eq!(names[5], level3);
+    }
+
+    /// Figure O.31, the SPACL decomposition: NL = 4, dθ = 2, 1 (levels 2 to 4 reusing the
+    /// last), no dR and no dS (IR = IS = 0: every sub-band split both ways to the most
+    /// sub-levels).
+    #[test]
+    fn the_spacl_decomposition() {
+        let ads = Ads {
+            index: 1,
+            theta: vec![2, 1],
+            structure: Vec::new(),
+        };
+        let p = plan(4, &[], Some(&ads)).unwrap();
+        for r in 1..=3 {
+            let names: Vec<String> = p.bands[r].iter().map(name).collect();
+            assert_eq!(names, vec!["HL", "LH", "HH"]);
+        }
+        assert_eq!(p.bands[4].len(), 12);
+        assert_eq!(name(&p.bands[4][0]), "HL:LL");
+        assert_eq!(name(&p.bands[4][11]), "HH:HH");
+    }
+
     /// No ADS: Part 1's three sub-bands a level, or DFS's one.
     #[test]
     fn without_sub_levels() {

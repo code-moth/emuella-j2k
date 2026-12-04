@@ -38,8 +38,9 @@ both affected.
 
 The engine refuses these Part 2 (ITU-T T.801 | ISO/IEC 15444-2) extensions by name
 rather than guess at them, because they were written without the standard's text at
-hand (see [the reviewer checklist](review/unverified-points.md)). The 2002 text is now at
-hand, so each can be implemented from it.
+hand (see [the reviewer checklist](review/unverified-points.md)). The second edition
+(T.801 (06/2021), with the amendments and corrigenda folded in) is now at hand, so each
+can be implemented from it.
 
 - **The reversible decorrelation component transform (J.3.1.1.3, SERM)**, MCT and MCC
   segments in tile-part headers or split over several segments, and a CBD stating another
@@ -53,7 +54,26 @@ hand, so each can be implemented from it.
   binary-complement type is already supported.
 - **ROI shapes (rectangles and ellipses, Annex L).**
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
-  4, with an extra SPcod/SPcoc byte; Annex I), refused today when set.
+  4, with an extra SPcod/SPcoc field; Annex I), refused today when set.
+- **Block coder extensions (Scod bit 5 and SXcod; Annex P, from Amendment 4).** Raw
+  significance and refinement passes starting from the 2nd, 3rd or 4th significant
+  bit-plane instead of the 5th. A small change to Tier-1's bypass start, for decoding and
+  encoding.
+- **RLT (precinct lengths in tile-part headers, new in 2021).** Refused today as an unknown
+  marker; skipping it by its length, as PLT is skipped, would let such files decode.
+- **Rsiz 0x0400 (arbitrary shaped ROI) and 0x0800 (precinct-dependent quantization)** are
+  ignored today; they should be refused by name until implemented.
+
+## JPX file format (Annex M)
+
+- **Fixes to the writer and reader, from the 2021 text** (details in the
+  [reviewer checklist](review/unverified-points.md)): instruction sets' LIFE flag is
+  ITYP 0x0008, not 0x0004; deprecated reader-requirement features dropped and feature 25
+  listed with 26; `ftyp` MinV 1; `colr` APPROX 1; `copt` GREPT repeats carried out.
+- **Boxes not read yet:** pixel format (`pxfm`, for floating point and fixed point
+  samples, with NLT type 3), compositing layer extensions (`jclx`, `jlxi`), multiple
+  codestream boxes (`j2cx`, `j2ci`), instruction rotation (ROT), and `colr` method 5
+  (H.273 parameters).
 
 ## Speed
 
