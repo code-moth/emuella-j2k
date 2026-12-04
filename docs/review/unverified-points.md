@@ -152,9 +152,17 @@ unless Annex O's examples settle them.
         Zmcc/Ymcc/Qmcc) are joined in Z order within one header. **Done.** A tile whose MCO
         turns the transform on or off against the main header is decoded, each tile's
         components level shifted by its own stages (J.2.1). **Done.**
-      - CBD with another count than SIZ (A.3.6: the components "in the order in which they
-        are created") is allowed; now refused as unsupported (it was corrupt), since output
-        components SIZ does not describe are not made.
+      - CBD with another count than SIZ (A.3.6, J.2.1) is **decoded**: the image's
+        components are the last stage's first Ncbd at CBD's depths, each the size of its
+        collection's first input that is not null (J.2.3.1 requires a collection's inputs to
+        be one size; the size of an output is not stated). A null output within SIZ's count
+        reads as zeros that component's size; past it, it has no size and is refused. A tile
+        whose MCO states no stage where Ncbd differs from Csiz is refused (J.2.1 makes the
+        jth image component the jth codestream one there). `Header::components` is the
+        image's; `Codestream::codestream_components()` is SIZ's.
+      - **Fixed:** the codestream's components are dequantized and level shifted at SIZ's
+        depth (J.2.1: SIZ states the codestream components'); CBD's depths were used, which
+        mis-scaled irreversible codings whose CBD depth differs from SIZ's.
 - [x] ✓ **DCO (A.3.1, Tables A.20–A.21, Annex B). Decoded.** Sdco 0 to 3: 8-bit unsigned,
       16-bit signed, big-endian IEEE 32- and 64-bit floats (Cor. 4); one offset a component;
       one DCO a header; a tile's first tile-part DCO outranks the main header's. B-1: each

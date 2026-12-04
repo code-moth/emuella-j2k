@@ -171,10 +171,10 @@ pub fn tile_layout(cs: &Codestream<'_>, tile: u32) -> Result<TileLayout> {
 
 fn layout_of(cs: &Codestream<'_>, tile: u32, params: &markers::TileParams) -> Result<TileLayout> {
     let rect = cs.header.tile_rect(tile);
-    let mut comps = (0..cs.header.components.len())
+    let mut comps = (0..cs.main.codestream.len())
         .map(|c| {
             tile::make_comp(
-                cs.header.components[c],
+                cs.main.codestream[c],
                 &params.styles[c],
                 &params.quants[c],
                 &params.prec_quants[c],

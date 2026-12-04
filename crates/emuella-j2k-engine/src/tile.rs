@@ -1130,8 +1130,24 @@ fn apply_vms(plane: &mut [f32], w: usize, res: &[Res], v: &markers::Vms, precisi
     }
 }
 
-/// A tile's decoded components, those not wanted `None`.
-type DecodedTile = Vec<Option<(TileComp, Samples)>>;
+/// A tile-component's area at the resolution decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl Rect {
+    fn len(&self) -> usize {
+        (self.x1 - self.x0) as usize * (self.y1 - self.y0) as usize
+    }
+}
+
+/// A tile's decoded components, those not wanted `None`: the codestream's, or after Part 2's
+/// component transform the image's.
+type DecodedTile = Vec<Option<(Rect, Samples)>>;
 
 /// A decoded tile with the DC offsets and NLTs its header puts in force, where it has them,
 /// and whether Part 2's component transform has stages in it (no level shift then).
@@ -1177,13 +1193,13 @@ fn decode_tile(
         .or(cs.main.part2_mct.as_ref())
         .filter(|s| params.global.part2_mct && !s.is_empty());
     // Part 2's transform may take any component to make another.
-    let all = vec![true; wanted.len()];
+    let all = vec![true; cs.main.codestream.len()];
     let wanted = if stages.is_some() { &all[..] } else { wanted };
     let rect = cs.header.tile_rect(t);
-    let mut comps = (0..cs.header.components.len())
+    let mut comps = (0..cs.main.codestream.len())
         .map(|c| {
             make_comp(
-                cs.header.components[c],
+                cs.main.codestream[c],
                 &params.styles[c],
                 &params.quants[c],
                 &params.prec_quants[c],
@@ -1249,7 +1265,7 @@ fn decode_tile(
     }
 
     // The code-blocks, then each component's reconstruction.
-    let mut out: Vec<Option<(TileComp, Samples)>> = Vec::with_capacity(comps.len());
+    let mut out: DecodedTile = Vec::with_capacity(comps.len());
     for (c, comp) in comps.into_iter().enumerate() {
         if !wanted[c] {
             out.push(None);
@@ -1363,7 +1379,7 @@ fn decode_tile(
                     w,
                     &comp.res[..=top],
                     v,
-                    cs.header.components[c].precision,
+                    cs.main.codestream[c].precision,
                 );
             }
             if let Some(k) = &style.kernel {
@@ -1377,7 +1393,16 @@ fn decode_tile(
             }
             Samples::Float(plane)
         };
-        out.push(Some((comp, samples)));
+        let r = &comp.res[top];
+        out.push(Some((
+            Rect {
+                x0: r.x0,
+                y0: r.y0,
+                x1: r.x1,
+                y1: r.y1,
+            },
+            samples,
+        )));
     }
 
     // Part 2's multiple component transform, stage by stage in the order MCO gives.
@@ -1386,18 +1411,29 @@ fn decode_tile(
             return corrupt("a tile asks for Part 2's component transform with no MCO");
         };
         if !stages.is_empty() {
-            apply_part2_mct(&mut out, stages, reduce)?;
+            let comps_rect: Vec<Option<Rect>> =
+                out.iter().map(|o| o.as_ref().map(|(r, _)| *r)).collect();
+            out = apply_part2_mct(out, stages, cs.header.components.len())?;
+            // Each image component the size of the main header's stages make it (the image's
+            // planes are laid out so).
+            for (c, o) in out.iter().enumerate() {
+                let source = cs.main.output_source[c];
+                let want = comps_rect.get(source).copied().flatten();
+                if o.as_ref().map(|(r, _)| *r) != want {
+                    return unsupported(
+                        "a tile whose component transform makes an image component of another \
+                         size than the main header's",
+                    );
+                }
+            }
         }
     }
 
     // The colour transform, over the first three components where all are decoded alike.
     if params.global.mct {
-        let size = |o: &Option<(TileComp, Samples)>| {
-            o.as_ref().map(|(tc, s)| {
-                let top = tc.res.len() - 1 - reduce as usize;
-                let r = &tc.res[top];
-                (r.x1 - r.x0, r.y1 - r.y0, matches!(s, Samples::Int(_)))
-            })
+        let size = |o: &Option<(Rect, Samples)>| {
+            o.as_ref()
+                .map(|(r, s)| (r.x1 - r.x0, r.y1 - r.y0, matches!(s, Samples::Int(_))))
         };
         let (a, b, c) = (size(&out[0]), size(&out[1]), size(&out[2]));
         if a.is_some() && a == b && b == c {
@@ -1431,89 +1467,79 @@ fn decode_tile(
         }
     }
     let staged = stages.is_some();
+    if !staged && out.len() != cs.header.components.len() {
+        return unsupported(
+            "a tile with no component transform stage where CBD states another number of \
+             components than SIZ",
+        );
+    }
     Ok((out, dco, params.nlt, staged))
 }
 
-/// One intermediate component of Part 2's multiple component transform: its samples, or
-/// none for a null component (T.801 J.2.3.1), which reads as zeros.
-type Intermediate = Option<Samples>;
+/// One intermediate component of Part 2's multiple component transform: its area and
+/// samples, or none for a null component (T.801 J.2.3.1), which reads as zeros.
+type Intermediate = Option<(Rect, Samples)>;
 
 /// Part 2's inverse multiple component transform (T.801 J.2): each stage's collections read
 /// the components the stage before left (the decoded ones first) and write the next stage's,
-/// those no collection writes left null; the last stage's are the tile's components.
+/// those no collection writes left null; the last stage's first `count` are the tile's image
+/// components, each the area of its collection's first input that is not null. A null one
+/// is zeros the size of the codestream component of its number.
 fn apply_part2_mct(
-    out: &mut [Option<(TileComp, Samples)>],
+    decoded: DecodedTile,
     stages: &[Vec<markers::Collection>],
-    reduce: u32,
-) -> Result<()> {
-    let mut cur: Vec<Intermediate> = out
-        .iter_mut()
-        .map(|o| {
-            o.as_mut()
-                .map(|(_, s)| std::mem::replace(s, Samples::Int(Vec::new())))
-        })
+    count: usize,
+) -> Result<DecodedTile> {
+    let rects: Vec<Option<Rect>> = decoded
+        .iter()
+        .map(|o| o.as_ref().map(|(r, _)| *r))
         .collect();
+    let mut cur: Vec<Intermediate> = decoded;
     for stage in stages {
-        let count = stage
+        let n = stage
             .iter()
             .flat_map(|k| k.outputs.iter())
             .max()
             .map_or(0, |&m| m + 1);
-        let mut next: Vec<Intermediate> = (0..count).map(|_| None).collect();
+        let mut next: Vec<Intermediate> = (0..n).map(|_| None).collect();
         for k in stage {
-            let inputs: Vec<Option<&Samples>> = k
+            let inputs: Vec<Option<&(Rect, Samples)>> = k
                 .inputs
                 .iter()
                 .map(|&c| cur.get(c).and_then(Option::as_ref))
                 .collect();
-            let len = inputs
+            let rect = inputs
                 .iter()
                 .flatten()
-                .map(|s| match s {
-                    Samples::Int(v) => v.len(),
-                    Samples::Float(v) => v.len(),
-                })
                 .next()
+                .map(|(r, _)| *r)
                 .ok_or_else(|| {
                     Error::Unsupported("a component collection of null components alone".into())
                 })?;
-            if inputs.iter().flatten().any(|s| match s {
-                Samples::Int(v) => v.len() != len,
-                Samples::Float(v) => v.len() != len,
-            }) {
+            if inputs.iter().flatten().any(|(r, _)| *r != rect) {
                 return unsupported("a component transform over components of other sizes");
             }
-            let outputs = transform_collection(k, &inputs, len)?;
+            let samples: Vec<Option<&Samples>> = inputs.iter().map(|i| i.map(|(_, s)| s)).collect();
+            let outputs = transform_collection(k, &samples, rect.len())?;
             for (&w, v) in k.outputs.iter().zip(outputs) {
-                next[w] = Some(v);
+                next[w] = Some((rect, v));
             }
         }
         cur = next;
     }
-    for (c, o) in out.iter_mut().enumerate() {
-        let Some((tc, samples)) = o.as_mut() else {
-            continue;
-        };
-        let top = tc.res.len() - 1 - reduce as usize;
-        let r = &tc.res[top];
-        let len = ((r.x1 - r.x0) * (r.y1 - r.y0)) as usize;
-        *samples = match cur.get_mut(c).and_then(Option::take) {
-            Some(s) => {
-                let n = match &s {
-                    Samples::Int(v) => v.len(),
-                    Samples::Float(v) => v.len(),
-                };
-                if n != len {
-                    return unsupported(
-                        "a component transform's output of another size than its component",
-                    );
-                }
-                s
-            }
-            None => Samples::Int(vec![0; len]),
-        };
+    cur.resize_with(cur.len().max(count), || None);
+    cur.truncate(count);
+    for (c, o) in cur.iter_mut().enumerate() {
+        if o.is_none() {
+            let Some(&Some(rect)) = rects.get(c) else {
+                return unsupported(format!(
+                    "image component {c}, which no component transform stage makes"
+                ));
+            };
+            *o = Some((rect, Samples::Int(vec![0; rect.len()])));
+        }
     }
-    Ok(())
+    Ok(cur)
 }
 
 /// One collection's inverse transform (T.801 J.3) over `len` samples of each input, null
@@ -1806,6 +1832,7 @@ pub(crate) fn decode(
     }
     // Each component's reduction across and down: its finest levels' splits.
     let reduced = |c: usize| -> (u32, u32) {
+        let c = cs.main.output_source[c];
         let style = cs.main.coc[c].as_ref().unwrap_or(&cs.main.style);
         splits(&style.decomposition, u32::from(style.levels), params.reduce)
     };
@@ -1864,7 +1891,7 @@ pub(crate) fn decode(
                 let Some((tc, samples)) = &comps[c] else {
                     continue;
                 };
-                let top = &tc.res[tc.res.len() - 1 - params.reduce as usize];
+                let top = tc;
                 let tw = (top.x1 - top.x0) as usize;
                 let comp = h.components[c];
                 // Part 2's DC offset (B.2) in place of the level shift: a whole number takes
@@ -1877,8 +1904,8 @@ pub(crate) fn decode(
                     // With Part 2's transform the components are not level shifted: its offsets
                     // stand for the shifts (T.801 J.2.1; where MCO states no stage, the tile's
                     // shifts are made).
-                    None if staged || comp.signed => 0,
-                    None => 1_i64 << (comp.precision - 1),
+                    None if staged || cs.main.codestream[c].signed => 0,
+                    None => 1_i64 << (cs.main.codestream[c].precision - 1),
                 };
                 let (lo, hi) = if comp.signed {
                     (

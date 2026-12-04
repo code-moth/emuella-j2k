@@ -235,6 +235,15 @@ pub struct Codestream<'a> {
     pub(crate) source: Box<dyn Source + 'a>,
 }
 
+impl Codestream<'_> {
+    /// The codestream's components, as SIZ states them. They are the image's
+    /// ([`Header::components`]) unless Part 2's multiple component transform makes those from
+    /// them (T.801 J.2.1), when CBD states the image's number and depths.
+    pub fn codestream_components(&self) -> &[Component] {
+        &self.main.codestream
+    }
+}
+
 /// Read a codestream's main header and walk its tile-parts by their SOT markers.
 pub fn parse(bytes: &[u8]) -> Result<Codestream<'_>> {
     markers::open(Box::new(bytes))

@@ -267,7 +267,7 @@ impl Cache {
         let cs = engine::parse(&skeleton)?;
         let main = self.main_header()?;
         let tiles = cs.header.tile_count();
-        let comps = cs.header.components.len() as u64;
+        let comps = cs.codestream_components().len() as u64;
         let mut out = main.to_vec();
         for t in 0..tiles {
             if !present[t as usize] {

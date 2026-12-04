@@ -42,10 +42,6 @@ hand (see [the reviewer checklist](review/unverified-points.md)). The second edi
 (T.801 (06/2021), with the amendments and corrigenda folded in) is now at hand, so each
 can be implemented from it.
 
-- **A CBD stating another number of components than SIZ**: output components the stages
-  create beyond those SIZ describes. (ADS, the dependency, wavelet and reversible
-  decorrelation (SERM) component transforms, and MCT/MCC/MCO in tile-part headers and in
-  series of segments are now read.)
 - **ROI shapes (rectangles and ellipses, Annex L).**
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
   4, with an extra SPcod/SPcoc field; Annex I), refused today when set.

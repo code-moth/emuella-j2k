@@ -46,6 +46,75 @@ const SOT: u16 = 0xff90;
 const SOD: u16 = 0xff93;
 const EOC: u16 = 0xffd9;
 
+/// Each of Part 2's stages' outputs, the codestream component whose size it has: an output of
+/// a collection takes its first input's that is not null; a null one has none.
+pub(crate) fn output_sources(stages: &[Vec<Collection>], count: usize) -> Vec<Option<usize>> {
+    let mut cur: Vec<Option<usize>> = (0..count).map(Some).collect();
+    for stage in stages {
+        let n = stage
+            .iter()
+            .flat_map(|k| k.outputs.iter())
+            .max()
+            .map_or(0, |&m| m + 1);
+        let mut next = vec![None; n];
+        for k in stage {
+            let source = k.inputs.iter().find_map(|&c| cur.get(c).copied().flatten());
+            for &w in &k.outputs {
+                next[w] = source;
+            }
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// The image's components (J.2.1): SIZ's where there is no CBD; else CBD's depths, each the
+/// size of the codestream component its stages make it from (with no stages, its own), and
+/// that component's index.
+fn output_components(
+    codestream: &[Component],
+    depths: Option<&[u8]>,
+    stages: Option<&[Vec<Collection>]>,
+) -> Result<(Vec<Component>, Vec<usize>)> {
+    let Some(depths) = depths else {
+        return Ok((codestream.to_vec(), (0..codestream.len()).collect()));
+    };
+    let sources = match stages {
+        Some(stages) => output_sources(stages, codestream.len()),
+        None if depths.len() == codestream.len() => (0..codestream.len()).map(Some).collect(),
+        None => {
+            return corrupt(
+                "a CBD stating another number of components than SIZ, with no component \
+                 transform stage to make them",
+            );
+        }
+    };
+    let mut outputs = Vec::with_capacity(depths.len());
+    let mut source_of = Vec::with_capacity(depths.len());
+    for (o, &b) in depths.iter().enumerate() {
+        // A null output reads as zero, the size of the codestream component of its number;
+        // past SIZ's components there is none.
+        let source = match sources.get(o).copied().flatten() {
+            Some(s) => s,
+            None if o < codestream.len() => o,
+            None => {
+                return unsupported(format!(
+                    "image component {o}, which no component transform stage makes (a null \
+                     component of no size)"
+                ));
+            }
+        };
+        let geometry = codestream[source];
+        outputs.push(Component {
+            precision: u32::from(b & 0x7f) + 1,
+            signed: b & 0x80 != 0,
+            ..geometry
+        });
+        source_of.push(source);
+    }
+    Ok((outputs, source_of))
+}
+
 /// The refusal of a marker segment the engine does not read.
 fn refuse_marker<T>(marker: u16, place: &str) -> Result<T> {
     unsupported(format!("marker {marker:04X} in {place}"))
@@ -310,7 +379,9 @@ pub struct Header {
     /// Tiles across and down.
     pub tiles_across: u32,
     pub tiles_down: u32,
-    /// The components.
+    /// The image's components: SIZ's, or with Part 2's multiple component transform those
+    /// CBD states, which the transform makes from SIZ's
+    /// ([`Codestream::codestream_components`](crate::Codestream::codestream_components)).
     pub components: Vec<Component>,
 }
 
@@ -508,6 +579,11 @@ pub(crate) struct MainParams {
     pub coc: Vec<Option<Style>>,
     pub qcd: Quant,
     pub qcc: Vec<Option<Quant>>,
+    /// SIZ's components: the codestream's, which Part 2's component transform makes the
+    /// image's ([`Header::components`]) from.
+    pub codestream: Vec<Component>,
+    /// For each of the image's components, the codestream component whose size it has.
+    pub output_source: Vec<usize>,
     /// Each component's precinct quantizations (QPC, then QPD), from the main header.
     pub prec_quants: Vec<Vec<PrecQuant>>,
     pub roi: Vec<u8>,
@@ -1727,22 +1803,6 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             .ok_or_else(|| Error::Corrupt("COC names no component".into()))? = Some(s);
     }
     let (global, style) = cod.ok_or_else(|| Error::Corrupt("the main header has no COD".into()))?;
-    // The component bit depths CBD states are the output's, after the transform.
-    if let Some(d) = depths {
-        if d.len() != header.components.len() {
-            // Allowed (CBD lists the components the stages create), but output components
-            // SIZ does not describe are not made.
-            return unsupported(
-                "a CBD stating another number of components than SIZ (output components \
-                 SIZ does not describe)",
-            );
-        }
-        for (c, b) in header.components.iter_mut().zip(d) {
-            c.precision = u32::from(b & 0x7f) + 1;
-            c.signed = b & 0x80 != 0;
-        }
-    }
-    let nlt = resolve_nlt(&nlt_segs, &header.components)?;
     let arrays = arrays_of(mct_parts)?;
     let stages = stages_of(mcc_parts)?;
     let part2_mct = stage_order
@@ -1769,6 +1829,19 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     if global.mct && header.components.len() < 3 {
         return corrupt("COD asks for a colour transform with fewer than three components");
     }
+    // SIZ states the codestream's components; with Part 2's transform, CBD states the image's,
+    // those the stages make (J.2.1), each the size of the components its collection takes.
+    let codestream = header.components.clone();
+    let (outputs, output_source) = output_components(
+        &codestream,
+        depths.as_deref(),
+        part2_mct
+            .as_deref()
+            .filter(|s| !s.is_empty() && global.part2_mct),
+    )?;
+    header.components = outputs;
+    // NLT is the last step, over the image's components.
+    let nlt = resolve_nlt(&nlt_segs, &header.components)?;
 
     // The tile-parts, by their SOT markers alone.
     let mut tile_parts = Vec::new();
@@ -1850,7 +1923,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         Some(runs)
     };
 
-    let prec_quants = resolve_prec_quants(&qp_segs, header.components.len())?;
+    let prec_quants = resolve_prec_quants(&qp_segs, codestream.len())?;
     Ok(Codestream {
         header,
         main: MainParams {
@@ -1871,6 +1944,8 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             tables,
             nlt,
             prec_quants,
+            codestream,
+            output_source,
         },
         tile_parts,
         main_end,
@@ -1881,7 +1956,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
 /// Tile `tile`'s parameters and bytes, from its tile-parts.
 pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> {
     let main = &cs.main;
-    let count = cs.header.components.len();
+    let count = main.codestream.len();
     let mut global = main.global;
     let mut tile_cod: Option<Style> = None;
     let mut tile_coc: Vec<Option<Style>> = vec![None; count];

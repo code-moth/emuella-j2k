@@ -894,18 +894,123 @@ fn tiles_turn_the_transform_on_and_off_apart() {
     }
 }
 
-/// CBD may list more or fewer components than SIZ (the stages may create others); such
-/// output components are not made, and the file is refused as unsupported, not corrupt.
+/// CBD may list more or fewer components than SIZ (A.3.6, J.2.1): the image's components
+/// are the last stage's first Ncbd, each the size of its collection's inputs, at CBD's depths.
 #[test]
 fn cbd_of_another_number_of_components() {
     let planes = components(3);
     let cs = codestream(&planes);
-    let mut added = serm_segments(None);
-    added.insert(0, (0xff78, vec![0x80, 2, 7]));
-    match decoded(&with_transform(&cs, &added, 2)) {
-        Err(Error::Unsupported(m)) => assert!(m.contains("CBD"), "{m}"),
+    // One stage: the three offset by 128 into 0 to 2, and component 1 again, so offset, into 3.
+    let stage = [
+        mct(1, 2, &[128.0, 128.0, 128.0], false),
+        mct(2, 2, &[128.0], false),
+        mcc(
+            1,
+            &[
+                Coll {
+                    kind: 1,
+                    inputs: vec![0, 1, 2],
+                    outputs: vec![0, 1, 2],
+                    t: 0x00_01_00,
+                    origin: None,
+                },
+                Coll {
+                    kind: 1,
+                    inputs: vec![1],
+                    outputs: vec![3],
+                    t: 0x00_02_00,
+                    origin: None,
+                },
+            ],
+        ),
+        mco(&[1]),
+    ];
+    let with_cbd = |depths: &[u8]| {
+        let mut cbd = (depths.len() as u16).to_be_bytes().to_vec();
+        cbd.extend_from_slice(depths);
+        let mut added = vec![(0xff78, cbd)];
+        added.extend(stage.iter().cloned());
+        with_transform(&cs, &added, 2)
+    };
+    // Four image components from three codestream ones.
+    let file = with_cbd(&[7, 7, 7, 7]);
+    let header = parse(&file).unwrap().header;
+    assert_eq!(header.components.len(), 4);
+    assert_eq!(
+        decoded(&file).unwrap(),
+        [&planes[..], &planes[1..2]].concat()
+    );
+    // Two: the last stage's first two.
+    let file = with_cbd(&[7, 7]);
+    assert_eq!(decoded(&file).unwrap(), planes[..2].to_vec());
+    // CBD's depths are the image's: 4 bits clamps the samples.
+    let file = with_cbd(&[7, 7, 7, 3]);
+    let got = decoded(&file).unwrap();
+    assert_eq!(
+        got[3],
+        planes[1].iter().map(|&v| v.min(15)).collect::<Vec<_>>()
+    );
+    assert_eq!(parse(&file).unwrap().header.components[3].precision, 4);
+    // The codestream's components are dequantized at SIZ's depth, not CBD's (J.2.1): an
+    // irreversible coding decodes alike under 8- and 10-bit image components.
+    let lossy = {
+        let input: Vec<_> = planes
+            .iter()
+            .map(|s| EncodeComponent {
+                samples: s,
+                precision: 8,
+                signed: false,
+                dx: 1,
+                dy: 1,
+            })
+            .collect();
+        emuella_j2k_engine::encode(
+            &input,
+            &EncodeParams {
+                width: W,
+                height: H,
+                levels: 2,
+                reversible: false,
+                mct: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let lossy_with = |depth: u8| {
+        let mut added = vec![(0xff78, vec![0, 3, depth, depth, depth])];
+        added.push(stage[0].clone());
+        added.push(mcc(
+            1,
+            &[Coll {
+                kind: 1,
+                inputs: vec![0, 1, 2],
+                outputs: vec![0, 1, 2],
+                t: 0x00_01_00,
+                origin: None,
+            }],
+        ));
+        added.push(mco(&[1]));
+        decoded(&with_transform(&lossy, &added, 2)).unwrap()
+    };
+    let eight = lossy_with(7);
+    let ten: Vec<Vec<i32>> = lossy_with(9)
+        .into_iter()
+        .map(|p| p.into_iter().map(|v| v.min(255)).collect())
+        .collect();
+    assert_eq!(ten, eight);
+    // A fifth that no stage makes has no size: not decoded.
+    match decoded(&with_cbd(&[7; 5])) {
+        Err(Error::Unsupported(m)) => assert!(m.contains("component 4"), "{m}"),
         other => panic!("{:?}", other.map(|_| ())),
     }
+    // CBD of another count with no stage to make them is corrupt.
+    let mut added = vec![(0xff78, vec![0, 4, 7, 7, 7, 7])];
+    added.push(mco(&[]));
+    assert!(matches!(
+        decoded(&with_transform(&cs, &added, 2)),
+        Err(Error::Corrupt(_))
+    ));
 }
 
 /// A.3.1: a DCO "shall not be used with the multiple component transform".
