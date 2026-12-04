@@ -38,23 +38,21 @@ both affected.
 
 The engine refuses these Part 2 (ITU-T T.801 | ISO/IEC 15444-2) extensions by name
 rather than guess at them, because they were written without the standard's text at
-hand (see [the reviewer checklist](review/unverified-points.md)). Each needs the text.
+hand (see [the reviewer checklist](review/unverified-points.md)). The 2002 text is now at
+hand, so each can be implemented from it.
 
 - **Arbitrary decomposition styles (ADS, Annex F)** and the **dependency and wavelet
   multi-component transforms (Annex J).** Kakadu writes both in practice, so these
   matter most.
 - **DC offset (DCO, Annex B).**
 - **Variable scalar and trellis-coded quantization (Annexes C and D)**, quantization
-  styles 3–10, and the QPD/QPC marker segments.
+  styles 3–5, 9 and 10, and the QPD/QPC marker segments.
 - **Visual masking (Annex E).**
 - **Non-linear point transforms of the gamma and lookup-table types (Annex K).** The
   binary-complement type is already supported.
 - **ROI shapes (rectangles and ellipses, Annex L).**
-- **The code-block anchor and SSO flags** in COD/COC, refused today when set.
-
-The same text would settle the open questions in the checklist, in particular which
-`Rsiz` capability bits stand for arbitrary decomposition and arbitrary kernels: the
-encoder may be writing them swapped, which would mis-declare files it writes.
+- **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
+  4, with an extra SPcod/SPcoc byte; Annex I), refused today when set.
 
 ## Speed
 

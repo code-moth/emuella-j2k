@@ -800,8 +800,23 @@ fn part2_round_trips() {
         }
         // A reduction's size follows the decomposition's splits.
         let (cs, _) = emuella_j2k_engine::codestream_of(&bytes).unwrap();
-        // SOC, SIZ's marker and length, then Rsiz.
-        assert_eq!(cs[6] & 0x80, 0x80, "{name}: Rsiz states Part 2");
+        // SOC, SIZ's marker and length, then Rsiz: Part 2, and T.801 Table A.2's bits for
+        // an arbitrary decomposition (0x0020), an ATK kernel (0x0040) that is whole-sample
+        // symmetric (0x0080) and a multiple component transform (0x0100); HT is 0x4000.
+        let expected = 0x8000
+            | if params.decomposition.is_empty() {
+                0
+            } else {
+                0x0020
+            }
+            | if params.kernel.is_some() { 0x00c0 } else { 0 }
+            | if params.array_mct.is_some() {
+                0x0100
+            } else {
+                0
+            }
+            | if params.ht { 0x4000 } else { 0 };
+        assert_eq!(u16::from_be_bytes([cs[6], cs[7]]), expected, "{name}: Rsiz");
         let planes = emuella_j2k_engine::decode(
             &emuella_j2k_engine::parse(cs).unwrap(),
             &DecodeParams {
@@ -895,7 +910,8 @@ fn the_binary_complement_round_trips() {
         .map(|s| s.2)
         .collect();
     assert_eq!(nlts, vec![vec![0, 0, 0x87, 3], vec![0, 1, 0x07, 3]]);
-    assert_eq!(cs[6] & 0x80, 0x80, "Rsiz states Part 2");
+    // Rsiz: Part 2 with the non-linear point transform's bit (T.801 Table A.2).
+    assert_eq!(u16::from_be_bytes([cs[6], cs[7]]), 0x8200, "Rsiz");
     let planes = decode_cs(&cs).unwrap();
     assert_eq!(planes[0].data, signed);
     assert_eq!(planes[1].data, unsigned);
@@ -1100,14 +1116,29 @@ fn part2_features_it_does_not_read_are_refused() {
     let segs = main_segments(&cs);
     let (cod, _, _) = segs.iter().find(|s| s.1 == 0xff52).unwrap();
     let (qcd, _, _) = segs.iter().find(|s| s.1 == 0xff5c).unwrap();
-    for style in [3_u8, 6, 10] {
+    // T.801 Table A.12: 3 to 5 variable scalar, 9 and 10 trellis coded; 6 to 8 and 11 up
+    // reserved.
+    for style in [3_u8, 5, 9, 10] {
         let mut b = cs.clone();
         b[qcd + 4] = (b[qcd + 4] & 0xe0) | style;
         unsupported(&b, "quantization style");
     }
-    let mut b = cs.clone();
-    b[qcd + 4] = (b[qcd + 4] & 0xe0) | 11;
-    corrupt(&b, "a reserved quantization style");
+    for style in [6_u8, 8, 11] {
+        let mut b = cs.clone();
+        b[qcd + 4] = (b[qcd + 4] & 0xe0) | style;
+        corrupt(&b, "a reserved quantization style");
+    }
+    // Single sample overlap, which only Rsiz states (with HT's bit too); Part 1's profile
+    // numbers in the same bits mean nothing of the kind.
+    for (rsiz, refused) in [(0x8010_u16, true), (0xc010, true), (0x0010, false)] {
+        let mut b = cs.clone();
+        b[6..8].copy_from_slice(&rsiz.to_be_bytes());
+        if refused {
+            unsupported(&b, "single sample overlap");
+        } else {
+            assert!(decode_cs(&b).is_ok(), "Rsiz {rsiz:#06x}");
+        }
+    }
     for bit in [0x08_u8, 0x10, 0x80] {
         let mut b = cs.clone();
         b[cod + 4] |= bit;

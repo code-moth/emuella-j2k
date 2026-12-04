@@ -31,6 +31,13 @@ brackets are pull requests in the original development repository, which is not 
   extensions the decoder refuses, speed work and the crates.io release.
 
 ### Fixed
+- Part 2 Rsiz capability bits, checked against T.801 (08/2002) Table A.2: the encoder wrote
+  0x0080 for an arbitrary decomposition and 0x0020 for an ATK kernel, and no bit for an NLT.
+  It now writes 0x0020, 0x0040 with 0x0080 (its kernels are whole-sample symmetric) and
+  0x0200. Codestreams written before this mis-declare their Part 2 capabilities.
+- Decoder: a Part 2 Rsiz stating single sample overlap is refused (its extra SPcod byte
+  would have been misread), and quantization styles 6 to 8, reserved in T.801, are refused
+  as corrupt rather than as unsupported Part 2 styles.
 - The native multi-tile partial route admits tile-parts carrying PLT segments (as the encoder's
   `plt` and OpenJPEG write them), checking them against the payload and the parsed packets;
   it refused such codestreams outright before.

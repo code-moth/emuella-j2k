@@ -1151,6 +1151,25 @@ fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Resul
     })
 }
 
+/// Rsiz's Part 2 bits for what the encoder writes (T.801 Table A.2): 0x8000 for any of them,
+/// with 0x0020 for an arbitrary decomposition (DFS), 0x0040 for an ATK kernel and 0x0080 as
+/// well because ours are whole-sample symmetric, 0x0100 for a multiple component transform
+/// and 0x0200 for a non-linear point transform.
+fn part2_capabilities(params: &EncodeParams) -> u16 {
+    let bits = if params.decomposition.is_empty() {
+        0
+    } else {
+        0x0020
+    } | if params.kernel.is_some() { 0x00c0 } else { 0 }
+        | if params.array_mct.is_some() {
+            0x0100
+        } else {
+            0
+        }
+        | if params.nlt.is_some() { 0x0200 } else { 0 };
+    if bits == 0 { 0 } else { 0x8000 | bits }
+}
+
 fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
     out.extend_from_slice(&code.to_be_bytes());
     out.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
@@ -2094,25 +2113,9 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     let assemble = |parts: &[TilePart], layers: usize| -> Vec<u8> {
         let mut out = vec![0xff, 0x4f];
         let mut siz = Vec::new();
-        // Rsiz: HT, and Part 2 with its arbitrary decomposition and kernel capabilities. An
-        // NLT sets the Part 2 bit alone: its own capability bit is left to be checked against
-        // T.801's Table A.2.
-        let part2 =
-            !params.decomposition.is_empty() || params.kernel.is_some() || params.nlt.is_some();
         let rsiz = params.cinema.map_or(0, Cinema::rsiz)
             | if params.ht { 0x4000_u16 } else { 0 }
-            | if part2 { 0x8000 } else { 0 }
-            | if params.decomposition.is_empty() {
-                0
-            } else {
-                0x0080
-            }
-            | if params.kernel.is_some() { 0x0020 } else { 0 }
-            | if params.array_mct.is_some() {
-                0x8100
-            } else {
-                0
-            };
+            | part2_capabilities(params);
         siz.extend_from_slice(&rsiz.to_be_bytes());
         for v in [x1, y1, params.x0, params.y0, tw, th, tx0, ty0] {
             siz.extend_from_slice(&v.to_be_bytes());

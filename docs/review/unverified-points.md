@@ -19,22 +19,41 @@ Mark each item ✓ (confirmed), ✗ (wrong: open an issue) or ? (not found in th
 
 ## ITU-T T.801 | ISO/IEC 15444-2 (Part 2) — engine `markers.rs`, `encode.rs`, `tile.rs`
 
-- [ ] **Rsiz capability bits** for arbitrary decomposition and arbitrary wavelet kernels: the
-      encoder writes 0x0080 and 0x0020; the 2000 committee draft puts decomposition at 0x0020
-      and kernels at 0x0040. (Table A.2.) **Could make files we write mis-declared.**
-- [ ] NLT marker segment layout (Lnlt, Cnlt, BDnlt, Tnlt), and Cnlt = 65535 meaning "all
-      components" (from the committee draft).
-- [ ] NLT type 3 (binary complement) formula `min(-2^(b-1) - z - 1, -1)` (from the Amd 3:2015
-      sample pages). **Affects samples.**
-- [ ] Quantization style numbers 3–10 (variable scalar, trellis-coded) used only to name
-      refusals.
-- [ ] QPD/QPC marker codes 0xFF5A/0xFF5B (from memory; only error messages depend on them).
-- [ ] COD/COC Scod bits 3–7 and Scoc bits 1–7 as SSO / code-block anchor flags (now refused
-      when set).
-- [ ] Not implemented for want of the text: DCO (Annex B), variable scalar and TCQ
+Checked on 4 December 2026 against ITU-T T.801 (08/2002), identical to ISO/IEC 15444-2:2003.
+That edition predates the later corrigenda and amendments, which this review has not seen.
+
+- [x] ✗ **Rsiz capability bits** (Table A.2): arbitrary decomposition (DFS, ADS) is 0x0020,
+      arbitrary kernels (ATK) 0x0040, whole-sample symmetric kernels 0x0080, multiple
+      component transforms 0x0100, non-linear point transforms 0x0200. The encoder wrote
+      0x0080 for a decomposition, 0x0020 for a kernel and no NLT bit, so codestreams
+      written before this fix mis-declare their capabilities. **Fixed:** it now writes 0x0020,
+      0x00c0 (our kernels are ATK and whole-sample symmetric), 0x0100 and 0x0200. The
+      committee draft had them right.
+- [x] ✓ NLT marker segment layout (Lnlt, Cnlt, BDnlt, Tnlt; Table A.41), Cnlt = 65535 meaning
+      "all components" (Table A.42), BDnlt's depth and sign (Table A.43).
+- [ ] ? NLT type 3 (binary complement) formula `min(-2^(b-1) - z - 1, -1)` (from the Amd 3:2015
+      sample pages). **Affects samples.** Not in the 2002 text, which defines Tnlt 0 to 2
+      only (Table A.44); it needs Amendment 3 or a later edition.
+- [x] ✗ Quantization style numbers (Table A.12): variable deadzone is 3 to 5 and trellis-coded
+      9 and 10; 6 to 8 are reserved, not Part 2 styles. **Fixed:** 6 to 8 are now refused as
+      corrupt, the others still as unsupported.
+- [x] ✓ QPD/QPC marker codes 0xFF5A/0xFF5B (Table A.19, A.3.11, A.3.12).
+- [x] ✗ COD/COC Scod bits as SSO / code-block anchor flags (Table A.5): only Scod bits 3 and 4
+      are defined, as the anchor offsets zx and zy (Annex I.2); bits 5 to 7 stay reserved.
+      Single sample overlap is not a Scod bit: Rsiz bit 4 (0x0010) adds an 8-bit field to
+      SPcod/SPcoc after the transform (Tables A.7, A.11). **Fixed:** the decoder now refuses
+      a Part 2 Rsiz with the SSO bit set, which it would otherwise have misread, and still
+      refuses Scod bits 3 to 7 and Scoc bits 1 to 7.
+- [x] ✓ ATK layout (Tables A.27, A.28): Satk's index, Coeff_Typ, Filt_Cat, WT_Typ, minit and
+      Exten bits; Katk only when irreversible; Oatks absent for WS filters; Eatks and Batks
+      only when reversible. The encoder and decoder agree with it.
+- [x] ? DFS's Sdfs (Table A.25) is listed as 16 bits, but Equation A-2 (Ldfs = 4 + ⌈Idfs/4⌉)
+      only adds up with 8. We write and read 16 bits, as Kakadu writes and OpenJPH reads.
+      Check a later edition.
+- [ ] Not implemented yet, the text now being at hand: DCO (Annex B), variable scalar and TCQ
       quantization (C, D), visual masking (E), ADS (F), NLT gamma and table types (K), ROI
       shapes (L), dependency and wavelet component transforms (J). Kakadu writes ADS and
-      dependency/wavelet MCT in practice, so these matter most.
+      dependency/wavelet MCT in practice, so these matter most, and are being worked on next.
 
 ## T.801 Annex M (JPX) — engine `jpx.rs`, `compose.rs`
 

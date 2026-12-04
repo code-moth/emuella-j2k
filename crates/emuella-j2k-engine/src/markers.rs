@@ -296,6 +296,12 @@ fn component_index(seg: &[u8], at: usize, count: usize) -> Result<(usize, usize)
 }
 
 fn parse_siz(seg: &[u8]) -> Result<Header> {
+    // Part 2's single sample overlap (T.801 Table A.2 bit 4, Annex I.3) adds a byte to
+    // SPcod and SPcoc and has no marker segment of its own, so only Rsiz tells it apart.
+    let rsiz = be16(seg, 0)?;
+    if rsiz & 0x8010 == 0x8010 {
+        return unsupported("Part 2's single sample overlap (SSO), which Rsiz states");
+    }
     let x1 = be32(seg, 2)?;
     let y1 = be32(seg, 6)?;
     let x0 = be32(seg, 10)?;
@@ -603,11 +609,12 @@ fn resolve_nlt(segs: &[(u16, u8, Nlt)], components: &[Component]) -> Result<Vec<
 fn parse_cod(seg: &[u8], tables: &Tables) -> Result<(Global, Style)> {
     let scod = byte(seg, 0)?;
     if scod & 0xf8 != 0 {
-        // Part 1 reserves these bits; Part 2 gives some of them meaning (code-block anchor
-        // points and single sample overlap, Annex I), which the engine does not read.
+        // Part 1 reserves these bits; Part 2 makes bits 3 and 4 the code-block anchor
+        // points (T.801 Table A.5, Annex I.2), which the engine does not read, and reserves
+        // the rest.
         return unsupported(format!(
-            "coding style Scod {scod:#04x} (Part 2's code-block anchor points or single \
-             sample overlap, or a reserved bit)"
+            "coding style Scod {scod:#04x} (Part 2's code-block anchor points, or a reserved \
+             bit)"
         ));
     }
     let order = byte(seg, 1)?;
@@ -655,10 +662,10 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
                 })
                 .collect()
         }
-        // Part 2's variable scalar quantization (a dead-zone offset, Annex C) and trellis
-        // coded quantization (Annex D), as T.801 numbers its styles (to be checked against the
-        // current edition: 3 to 10 in the committee draft).
-        3..=10 => {
+        // Part 2's variable scalar quantization (a dead-zone offset, Annex C: styles 3 to 5)
+        // and trellis coded quantization (Annex D: 9 and 10), as T.801 (08/2002) Table A.12
+        // numbers them; 6 to 8 are reserved there.
+        3..=5 | 9 | 10 => {
             return unsupported(format!(
                 "Part 2's variable scalar or trellis coded quantization (quantization style \
                  {style})"
