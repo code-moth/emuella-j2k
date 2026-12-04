@@ -152,6 +152,8 @@ pub(crate) struct Band {
     pub kind: u8,
     pub x0: u32,
     pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
     /// Where the band's first coefficient lies in the tile-component's plane, its sub-bands
     /// laid out lows first, each resolution's over the one below.
     pub ox: u32,
@@ -429,6 +431,8 @@ pub(crate) fn make_comp(
             bands.push(Band {
                 kind: bp.kind,
                 x0: bx0 as u32,
+                x1: bx1 as u32,
+                y1: by1 as u32,
                 y0: by0 as u32,
                 ox: ox as u32,
                 oy: oy as u32,
@@ -952,6 +956,94 @@ fn tcq_dequantize(
     }
 }
 
+/// Part 2's visual masking (T.801 E.3) of a tile-component's dequantized coefficients, before
+/// the inverse wavelet: each sub-band of a resolution from minlevel up, in raster order,
+/// E-4 with E-5 and E-6. The engine's coefficients and steps are the standard's divided by
+/// gain_b (its steps leave the gain out), so |z / gain_b| is the coefficient and q̂Δ_b /
+/// gain_b is q̂ times the band's step, and gain_b drops out:
+/// w = 1 + a Σ|x̂_k|^β / |φ|; x = sign(z) (|z| w)^(1/α); x̂ = (q̂ Δ w)^(1/α),
+/// a = (1000 / 2^(R_I - 1))^β; an empty neighbourhood gives w = 1.
+fn apply_vms(plane: &mut [f32], w: usize, res: &[Res], v: &markers::Vms, precision: u32) {
+    let a = (1000.0 / 2_f64.powi(precision as i32 - 1)).powf(v.beta);
+    let inv_alpha = 1.0 / v.alpha;
+    let win = usize::from(v.width);
+    for (r, level) in res.iter().enumerate() {
+        if r < usize::from(v.min_level) {
+            continue;
+        }
+        for band in &level.bands {
+            let bw = (band.x1 - band.x0) as usize;
+            let bh = (band.y1 - band.y0) as usize;
+            if bw == 0 || bh == 0 {
+                continue;
+            }
+            let (ox, oy) = (band.ox as usize, band.oy as usize);
+            let delta = 2.0 * f64::from(band.half_step);
+            // q̂: ⌊|z| / Δ⌋, an Mb-bit number, its bits_retained most significant bits kept.
+            let mb = u32::from(band.mb);
+            let keep = if u32::from(v.bits) >= mb {
+                u64::MAX
+            } else {
+                !((1_u64 << (mb - u32::from(v.bits))) - 1)
+            };
+            // Each coefficient's code-block, where the neighbourhood keeps within it.
+            let block_of: Option<Vec<u32>> = v.blocks.then(|| {
+                let mut ids = vec![0_u32; bw * bh];
+                let mut id = 0;
+                for p in &band.precincts {
+                    for b in &p.blocks {
+                        id += 1;
+                        for y in b.y0..b.y1 {
+                            let row = (y - band.y0) as usize * bw;
+                            for x in b.x0..b.x1 {
+                                ids[row + (x - band.x0) as usize] = id;
+                            }
+                        }
+                    }
+                }
+                ids
+            });
+            let mut hat = vec![0.0_f64; bw * bh];
+            for j in 0..bh {
+                for i in 0..bw {
+                    let k = j * bw + i;
+                    let same = |n: usize| block_of.as_ref().is_none_or(|ids| ids[n] == ids[k]);
+                    let (mut sum, mut count) = (0.0_f64, 0_u32);
+                    // The rows above: win_width of them, 2 win_width + 1 wide; then the row's
+                    // own win_width to the left (Figure E.3), within the band.
+                    let (c0, c1) = (i.saturating_sub(win), (i + win).min(bw - 1));
+                    for jj in j.saturating_sub(win)..j {
+                        for ii in c0..=c1 {
+                            let n = jj * bw + ii;
+                            if same(n) {
+                                sum += hat[n].abs().powf(v.beta);
+                                count += 1;
+                            }
+                        }
+                    }
+                    for ii in c0..i {
+                        let n = j * bw + ii;
+                        if same(n) {
+                            sum += hat[n].abs().powf(v.beta);
+                            count += 1;
+                        }
+                    }
+                    let weight = if count == 0 {
+                        1.0
+                    } else {
+                        1.0 + a * sum / f64::from(count)
+                    };
+                    let at = (oy + j) * w + ox + i;
+                    let z = f64::from(plane[at]);
+                    let q = ((z.abs() / delta).floor() as u64) & keep;
+                    hat[k] = (q as f64 * delta * weight).powf(inv_alpha);
+                    plane[at] = (z.signum() * (z.abs() * weight).powf(inv_alpha)) as f32;
+                }
+            }
+        }
+    }
+}
+
 /// A tile's decoded components, those not wanted `None`.
 type DecodedTile = Vec<Option<(TileComp, Samples)>>;
 
@@ -1066,6 +1158,10 @@ fn decode_tile(
             return Err(Error::Limit(format!("a {w} by {h} tile-component")));
         }
         let roi = params.roi[c];
+        let vms = params.vms[c];
+        if vms.is_some() && style.reversible {
+            return unsupported("visual masking (VMS) of a reversibly coded component");
+        }
         let ht = style.cb_style & 0x40 != 0;
         let mut jobs = Vec::new();
         for res in comp.res.iter().take(top + 1) {
@@ -1150,6 +1246,15 @@ fn decode_tile(
                         }
                     }
                 }
+            }
+            if let Some(v) = &vms {
+                apply_vms(
+                    &mut plane,
+                    w,
+                    &comp.res[..=top],
+                    v,
+                    cs.header.components[c].precision,
+                );
             }
             if let Some(k) = &style.kernel {
                 dwt::inverse_general(&mut plane, w, &comp.res[..=top], |x, cas| {

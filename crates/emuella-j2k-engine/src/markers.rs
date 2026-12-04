@@ -49,7 +49,6 @@ const EOC: u16 = 0xffd9;
 /// The Part 2 feature a marker the engine refuses stands for, where it is one.
 fn part2_refused(marker: u16) -> Option<&'static str> {
     Some(match marker {
-        VMS => "Part 2's visual masking (VMS)",
         QPD | QPC => "Part 2's precinct-dependent quantization (QPD or QPC)",
         _ => return None,
     })
@@ -62,6 +61,83 @@ fn refuse_marker<T>(marker: u16, place: &str) -> Result<T> {
         Some(feature) => unsupported(format!("{feature}, marker {marker:04X} in {place}")),
         None => unsupported(format!("marker {marker:04X} in {place}")),
     }
+}
+
+/// Part 2's visual masking of one component (T.801 A.3.2, Annex E).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Vms {
+    /// minlevel: the lowest resolution masked.
+    pub min_level: u8,
+    /// respect_block_boundaries: the neighbourhood kept within the code-block.
+    pub blocks: bool,
+    /// win_width.
+    pub width: u8,
+    /// bits_retained.
+    pub bits: u8,
+    pub alpha: f64,
+    pub beta: f64,
+}
+
+/// A VMS marker segment (Table A.22): Cvms (a component, or 65535 for all), Svms (minlevel,
+/// and respect_block_boundaries in the top bit), Wvms, Rvms, Avms and Bvms (α and β in 128ths).
+fn parse_vms(seg: &[u8]) -> Result<(u16, Vms)> {
+    if seg.len() != 7 {
+        return corrupt("a VMS marker segment of another length than 9");
+    }
+    let c = be16(seg, 0)?;
+    if (16384..65535).contains(&c) {
+        return corrupt(format!("VMS names component {c}, a reserved value"));
+    }
+    let (svms, w, r, a, b) = (seg[2], seg[3], seg[4], seg[5], seg[6]);
+    if svms & 0x7f > 32 || w > 8 {
+        return corrupt(format!(
+            "VMS with minlevel {} or win_width {w}",
+            svms & 0x7f
+        ));
+    }
+    if a == 0 {
+        // E-4 raises to 1/α.
+        return corrupt("VMS with α zero");
+    }
+    Ok((
+        c,
+        Vms {
+            min_level: svms & 0x7f,
+            blocks: svms & 0x80 != 0,
+            width: w,
+            bits: r,
+            alpha: f64::from(a) / 128.0,
+            beta: f64::from(b) / 128.0,
+        },
+    ))
+}
+
+/// Each component's VMS, a segment for it outranking one for all (A.3.2), over `base`.
+fn resolve_vms(
+    segs: &[(u16, Vms)],
+    base: &[Option<Vms>],
+    where_: &str,
+) -> Result<Vec<Option<Vms>>> {
+    let mut own: Vec<Option<Vms>> = vec![None; base.len()];
+    let mut all = None;
+    for &(c, v) in segs {
+        let slot = if c == 65535 {
+            &mut all
+        } else {
+            own.get_mut(usize::from(c))
+                .ok_or_else(|| Error::Corrupt(format!("VMS names component {c}, not given")))?
+        };
+        if slot.replace(v).is_some() {
+            return corrupt(format!(
+                "two VMS marker segments for one component in {where_}"
+            ));
+        }
+    }
+    Ok(own
+        .into_iter()
+        .zip(base)
+        .map(|(o, b)| o.or(all).or(*b))
+        .collect())
 }
 
 /// A DCO marker segment (T.801 A.3.1, Table A.21): Sdco, then one offset a component, 8-bit
@@ -389,6 +465,8 @@ pub(crate) struct MainParams {
     pub tables: Tables,
     /// Part 2's non-linear point transform of each component.
     pub nlt: Vec<Nlt>,
+    /// Part 2's visual masking of each component (VMS, Annex E), from the main header.
+    pub vms: Vec<Option<Vms>>,
 }
 
 /// Where one tile-part lies.
@@ -416,6 +494,9 @@ pub(crate) struct TileParams {
     pub part2_mct: Option<Vec<Vec<Collection>>>,
     /// The DC offsets in force for the tile: its first tile-part's DCO, else the main header's.
     pub dco: Option<Vec<f64>>,
+    /// Each component's visual masking for the tile: its first tile-part's VMS, else the main
+    /// header's.
+    pub vms: Vec<Option<Vms>>,
 }
 
 fn be16(b: &[u8], at: usize) -> Result<u16> {
@@ -1454,6 +1535,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     let mut mct_parts: Vec<SeriesPart> = Vec::new();
     let mut mcc_parts: Vec<SeriesPart> = Vec::new();
     let mut dco_seg: Option<Vec<u8>> = None;
+    let mut vms_segs: Vec<(u16, Vms)> = Vec::new();
     let mut tables = Tables::default();
     let mut cod_seg: Option<Vec<u8>> = None;
     let mut coc_segs: Vec<Vec<u8>> = Vec::new();
@@ -1541,6 +1623,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             }
             CAP | TLM | PLM | CRG | COM => {}
             NLT => nlt_segs.push(parse_nlt(&seg)?),
+            VMS => vms_segs.push(parse_vms(&seg)?),
             DCO if dco_seg.is_some() => return corrupt("two DCOs in the main header"),
             DCO => dco_seg = Some(seg.to_vec()),
             _ => return refuse_marker(marker, "the main header"),
@@ -1592,6 +1675,11 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     if dco.is_some() && part2_mct.as_ref().is_some_and(|s| !s.is_empty()) {
         return corrupt("a DCO with Part 2's multiple component transform");
     }
+    let vms = resolve_vms(
+        &vms_segs,
+        &vec![None; header.components.len()],
+        "the main header",
+    )?;
     let main_end = at;
     let qcd = qcd.ok_or_else(|| Error::Corrupt("the main header has no QCD".into()))?;
     if global.mct && header.components.len() < 3 {
@@ -1688,6 +1776,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             mcc_stages: stages,
             mco: stage_order,
             dco,
+            vms,
             tables,
             nlt,
         },
@@ -1718,6 +1807,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     let mut parts = 0;
     let (mut mct_parts, mut mcc_parts, mut tile_mco) = (Vec::new(), Vec::new(), None);
     let mut tile_dco: Option<Vec<f64>> = None;
+    let mut tile_vms: Vec<(u16, Vms)> = Vec::new();
     for (index, place) in cs.tile_parts.iter().enumerate() {
         if place.tile != tile {
             continue;
@@ -1750,6 +1840,8 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 COD => cod_seg = Some(seg.to_vec()),
                 COC => coc_segs.push(seg.to_vec()),
                 ADS if !first => return corrupt("an ADS in a tile's later tile-part"),
+                VMS if !first => return corrupt("a VMS in a tile's later tile-part"),
+                VMS => tile_vms.push(parse_vms(seg)?),
                 DCO if !first => return corrupt("a DCO in a tile's later tile-part"),
                 DCO if tile_dco.is_some() => return corrupt("two DCOs in a tile-part header"),
                 DCO => tile_dco = Some(parse_dco(seg, count)?),
@@ -1907,5 +1999,6 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         data,
         part2_mct,
         dco,
+        vms: resolve_vms(&tile_vms, &main.vms, "a tile-part header")?,
     })
 }

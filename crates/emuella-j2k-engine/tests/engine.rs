@@ -1334,7 +1334,8 @@ fn part2_features_it_does_not_read_are_refused() {
         &with_segment(&cs, 0xff70, &[0, 0, 0]),
         "a DCO of the wrong length",
     );
-    unsupported(&with_segment(&cs, 0xff71, &[0, 0]), "VMS");
+    // VMS is read (tests/vms.rs): a body of another length is corrupt.
+    corrupt(&with_segment(&cs, 0xff71, &[0, 0]), "a short VMS");
     // ADS is read: one of index 0, or whose strings run past its length, is corrupt.
     corrupt(&with_segment(&cs, 0xff73, &[0, 0, 0]), "ADS index 0");
     corrupt(&with_segment(&cs, 0xff73, &[1, 4, 0x55]), "a short ADS");

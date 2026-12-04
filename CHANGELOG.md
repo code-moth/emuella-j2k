@@ -8,6 +8,8 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's visual masking (VMS, T.801 Annex E), decoded: the inverse extended non-linearity
+  between dequantization and the inverse wavelet. Such codestreams were refused.
 - Part 2's trellis coded quantization (T.801 Annex D, quantization styles 9 and 10), decoded:
   the full trellis reconstruction for blocks decoded to the end, the approximate one
   otherwise. Such codestreams were refused.

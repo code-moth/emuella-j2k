@@ -184,7 +184,22 @@ unless Annex O's examples settle them.
         −3 −2 −1 and 0 1; D2's last Q reads 6 for 5 in Figure D.1); the levels and Figure D.1
         settle them.
       - Table D.3's r is printed "01,25"; read as 0.125.
-- [ ] Not implemented yet: visual masking (E), ROI shapes (L).
+- [x] ⚠ **Visual masking (VMS, A.3.2, Annex E). Decoded.** Main header and a tile's first
+      tile-part header, A.3.2's precedence (tile per component > tile all > main per
+      component > main all). E-4 with E-5 and E-6 between dequantization and the inverse
+      wavelet, sub-band by sub-band from minlevel up, in raster order; Figure E.3's causal
+      neighbourhood (win_width rows above, 2·win_width + 1 wide, and win_width to the left),
+      shrunk to the sub-band and, with respect_block_boundaries, to the code-block. The
+      engine's coefficients and steps are the standard's over gain_b (its steps leave the gain
+      out), so gain_b drops out of E-4 and E-6. Refused: α = 0 (corrupt: E-4 raises to 1/α), a
+      reversibly coded component (unsupported: Annex E is for irreversible filters).
+      Readings:
+      - A.3.2 says Lvms is "fixed at 7 bytes"; Table A.22 says 9. Seven bytes of fields plus
+        the length field's two is 9: both read as one.
+      - An empty neighbourhood (|φ| = 0, as for a band's first coefficient) gives w = 1.
+      - Cvms reserved range: Table A.23 prints 16 394–65 354; read as 16 384–65 534, as for
+        Cnlt.
+- [ ] Not implemented yet: ROI shapes (L).
 - [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though
