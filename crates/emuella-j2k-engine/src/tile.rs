@@ -1039,7 +1039,7 @@ fn decode_tile(
 
     // Part 2's multiple component transform, stage by stage in the order MCO gives.
     if params.global.part2_mct {
-        let Some(stages) = &cs.main.part2_mct else {
+        let Some(stages) = params.part2_mct.as_ref().or(cs.main.part2_mct.as_ref()) else {
             return corrupt("a tile asks for Part 2's component transform with no MCO");
         };
         if !stages.is_empty() {
@@ -1234,6 +1234,45 @@ fn transform_collection(
                         w.iter_mut().for_each(|v| *v += o);
                     }
                     Samples::Float(w)
+                })
+                .collect()
+        }
+        // J-4 to J-6: N steps each changing one component by its row's rounded sum over the
+        // others, a last one changing component N − 1 again and taking the sign of its scale,
+        // then the offsets. Each S + t/2 is rounded down after its scale, exactly.
+        Transform::Serm(array) => {
+            let mut p = ints()?;
+            let n = p.len();
+            if let Some(t) = array {
+                let t = |row: usize, i: usize| i128::from(t[row * n + i]);
+                let floor = |sum: i128, scale: i128| (2 * sum + scale).div_euclid(2 * scale);
+                for x in 0..len {
+                    let mut v: Vec<i128> = p.iter().map(|c| i128::from(c[x])).collect();
+                    for l in 0..n {
+                        let k = n - 1 - l;
+                        let sum: i128 = (0..n).filter(|&i| i != k).map(|i| t(l, i) * v[i]).sum();
+                        v[k] -= floor(sum, t(l, k));
+                    }
+                    // J-5: the sum over components 0 to N − 2 (the scale's own term left out).
+                    let scale = t(n, n - 1);
+                    let sum: i128 = (0..n - 1).map(|i| t(n, i) * v[i]).sum();
+                    v[n - 1] = scale.signum() * (v[n - 1] - floor(sum, scale.abs()));
+                    for (c, &w) in p.iter_mut().zip(&v) {
+                        c[x] = w.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32;
+                    }
+                }
+            }
+            p.into_iter()
+                .enumerate()
+                .map(|(j, mut c)| {
+                    let o = offset(j) as i64;
+                    if o != 0 {
+                        for v in &mut c {
+                            *v = (i64::from(*v) + o).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                                as i32;
+                        }
+                    }
+                    Samples::Int(c)
                 })
                 .collect()
         }

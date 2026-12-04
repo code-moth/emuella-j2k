@@ -168,6 +168,11 @@ pub(crate) enum Transform {
     /// Irreversible decorrelation (J.3.1.1.1): outputs by inputs, row by row; none for the
     /// identity.
     Decorrelation(Option<Vec<f64>>),
+    /// Reversible decorrelation (J.3.1.1.3, SERM): N + 1 rows of N integers, row by row, the
+    /// first N each changing one component (row l component N − 1 − l, scaled by its entry
+    /// there, a power of 2) and the last component N − 1 again, scaled by its last entry
+    /// (± a power of 2); none for the default rows.
+    Serm(Option<Vec<i64>>),
     /// Dependency (J.3.1.2): each output from its input, offset, and the outputs before it,
     /// weighted by the lower triangle row by row (t10, t20, t21, ...); where reversible, each
     /// row ends in its divisor (t11, t22, ...), a power of 2. None for no prediction.
@@ -291,6 +296,11 @@ pub(crate) struct MainParams {
     /// Part 2's multiple component transform: its stages in decoding order, by MCO, each its
     /// collections. None where there is no MCO; no stages where MCO states none.
     pub part2_mct: Option<Vec<Vec<Collection>>>,
+    /// What it was resolved from, for tile-part headers' MCT, MCC and MCO to override: the
+    /// arrays (index, type, elements), the stages (index, collections), MCO's order.
+    pub mct_arrays: Vec<(u8, u8, Vec<f64>)>,
+    pub mcc_stages: Vec<(u8, Vec<RawCollection>)>,
+    pub mco: Option<Vec<u8>>,
     /// Part 2's decompositions and kernels.
     pub tables: Tables,
     /// Part 2's non-linear point transform of each component.
@@ -317,6 +327,9 @@ pub(crate) struct TileParams {
     pub headers: Option<Vec<u8>>,
     /// The packet data, every tile-part's after its SOD marker.
     pub data: Vec<u8>,
+    /// Part 2's component transform stages, where the tile's first tile-part header has MCT,
+    /// MCC or MCO overriding the main header's; else the main header's stand.
+    pub part2_mct: Option<Vec<Vec<Collection>>>,
 }
 
 fn be16(b: &[u8], at: usize) -> Result<u16> {
@@ -859,14 +872,79 @@ fn parse_poc(seg: &[u8], count: usize) -> Result<Vec<Poc>> {
 
 /// An MCT marker segment: its index, its array type (0 dependency, 1 decorrelation, 2
 /// offset) and its elements as single precision. One segment to an array.
-fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f64>)> {
-    if be16(seg, 0)? != 0 {
-        return unsupported("an MCT array over several marker segments");
+/// One marker segment of an MCT or MCC series (A.3.7, A.3.8): Zmct/Zmcc, the series' key
+/// (Imct, or Imcc), Ymct/Ymcc and, for MCC, Qmcc (the first segment's only), its other bytes.
+type SeriesPart = (u16, u16, Option<(u16, u16)>, Vec<u8>);
+
+/// An MCT marker segment as a part of its series.
+fn mct_part(seg: &[u8]) -> Result<SeriesPart> {
+    let (z, imct) = (be16(seg, 0)?, be16(seg, 2)?);
+    Ok(if z == 0 {
+        (0, imct, Some((be16(seg, 4)?, 0)), seg[6..].to_vec())
+    } else {
+        (z, imct, None, seg[4..].to_vec())
+    })
+}
+
+/// An MCC marker segment as a part of its series.
+fn mcc_part(seg: &[u8]) -> Result<SeriesPart> {
+    let (z, imcc) = (be16(seg, 0)?, u16::from(byte(seg, 2)?));
+    Ok(if z == 0 {
+        (
+            0,
+            imcc,
+            Some((be16(seg, 3)?, be16(seg, 5)?)),
+            seg[7..].to_vec(),
+        )
+    } else {
+        (z, imcc, None, seg[3..].to_vec())
+    })
+}
+
+/// A header's series joined (A.3.7, A.3.8): the parts of each key in Z order 0 to Y, in the
+/// same header, their bytes appended; with the first part's Qmcc. Keys in first-part order.
+fn join_series(parts: Vec<SeriesPart>, what: &str) -> Result<Vec<(u16, u16, Vec<u8>)>> {
+    let mut done: Vec<(u16, u16, Vec<u8>)> = Vec::new();
+    // Series begun and not ended: key, the next Z, the last, Qmcc, the bytes so far.
+    let mut open: Vec<(u16, u16, u16, u16, Vec<u8>)> = Vec::new();
+    for (z, key, first, bytes) in parts {
+        match first {
+            Some((y, q)) => {
+                if open.iter().any(|o| o.0 == key) {
+                    return corrupt(format!("an {what} series begun again before it ended"));
+                }
+                if y == 0 {
+                    done.push((key, q, bytes));
+                } else {
+                    open.push((key, 1, y, q, bytes));
+                }
+            }
+            None => {
+                let Some(k) = open.iter().position(|o| o.0 == key) else {
+                    return corrupt(format!("an {what} marker segment {z} of no series"));
+                };
+                let o = &mut open[k];
+                if o.1 != z {
+                    return corrupt(format!("an {what} series out of order"));
+                }
+                o.4.extend_from_slice(&bytes);
+                o.1 += 1;
+                if z == o.2 {
+                    let (key, _, _, q, bytes) = open.remove(k);
+                    done.push((key, q, bytes));
+                }
+            }
+        }
     }
-    let imct = be16(seg, 2)?;
-    if be16(seg, 4)? != 0 {
-        return unsupported("an MCT array over several marker segments");
+    if !open.is_empty() {
+        return corrupt(format!("an {what} series cut short"));
     }
+    Ok(done)
+}
+
+/// An MCT array from its series' Imct and joined bytes: its index, its array type (0
+/// dependency, 1 decorrelation, 2 offsets) and its elements.
+fn mct_array(imct: u16, data: &[u8]) -> Result<(u8, u8, Vec<f64>)> {
     let (index, kind, element) = (
         (imct & 0xff) as u8,
         ((imct >> 8) & 3) as u8,
@@ -875,7 +953,6 @@ fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f64>)> {
     if kind == 3 {
         return corrupt("an MCT array of type 3 (a reserved value)");
     }
-    let data = &seg[6..];
     let size = [2, 4, 4, 8][usize::from(element)];
     if !data.len().is_multiple_of(size) {
         return corrupt("an MCT array whose bytes are not a whole number of elements");
@@ -894,7 +971,8 @@ fn parse_mct(seg: &[u8]) -> Result<(u8, u8, Vec<f64>)> {
 
 /// One component collection as MCC states it (T.801 Table A.34): Xmcc's type, the input and
 /// output components, Tmcc, and Omcc for a wavelet-based transform.
-struct RawCollection {
+#[derive(Debug, Clone)]
+pub(crate) struct RawCollection {
     kind: u8,
     inputs: Vec<usize>,
     outputs: Vec<usize>,
@@ -902,14 +980,9 @@ struct RawCollection {
     origin: u32,
 }
 
-/// An MCC marker segment: its index and its collections.
-fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<RawCollection>)> {
-    if be16(seg, 0)? != 0 || be16(seg, 3)? != 0 {
-        return unsupported("an MCC stage over several marker segments");
-    }
-    let index = byte(seg, 2)?;
-    let count = be16(seg, 5)?;
-    let mut at = 7;
+/// An MCC stage from its series' index, Qmcc and joined bytes: its collections.
+fn mcc_stage(index: u8, count: u16, seg: &[u8]) -> Result<(u8, Vec<RawCollection>)> {
+    let mut at = 0;
     let mut out = Vec::new();
     let list = |at: &mut usize| -> Result<Vec<usize>> {
         let n = be16(seg, *at)?;
@@ -957,6 +1030,56 @@ fn parse_mcc(seg: &[u8]) -> Result<(u8, Vec<RawCollection>)> {
     Ok((index, out))
 }
 
+/// A header's MCT arrays, its series joined.
+fn arrays_of(parts: Vec<SeriesPart>) -> Result<Vec<(u8, u8, Vec<f64>)>> {
+    join_series(parts, "MCT")?
+        .into_iter()
+        .map(|(imct, _, data)| mct_array(imct, &data))
+        .collect()
+}
+
+/// A header's MCC stages, its series joined.
+fn stages_of(parts: Vec<SeriesPart>) -> Result<Vec<(u8, Vec<RawCollection>)>> {
+    join_series(parts, "MCC")?
+        .into_iter()
+        .map(|(index, q, data)| mcc_stage(index as u8, q, &data))
+        .collect()
+}
+
+/// MCO's stages, each its MCC's collections resolved against the arrays: the decoding order.
+fn resolve_stages(
+    order: &[u8],
+    stages: &[(u8, Vec<RawCollection>)],
+    arrays: &[(u8, u8, Vec<f64>)],
+    tables: &Tables,
+    n: usize,
+) -> Result<Vec<Vec<Collection>>> {
+    let mut out = Vec::with_capacity(order.len());
+    for (k, &i) in order.iter().enumerate() {
+        let (_, collections) = stages.iter().find(|s| s.0 == i).ok_or_else(|| {
+            Error::Corrupt(format!("MCO names MCC stage {i}, which is not given"))
+        })?;
+        let stage = collections
+            .iter()
+            .map(|raw| resolve_collection(raw, arrays, tables))
+            .collect::<Result<Vec<_>>>()?;
+        // The first stage's inputs are the codestream's components (J.2.2).
+        if k == 0 && stage.iter().flat_map(|c| &c.inputs).any(|&c| c >= n) {
+            return corrupt("MCC names a component SIZ does not state");
+        }
+        let mut written = std::collections::HashSet::new();
+        if !stage
+            .iter()
+            .flat_map(|c| &c.outputs)
+            .all(|&c| written.insert(c))
+        {
+            return corrupt("an MCC stage writing one component twice");
+        }
+        out.push(stage);
+    }
+    Ok(out)
+}
+
 /// A stage's collection as its transform reads it (T.801 J.3), its arrays found by index and
 /// type among the main header's MCT segments and its kernel among its ATK segments.
 fn resolve_collection(
@@ -989,95 +1112,134 @@ fn resolve_collection(
     if offsets.as_ref().is_some_and(|v| v.len() < m) {
         return corrupt("MCT offsets fewer than the outputs");
     }
-    let transform = match raw.kind {
-        1 => {
-            if raw.t & 0x1_0000 != 0 {
-                return unsupported("Part 2's reversible decorrelation transform (J.3.1.1.3)");
-            }
-            let matrix = array(raw.t, 1)?;
-            if matrix.as_ref().is_some_and(|t| t.len() != n * m) || (matrix.is_none() && n != m) {
-                return corrupt("an MCT matrix of another size than its components");
-            }
-            Transform::Decorrelation(matrix)
-        }
-        0 => {
-            let reversible = raw.t & 0x1_0000 != 0;
-            if n != m {
-                return corrupt("a dependency transform of another number of outputs than inputs");
-            }
-            let array = array(raw.t, 0)?;
-            if let Some(a) = &array {
-                let want = if reversible {
-                    m * (m + 1) / 2 - 1
-                } else {
-                    m * (m - 1) / 2
-                };
-                if a.len() != want {
-                    return corrupt(format!(
-                        "a dependency array of {} elements for {m} components",
-                        a.len()
-                    ));
-                }
-                if reversible {
-                    if !integral(a) {
-                        return corrupt("a reversible dependency array of other than integers");
+    let transform = 'serm: {
+        match raw.kind {
+            1 => {
+                if raw.t & 0x1_0000 != 0 {
+                    if n != m {
+                        return corrupt(
+                            "a reversible decorrelation transform of another number of outputs \
+                         than inputs",
+                        );
                     }
-                    // Each row's divisor, t_ii, the last of its row.
-                    let mut at = 0;
-                    for i in 1..m {
-                        at += i + 1;
-                        let d = a[at - 1];
-                        if !(d >= 1.0 && (d as u64).is_power_of_two()) {
-                            return corrupt(format!(
-                                "a reversible dependency divisor of {d}, not a power of 2"
-                            ));
+                    let Some(t) = array(raw.t, 1)? else {
+                        if offsets.as_ref().is_some_and(|o| !integral(o)) {
+                            return corrupt(
+                                "a reversible transform's offsets of other than integers",
+                            );
+                        }
+                        break 'serm Transform::Serm(None);
+                    };
+                    if t.len() != (n + 1) * n || !integral(&t) {
+                        return corrupt(format!(
+                            "a reversible decorrelation array of {} elements for {n} components, \
+                         or of other than integers",
+                            t.len()
+                        ));
+                    }
+                    let t: Vec<i64> = t.iter().map(|&x| x as i64).collect();
+                    // Each row's scale: t_l(N−1−l) a power of 2, t_N(N−1) ± one (J.3.1.1.3).
+                    let power = |x: i64| x >= 1 && (x as u64).is_power_of_two();
+                    if (0..n).any(|l| !power(t[l * n + n - 1 - l]))
+                        || !power(t[n * n + n - 1].abs())
+                    {
+                        return corrupt("a reversible decorrelation scale other than a power of 2");
+                    }
+                    if offsets.as_ref().is_some_and(|o| !integral(o)) {
+                        return corrupt("a reversible transform's offsets of other than integers");
+                    }
+                    break 'serm Transform::Serm(Some(t));
+                }
+                let matrix = array(raw.t, 1)?;
+                if matrix.as_ref().is_some_and(|t| t.len() != n * m) || (matrix.is_none() && n != m)
+                {
+                    return corrupt("an MCT matrix of another size than its components");
+                }
+                Transform::Decorrelation(matrix)
+            }
+            0 => {
+                let reversible = raw.t & 0x1_0000 != 0;
+                if n != m {
+                    return corrupt(
+                        "a dependency transform of another number of outputs than inputs",
+                    );
+                }
+                let array = array(raw.t, 0)?;
+                if let Some(a) = &array {
+                    let want = if reversible {
+                        m * (m + 1) / 2 - 1
+                    } else {
+                        m * (m - 1) / 2
+                    };
+                    if a.len() != want {
+                        return corrupt(format!(
+                            "a dependency array of {} elements for {m} components",
+                            a.len()
+                        ));
+                    }
+                    if reversible {
+                        if !integral(a) {
+                            return corrupt("a reversible dependency array of other than integers");
+                        }
+                        // Each row's divisor, t_ii, the last of its row.
+                        let mut at = 0;
+                        for i in 1..m {
+                            at += i + 1;
+                            let d = a[at - 1];
+                            if !(d >= 1.0 && (d as u64).is_power_of_two()) {
+                                return corrupt(format!(
+                                    "a reversible dependency divisor of {d}, not a power of 2"
+                                ));
+                            }
                         }
                     }
                 }
+                if reversible && offsets.as_ref().is_some_and(|o| !integral(o)) {
+                    return corrupt("a reversible transform's offsets of other than integers");
+                }
+                Transform::Dependency { array, reversible }
             }
-            if reversible && offsets.as_ref().is_some_and(|o| !integral(o)) {
-                return corrupt("a reversible transform's offsets of other than integers");
+            3 => {
+                if n != m {
+                    return corrupt("a wavelet transform of another number of outputs than inputs");
+                }
+                let levels = ((raw.t >> 16) & 0x3f) as u8;
+                if levels > 32 {
+                    return corrupt(format!("a component wavelet transform of {levels} levels"));
+                }
+                let kernel = match (raw.t & 0xff) as u8 {
+                    0 => ComponentKernel::Irreversible97,
+                    1 => ComponentKernel::Reversible53,
+                    k => ComponentKernel::Atk(
+                        tables
+                            .atk
+                            .iter()
+                            .find(|a| a.index == k)
+                            .cloned()
+                            .ok_or_else(|| {
+                                Error::Corrupt(format!("MCC names ATK {k}, not given"))
+                            })?,
+                    ),
+                };
+                let reversible = match &kernel {
+                    ComponentKernel::Irreversible97 => false,
+                    ComponentKernel::Reversible53 => true,
+                    ComponentKernel::Atk(k) => k.reversible,
+                };
+                if reversible && offsets.as_ref().is_some_and(|o| !integral(o)) {
+                    return corrupt("a reversible transform's offsets of other than integers");
+                }
+                if u64::from(raw.origin) + m as u64 > u64::from(u32::MAX) + 1 {
+                    return corrupt("a component wavelet transform past the reference grid");
+                }
+                Transform::Wavelet {
+                    kernel,
+                    levels,
+                    origin: raw.origin,
+                }
             }
-            Transform::Dependency { array, reversible }
+            _ => return corrupt("an MCC collection of type 2 (a reserved value)"),
         }
-        3 => {
-            if n != m {
-                return corrupt("a wavelet transform of another number of outputs than inputs");
-            }
-            let levels = ((raw.t >> 16) & 0x3f) as u8;
-            if levels > 32 {
-                return corrupt(format!("a component wavelet transform of {levels} levels"));
-            }
-            let kernel = match (raw.t & 0xff) as u8 {
-                0 => ComponentKernel::Irreversible97,
-                1 => ComponentKernel::Reversible53,
-                k => ComponentKernel::Atk(
-                    tables
-                        .atk
-                        .iter()
-                        .find(|a| a.index == k)
-                        .cloned()
-                        .ok_or_else(|| Error::Corrupt(format!("MCC names ATK {k}, not given")))?,
-                ),
-            };
-            let reversible = match &kernel {
-                ComponentKernel::Irreversible97 => false,
-                ComponentKernel::Reversible53 => true,
-                ComponentKernel::Atk(k) => k.reversible,
-            };
-            if reversible && offsets.as_ref().is_some_and(|o| !integral(o)) {
-                return corrupt("a reversible transform's offsets of other than integers");
-            }
-            if u64::from(raw.origin) + m as u64 > u64::from(u32::MAX) + 1 {
-                return corrupt("a component wavelet transform past the reference grid");
-            }
-            Transform::Wavelet {
-                kernel,
-                levels,
-                origin: raw.origin,
-            }
-        }
-        _ => return corrupt("an MCC collection of type 2 (a reserved value)"),
     };
     Ok(Collection {
         inputs: raw.inputs.clone(),
@@ -1103,11 +1265,11 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     let mut roi = Vec::new();
     let mut poc = Vec::new();
     let mut ppm: Vec<(u8, Vec<u8>)> = Vec::new();
-    let mut arrays: Vec<(u8, u8, Vec<f64>)> = Vec::new();
+    let mut mct_parts: Vec<SeriesPart> = Vec::new();
+    let mut mcc_parts: Vec<SeriesPart> = Vec::new();
     let mut tables = Tables::default();
     let mut cod_seg: Option<Vec<u8>> = None;
     let mut coc_segs: Vec<Vec<u8>> = Vec::new();
-    let mut stages: Vec<(u8, Vec<RawCollection>)> = Vec::new();
     let mut stage_order: Option<Vec<u8>> = None;
     let mut depths: Option<Vec<u8>> = None;
     let mut nlt_segs: Vec<(u16, u8, Nlt)> = Vec::new();
@@ -1166,8 +1328,8 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             }
             POC => poc = parse_poc(&seg, count)?,
             PPM => ppm.push((byte(&seg, 0)?, seg[1..].to_vec())),
-            MCT => arrays.push(parse_mct(&seg)?),
-            MCC => stages.push(parse_mcc(&seg)?),
+            MCT => mct_parts.push(mct_part(&seg)?),
+            MCC => mcc_parts.push(mcc_part(&seg)?),
             MCO => {
                 let n = usize::from(byte(&seg, 0)?);
                 stage_order = Some(
@@ -1212,7 +1374,12 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     // The component bit depths CBD states are the output's, after the transform.
     if let Some(d) = depths {
         if d.len() != header.components.len() {
-            return corrupt("CBD states another number of components than SIZ");
+            // Allowed (CBD lists the components the stages create), but output components
+            // SIZ does not describe are not made.
+            return unsupported(
+                "a CBD stating another number of components than SIZ (output components \
+                 SIZ does not describe)",
+            );
         }
         for (c, b) in header.components.iter_mut().zip(d) {
             c.precision = u32::from(b & 0x7f) + 1;
@@ -1220,36 +1387,12 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         }
     }
     let nlt = resolve_nlt(&nlt_segs, &header.components)?;
-    let part2_mct = match stage_order {
-        None => None,
-        Some(order) => {
-            let n = header.components.len();
-            let mut out = Vec::with_capacity(order.len());
-            for (k, i) in order.into_iter().enumerate() {
-                let (_, collections) = stages.iter().find(|s| s.0 == i).ok_or_else(|| {
-                    Error::Corrupt(format!("MCO names MCC stage {i}, which is not given"))
-                })?;
-                let stage = collections
-                    .iter()
-                    .map(|raw| resolve_collection(raw, &arrays, &tables))
-                    .collect::<Result<Vec<_>>>()?;
-                // The first stage's inputs are the codestream's components (J.2.2).
-                if k == 0 && stage.iter().flat_map(|c| &c.inputs).any(|&c| c >= n) {
-                    return corrupt("MCC names a component SIZ does not state");
-                }
-                let mut written = std::collections::HashSet::new();
-                if !stage
-                    .iter()
-                    .flat_map(|c| &c.outputs)
-                    .all(|&c| written.insert(c))
-                {
-                    return corrupt("an MCC stage writing one component twice");
-                }
-                out.push(stage);
-            }
-            Some(out)
-        }
-    };
+    let arrays = arrays_of(mct_parts)?;
+    let stages = stages_of(mcc_parts)?;
+    let part2_mct = stage_order
+        .as_ref()
+        .map(|order| resolve_stages(order, &stages, &arrays, &tables, header.components.len()))
+        .transpose()?;
     if global.part2_mct && part2_mct.is_none() {
         return corrupt("COD asks for Part 2's component transform with no MCO");
     }
@@ -1345,6 +1488,9 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             poc,
             ppm,
             part2_mct,
+            mct_arrays: arrays,
+            mcc_stages: stages,
+            mco: stage_order,
             tables,
             nlt,
         },
@@ -1373,6 +1519,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     let mut packed_ppm: Option<Vec<u8>> = None;
     let mut data = Vec::new();
     let mut parts = 0;
+    let (mut mct_parts, mut mcc_parts, mut tile_mco) = (Vec::new(), Vec::new(), None);
     for (index, place) in cs.tile_parts.iter().enumerate() {
         if place.tile != tile {
             continue;
@@ -1405,6 +1552,20 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 COD => cod_seg = Some(seg.to_vec()),
                 COC => coc_segs.push(seg.to_vec()),
                 ADS if !first => return corrupt("an ADS in a tile's later tile-part"),
+                MCT | MCC | MCO if !first => {
+                    return corrupt("a component transform segment in a tile's later tile-part");
+                }
+                MCT => mct_parts.push(mct_part(seg)?),
+                MCC => mcc_parts.push(mcc_part(seg)?),
+                MCO if tile_mco.is_some() => return corrupt("two MCOs in a tile-part header"),
+                MCO => {
+                    let n = usize::from(byte(seg, 0)?);
+                    tile_mco = Some(
+                        (0..n)
+                            .map(|k| byte(seg, 1 + k))
+                            .collect::<Result<Vec<_>>>()?,
+                    );
+                }
                 ADS => {
                     let a = parse_ads(seg)?;
                     tables.ads.retain(|b| b.index != a.index);
@@ -1486,6 +1647,36 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 .unwrap_or_else(|| main.qcd.clone())
         })
         .collect();
+    // A tile's MCT and MCC override the main header's of the same index (and, for MCT, type:
+    // Imct's low ten bits), its MCO the main header's order (A.3.7 to A.3.9).
+    let part2_mct = if mct_parts.is_empty() && mcc_parts.is_empty() && tile_mco.is_none() {
+        None
+    } else {
+        let mut arrays = main.mct_arrays.clone();
+        for a in arrays_of(mct_parts)? {
+            arrays.retain(|b| (b.0, b.1) != (a.0, a.1));
+            arrays.push(a);
+        }
+        let mut stages = main.mcc_stages.clone();
+        for st in stages_of(mcc_parts)? {
+            stages.retain(|b| b.0 != st.0);
+            stages.push(st);
+        }
+        let order = tile_mco.or_else(|| main.mco.clone()).ok_or_else(|| {
+            Error::Corrupt("a tile's component transform segments with no MCO".into())
+        })?;
+        let tile_stages = resolve_stages(&order, &stages, &arrays, &tables, count)?;
+        // The components are level shifted or not by the main header's stages, for the whole
+        // image: a tile that turns them on or off is not decoded.
+        let main_some = main.part2_mct.as_ref().is_some_and(|s| !s.is_empty());
+        if main_some != !tile_stages.is_empty() {
+            return unsupported(
+                "a tile whose MCO turns Part 2's component transform on or off against the \
+                 main header's",
+            );
+        }
+        Some(tile_stages)
+    };
     let headers = if !ppt.is_empty() {
         if packed_ppm.is_some() {
             return corrupt("both PPM and PPT");
@@ -1503,5 +1694,6 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         poc: poc.unwrap_or_else(|| main.poc.clone()),
         headers,
         data,
+        part2_mct,
     })
 }

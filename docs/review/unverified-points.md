@@ -117,18 +117,34 @@ unless Annex O's examples settle them.
         another.
       - The wavelet-based transform's subbands use the standard's normalization (1/K on the
         highs), unlike the spatial transform's, where the engine folds the subband gain in.
+- [x] ⚠ **SERM, the reversible decorrelation transform (J.3.1.1.3, J-4 to J-6). Decoded.**
+      (N + 1)·N integer coefficients, row by row; row l (l < N) changes component N − 1 − l
+      by −⌊S_l / t_l(N−1−l)⌋, S_l = Σ_{i ≠ N−1−l} t_li·P_i + t_l(N−1−l)/2; row N changes
+      component N − 1 to sgn(t)·(P − ⌊S_N/|t|⌋), then the offsets. Index 0 is the identity.
+      Scales must be powers of 2 (row N's ± one), else corrupt. Exact integer arithmetic
+      (i128, ⌊(2S + t)/(2t)⌋). Readings:
+      - J-4 prints ⌊S₁/t₁(N−1−l)⌋; read as ⌊S_l/t_l(N−1−l)⌋.
+      - J-5 prints its sum to i = N − 1, which takes in the scale's own coefficient; read
+        to N − 2, as the forward J-8 is, the only reading that reproduces O.3.2's steps.
+      - **O.3.2 disagrees with J-5 on one rounding.** Its inverse array [119 603 256;
+        −5 256 −178; 256 −420 145; −105 605 −256] and J-4 reproduce its intermediate
+        values (66, 87, 136), but J-5 as printed (+|t|/2 = +128) then gives W₂ = **84**, where
+        the example says 83: its figures round the last step with −128 (S₀ = 38227 is the
+        sum minus 128; it also prints 105 for −105 and +|−256|/2). J-5 and J-8 as printed
+        invert each other exactly, so the decoder follows J-5 and gives (136, 87, 84). The
+        test pins both facts. Worth checking against Kakadu.
+      - MCT, MCC and MCO in a tile's first tile-part header override the main header's
+        (A.3.7–A.3.9; MCT by Imct's low ten bits, Cor. 4); MCT and MCC series (Zmct/Ymct,
+        Zmcc/Ymcc/Qmcc) are joined in Z order within one header. **Done.** A tile whose MCO
+        turns the transform on or off against the main header is refused: the components'
+        level shifts are decided once for the image.
+      - CBD with another count than SIZ (A.3.6: the components "in the order in which they
+        are created") is allowed; now refused as unsupported (it was corrupt), since output
+        components SIZ does not describe are not made.
 - [ ] Not implemented yet: DCO (Annex B), variable scalar and TCQ quantization (C, D),
-      visual masking (E), NLT gamma and table types (K), ROI shapes (L), the reversible
-      decorrelation component transform (J.3.1.1.3). Notes from 2021 for when they are:
-      - SERM (J.3.1.1.3) has a worked vector in O.3.2: the inverse array, in MCT order,
-        [119 603 256; −5 256 −178; 256 −420 145; −105 605 −256] (scale 256 a row, offsets 0)
-        takes C = (31, 41, 177) back to W = (136, 87, 83). The decoder subtracts the
-        off-diagonal sums (O.3.2).
+      visual masking (E), NLT gamma and table types (K), ROI shapes (L). Notes from 2021:
       - DCO values that are IEEE floats are big-endian (Cor. 4, Table A.21). DCO shall not be
         used with the multiple component transform (Table A.2, note b).
-      - MCT/MCC in tile-part headers and series of segments (Zmct/Ymct, Zmcc/Ymcc) are
-        specified in A.3.7/A.3.8; a tile MCT overrides the main one when Imct's low ten bits
-        match (Cor. 4).
 - [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though

@@ -8,6 +8,11 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's reversible decorrelation component transform (SERM, T.801 J.3.1.1.3), decoded in
+  exact integer arithmetic. J-5 is followed as printed; T.801's worked example (O.3.2) rounds
+  its last step otherwise (see the review checklist).
+- MCT and MCC marker segments in series (Zmct/Ymct, Zmcc/Ymcc), and MCT, MCC and MCO in a
+  tile's first tile-part header, overriding the main header's. Such codestreams were refused.
 - JPX instruction rotation (ROT, T.801 Table M.40bis), read, rendered and written:
   `Instruction::rotation` (`Rotation`: quarter turns clockwise, then a flip), applied after
   cropping and before scaling. Such instruction sets were refused.
@@ -61,6 +66,8 @@ brackets are pull requests in the original development repository, which is not 
   extensions the decoder refuses, speed work and the crates.io release.
 
 ### Changed
+- A CBD stating another number of components than SIZ is refused as unsupported, not
+  corrupt: the standard allows it.
 - HTJ2K cleanup decoding is faster: each quad row's codewords, MEL events and UVLC values
   are decoded before its MagSgn bits, the UVLC prefixes of a quad pair come from one table,
   each quad's magnitude bits are read with one refill check, and the bit readers test eight

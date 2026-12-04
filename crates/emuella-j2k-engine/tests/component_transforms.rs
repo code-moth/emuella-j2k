@@ -453,11 +453,6 @@ fn component_transforms_it_cannot_read_are_refused() {
             }],
         )
     };
-    let unsupported =
-        |added: &[(u16, Vec<u8>)], what: &str| match decoded(&with_transform(&cs, added, 2)) {
-            Err(Error::Unsupported(m)) => assert!(m.contains(what), "{what}: {m}"),
-            other => panic!("{what}: {:?}", other.map(|_| ())),
-        };
     let corrupt = |added: &[(u16, Vec<u8>)], what: &str| {
         assert!(
             matches!(
@@ -467,8 +462,20 @@ fn component_transforms_it_cannot_read_are_refused() {
             "{what}"
         )
     };
-    // The reversible decorrelation (SERM), not read yet.
-    unsupported(&[one(1, 0x01_00_00), mco(&[1])], "reversible decorrelation");
+    // SERM: an array of another size, a scale not a power of 2, fewer outputs than inputs.
+    corrupt(
+        &[mct(1, 1, &[1.0; 9], false), one(1, 0x01_00_01), mco(&[1])],
+        "a SERM array of 9 elements for 3 components",
+    );
+    let mut scale3 = vec![0.0; 12];
+    for (row, col) in [(0, 2), (1, 1), (2, 0), (3, 2)] {
+        scale3[row * 3 + col] = 1.0;
+    }
+    scale3[3 * 3 + 2] = 3.0;
+    corrupt(
+        &[mct(1, 1, &scale3, false), one(1, 0x01_00_01), mco(&[1])],
+        "a SERM scale of 3",
+    );
     // A dependency array of the wrong size; a divisor not a power of 2; an MCC type 2.
     corrupt(
         &[mct(1, 0, &[1.0, 2.0], false), one(0, 0x00_00_01), mco(&[1])],
@@ -489,4 +496,342 @@ fn component_transforms_it_cannot_read_are_refused() {
     let (cod, _, _) = *segments(&bad).iter().find(|s| s.1 == 0xff52).unwrap();
     bad[cod + 8] = 3;
     assert!(matches!(decoded(&bad), Err(Error::Corrupt(_))));
+}
+
+/// A lossless codestream of `planes`, `precision` bits, signed or not, no colour transform.
+fn codestream_of(planes: &[Vec<i32>], precision: u32, signed: bool) -> Vec<u8> {
+    let input: Vec<_> = planes
+        .iter()
+        .map(|s| EncodeComponent {
+            samples: s,
+            precision,
+            signed,
+            dx: 1,
+            dy: 1,
+        })
+        .collect();
+    emuella_j2k_engine::encode(
+        &input,
+        &EncodeParams {
+            width: W,
+            height: H,
+            levels: 2,
+            mct: false,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+
+/// The inverse SERM array of T.801 O.3.2 (rows for inverse processing, raster order).
+const SERM: [[i64; 3]; 4] = [
+    [119, 603, 256],
+    [-5, 256, -178],
+    [256, -420, 145],
+    [-105, 605, -256],
+];
+
+/// J-4 to J-6 worked here in floating point (exact at these sizes): row l changes component
+/// N − 1 − l by −⌊(S + t/2) / t⌋, S over the others; row N changes component N − 1 to
+/// sgn(t)·(P − ⌊(S + |t|/2) / |t|⌋), S over components 0 to N − 2; then the offsets.
+fn serm_inverse(c: &[i64], t: &[[i64; 3]], o: &[i64]) -> Vec<i64> {
+    let n = c.len();
+    let mut p: Vec<f64> = c.iter().map(|&v| v as f64).collect();
+    for (l, row) in t.iter().enumerate().take(n) {
+        let k = n - 1 - l;
+        let s: f64 = (0..n)
+            .filter(|&i| i != k)
+            .map(|i| row[i] as f64 * p[i])
+            .sum();
+        let scale = row[k] as f64;
+        p[k] -= ((s + scale / 2.0) / scale).floor();
+    }
+    let scale = t[n][n - 1] as f64;
+    let s: f64 = (0..n - 1).map(|i| t[n][i] as f64 * p[i]).sum();
+    p[n - 1] = scale.signum() * (p[n - 1] - ((s + scale.abs() / 2.0) / scale.abs()).floor());
+    p.iter().zip(o).map(|(&v, &o)| v as i64 + o).collect()
+}
+
+/// The forward SERM the inverse undoes: its steps in reverse order, each adding back what the
+/// inverse step takes away (O.3.2: "reversing the order of the stages").
+fn serm_forward(w: &[i64], t: &[[i64; 3]], o: &[i64]) -> Vec<i64> {
+    let n = w.len();
+    let mut p: Vec<i64> = w.iter().zip(o).map(|(&v, &o)| v - o).collect();
+    let floor = |s: i64, scale: i64| (2 * s + scale).div_euclid(2 * scale);
+    let scale = t[n][n - 1];
+    let s: i64 = (0..n - 1).map(|i| t[n][i] * p[i]).sum();
+    // P' = sgn(t)·(P − f) inverted: P = sgn(t)·P' + f.
+    p[n - 1] = scale.signum() * p[n - 1] + floor(s, scale.abs());
+    for l in (0..n).rev() {
+        let k = n - 1 - l;
+        let s: i64 = (0..n).filter(|&i| i != k).map(|i| t[l][i] * p[i]).sum();
+        p[k] += floor(s, t[l][k]);
+    }
+    p
+}
+
+fn serm_segments(offsets: Option<&[f64]>) -> Vec<(u16, Vec<u8>)> {
+    let flat: Vec<f64> = SERM.iter().flatten().map(|&v| v as f64).collect();
+    let mut added = vec![mct(1, 1, &flat, false)];
+    let mut t = 0x01_00_01;
+    if let Some(o) = offsets {
+        added.push(mct(2, 2, o, false));
+        t |= 0x00_02_00;
+    }
+    added.push(mcc(
+        1,
+        &[Coll {
+            kind: 1,
+            inputs: vec![0, 1, 2],
+            outputs: vec![0, 1, 2],
+            t,
+            origin: None,
+        }],
+    ));
+    added.push(mco(&[1]));
+    added
+}
+
+/// T.801 O.3.2's sample: its inverse steps J-4 give the example's 66, 87 and 136. Its last
+/// step, J-5 as printed (+|t|/2), gives 84, where the example's figures (S = 38227, rounded
+/// with −128) give 83; see docs/review/unverified-points.md.
+#[test]
+fn reversible_decorrelation_example() {
+    let c = [31_i64, 41, 177];
+    assert_eq!(serm_inverse(&c, &SERM, &[0, 0, 0]), vec![136, 87, 84]);
+    // 10-bit unsigned components, C + 512 each, so the codestream components are C.
+    let planes: Vec<Vec<i32>> = c
+        .iter()
+        .map(|&v| vec![v as i32 + 512; (W * H) as usize])
+        .collect();
+    let cs = codestream_of(&planes, 10, false);
+    let got = decoded(&with_transform(&cs, &serm_segments(None), 2)).unwrap();
+    for (g, w) in got.iter().zip([136, 87, 84]) {
+        assert!(g.iter().all(|&v| v == w), "{w}: {:?}", &g[..4]);
+    }
+    // The forward steps written here invert J-4 to J-6 on this sample.
+    assert_eq!(serm_forward(&[136, 87, 84], &SERM, &[0, 0, 0]), c.to_vec());
+}
+
+/// SERM with offsets over every sample of patterned components, against J-4 to J-6 worked
+/// above; and the forward transform's output, coded, decoded back to its input exactly.
+#[test]
+fn reversible_decorrelation_transform() {
+    let planes = components(3);
+    let o = [40_i64, -7, 300];
+    let cs = codestream(&planes);
+    let got = decoded(&with_transform(
+        &cs,
+        &serm_segments(Some(&[40.0, -7.0, 300.0])),
+        2,
+    ))
+    .unwrap();
+    let c = codestream_components(&planes);
+    for i in 0..(W * H) as usize {
+        let want = serm_inverse(&[c[0][i], c[1][i], c[2][i]], &SERM, &o);
+        for k in 0..3 {
+            // 8-bit unsigned output, clamped.
+            assert_eq!(
+                i64::from(got[k][i]),
+                want[k].clamp(0, 255),
+                "sample {i}, {k}"
+            );
+        }
+    }
+    // Reversible: W in 0 to 255 through the forward SERM, its C coded as signed 16-bit
+    // components, decoded back to W.
+    let w = components(3);
+    let mut coded = vec![Vec::new(); 3];
+    for i in 0..(W * H) as usize {
+        let sample: Vec<i64> = w.iter().map(|p| i64::from(p[i])).collect();
+        let c = serm_forward(&sample, &SERM, &o);
+        assert_eq!(serm_inverse(&c, &SERM, &o), sample);
+        for (k, v) in c.into_iter().enumerate() {
+            coded[k].push(i32::try_from(v).unwrap());
+        }
+    }
+    let cs = codestream_of(&coded, 16, true);
+    let got = decoded(&with_transform(
+        &cs,
+        &serm_segments(Some(&[40.0, -7.0, 300.0])),
+        2,
+    ))
+    .unwrap();
+    assert_eq!(got, w);
+}
+
+/// `seg` (an MCT or MCC as `mct` and `mcc` make them, one segment) split into a series of
+/// `parts` marker segments (A.3.7, A.3.8): the first keeps its fields with Ymct/Ymcc set, the
+/// rest carry Z and the index before their share of the bytes after the fields.
+fn series(seg: &(u16, Vec<u8>), parts: usize) -> Vec<(u16, Vec<u8>)> {
+    let (marker, body) = seg;
+    // MCT: Z(2) Imct(2) Y(2); MCC: Z(2) Imcc(1) Y(2) Q(2).
+    let (key, fields) = if *marker == 0xff74 {
+        (body[2..4].to_vec(), 6)
+    } else {
+        (body[2..3].to_vec(), 7)
+    };
+    let y_at = 2 + key.len();
+    let rest = &body[fields..];
+    let size = rest.len().div_ceil(parts);
+    rest.chunks(size)
+        .enumerate()
+        .map(|(z, chunk)| {
+            let mut b = (z as u16).to_be_bytes().to_vec();
+            b.extend_from_slice(&key);
+            if z == 0 {
+                let mut first = body[..fields].to_vec();
+                first[y_at..y_at + 2].copy_from_slice(&((parts - 1) as u16).to_be_bytes());
+                b = first;
+            }
+            b.extend_from_slice(chunk);
+            (*marker, b)
+        })
+        .collect()
+}
+
+/// `cs` (one tile) with `added` marker segments in its first tile-part header, Psot updated.
+fn in_tile_header(cs: &[u8], added: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let sot = cs.windows(2).position(|w| w == [0xff, 0x90]).unwrap();
+    let mut extra = Vec::new();
+    for (marker, body) in added {
+        extra.extend_from_slice(&marker.to_be_bytes());
+        extra.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+        extra.extend_from_slice(body);
+    }
+    let mut out = cs[..sot + 12].to_vec();
+    let psot = u32::from_be_bytes(cs[sot + 6..sot + 10].try_into().unwrap());
+    if psot != 0 {
+        out[sot + 6..sot + 10].copy_from_slice(&(psot + extra.len() as u32).to_be_bytes());
+    }
+    out.extend(extra);
+    out.extend_from_slice(&cs[sot + 12..]);
+    out
+}
+
+/// MCT and MCC split over series of marker segments decode as the single segments do; a
+/// series out of order, cut short, or of a part without its first, is corrupt.
+#[test]
+fn transform_segments_in_series() {
+    let planes = components(3);
+    let cs = codestream(&planes);
+    let whole = serm_segments(Some(&[40.0, -7.0, 300.0]));
+    let want = decoded(&with_transform(&cs, &whole, 2)).unwrap();
+    // The array in three parts, the offsets in two, the MCC in two.
+    let mut split = series(&whole[0], 3);
+    split.extend(series(&whole[1], 2));
+    split.extend(series(&whole[2], 2));
+    split.push(whole[3].clone());
+    assert_eq!(decoded(&with_transform(&cs, &split, 2)).unwrap(), want);
+    // Parts of different series may interleave.
+    let mut mixed = series(&whole[0], 3);
+    mixed.insert(1, series(&whole[1], 1).remove(0));
+    mixed.extend(whole[2..].iter().cloned());
+    assert_eq!(decoded(&with_transform(&cs, &mixed, 2)).unwrap(), want);
+    let corrupt = |added: &[(u16, Vec<u8>)], what: &str| {
+        let r = decoded(&with_transform(&cs, added, 2));
+        assert!(
+            matches!(r, Err(Error::Corrupt(_))),
+            "{what}: {:?}",
+            r.map(|_| ())
+        );
+    };
+    let mut swapped = split.clone();
+    swapped.swap(1, 2);
+    corrupt(&swapped, "out of order");
+    let mut short = split.clone();
+    short.remove(2);
+    corrupt(&short, "cut short");
+    let mut orphan = split.clone();
+    orphan.remove(0);
+    corrupt(&orphan, "no first part");
+}
+
+/// A tile's MCT, MCC and MCO override the main header's (A.3.7 to A.3.9).
+#[test]
+fn transform_segments_in_tile_headers() {
+    let planes = components(3);
+    let cs = codestream(&planes);
+    let t = vec![vec![0, 0, 0], vec![3, 2, 0], vec![-1, 5, 8]];
+    let o = vec![128, -20, 40];
+    let main = [
+        mct(1, 0, &[3.0, 2.0, -1.0, 5.0, 8.0], false),
+        mct(2, 2, &[128.0, -20.0, 40.0], false),
+        mcc(
+            1,
+            &[Coll {
+                kind: 0,
+                inputs: vec![0, 1, 2],
+                outputs: vec![0, 1, 2],
+                t: 0x01_02_01,
+                origin: None,
+            }],
+        ),
+        mco(&[1]),
+    ];
+    let base = with_transform(&cs, &main, 2);
+    let c = codestream_components(&planes);
+    let check = |file: &[u8], t: &[Vec<i64>], o: &[i64]| {
+        let got = decoded(file).unwrap();
+        let want = reversible_dependency(&c, t, o);
+        for (g, w) in got.iter().zip(&want) {
+            let w: Vec<i32> = w.iter().map(|&v| v.clamp(0, 255) as i32).collect();
+            assert_eq!(g, &w);
+        }
+    };
+    check(&base, &t, &o);
+    // The tile's own array of the same index and type, and offsets.
+    let t2 = vec![vec![0, 0, 0], vec![-1, 4, 0], vec![2, 2, 2]];
+    let o2 = vec![100, 5, -3];
+    let tile = in_tile_header(
+        &base,
+        &[
+            mct(1, 0, &[-1.0, 4.0, 2.0, 2.0, 2.0], false),
+            mct(2, 2, &[100.0, 5.0, -3.0], false),
+        ],
+    );
+    check(&tile, &t2, &o2);
+    // An MCT of another type with that index leaves the main header's dependency array.
+    let other = in_tile_header(&base, &[mct(1, 1, &[1.0; 9], false)]);
+    check(&other, &t, &o);
+    // The tile's MCC of the same index, and its own MCO naming a stage of its own.
+    let own = in_tile_header(
+        &base,
+        &[
+            mct(3, 0, &[-1.0, 4.0, 2.0, 2.0, 2.0], false),
+            mct(4, 2, &[100.0, 5.0, -3.0], false),
+            mcc(
+                7,
+                &[Coll {
+                    kind: 0,
+                    inputs: vec![0, 1, 2],
+                    outputs: vec![0, 1, 2],
+                    t: 0x01_04_03,
+                    origin: None,
+                }],
+            ),
+            mco(&[7]),
+        ],
+    );
+    check(&own, &t2, &o2);
+    // A tile MCO of no stages against the main header's one: not decoded.
+    let off = in_tile_header(&base, &[mco(&[])]);
+    assert!(matches!(decoded(&off), Err(Error::Unsupported(_))));
+    // A tile MCO naming a stage nowhere given: corrupt.
+    let missing = in_tile_header(&base, &[mco(&[9])]);
+    assert!(matches!(decoded(&missing), Err(Error::Corrupt(_))));
+}
+
+/// CBD may list more or fewer components than SIZ (the stages may create others); such
+/// output components are not made, and the file is refused as unsupported, not corrupt.
+#[test]
+fn cbd_of_another_number_of_components() {
+    let planes = components(3);
+    let cs = codestream(&planes);
+    let mut added = serm_segments(None);
+    added.insert(0, (0xff78, vec![0x80, 2, 7]));
+    match decoded(&with_transform(&cs, &added, 2)) {
+        Err(Error::Unsupported(m)) => assert!(m.contains("CBD"), "{m}"),
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 }
