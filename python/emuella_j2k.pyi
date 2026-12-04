@@ -146,6 +146,13 @@ def encode(
     display_resolution: tuple[float, float] | None = None,
     color_space: int | Literal["srgb", "grey", "gray", "sycc", "cmyk"] | None = None,
     cinema_mode: Literal["cinema2k-24", "cinema2k-48", "cinema4k-24"] | None = None,
+    codeblock_style: str | None = None,
+    decomposition: Sequence[int] | None = None,
+    sub_levels: Sequence[int] | tuple[Sequence[int], Sequence[int]] | None = None,
+    kernel: Literal["rev53", "irv53", "irv97"] | None = None,
+    array_mct: Sequence[float] | tuple[Sequence[float], Sequence[float]] | None = None,
+    nlt: Literal["binary-complement"] | None = None,
+    bypass_extension: int = 0,
 ) -> bytes:
     """Encode an image.
 
@@ -184,6 +191,18 @@ def encode(
     the arguments keep their defaults: ``step`` 1/4096, 5 levels (4K: 6), 32x32 code-blocks,
     its precincts, CPRL, a tile-part a component, TLM, and its size caps (one value in
     ``rates`` may ask for less). What the profile does not admit is refused.
+
+    ``codeblock_style`` is Part 1's code-block style, comma-separated: 'bypass', 'reset',
+    'restart', 'causal', 'erterm', 'segmark'. The Part 2 options: ``decomposition``, each
+    level's split, finest first (1 both ways, 2 across, 3 down; DFS; sets the levels); ``sub_levels``, each
+    level's most sub-levels (1 to 3), or ``(most, splits)`` with each sub-band's split (0
+    whole, 1 both ways, 2 across, 3 down; ADS); ``kernel``, the wavelet written as an
+    arbitrary kernel ('rev53', 'irv53', 'irv97'; ATK); ``array_mct``, an irreversible
+    component transform's decoding matrix row by row, or ``(matrix, offsets)`` (offsets
+    default to the level shifts; needs ``lossless=False``); ``nlt='binary-complement'``,
+    Amendment 3's transform of signed components (for floats stored as integers); and
+    ``bypass_extension`` 1 to 3, with 'bypass', raw passes from an earlier bit-plane
+    (Annex P).
     """
 
 class Mj2FrameInfo(TypedDict):

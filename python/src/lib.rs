@@ -893,13 +893,116 @@ fn exponent(size: u32) -> PyResult<u8> {
     }
 }
 
+/// The Part 2 and code-block options of `encode`, read.
+struct Part2 {
+    style: u8,
+    sub_levels: Option<engine::SubLevels>,
+    kernel: Option<engine::Kernel>,
+    array_mct: Option<engine::ArrayMct>,
+    nlt: Option<engine::NonLinearity>,
+}
+
+fn part2_options(
+    style: Option<&str>,
+    sub_levels: Option<&Bound<'_, PyAny>>,
+    kernel: Option<&str>,
+    array_mct: Option<&Bound<'_, PyAny>>,
+    nlt: Option<&str>,
+) -> PyResult<Part2> {
+    let mut bits = 0;
+    for name in style.unwrap_or_default().split(',').map(str::trim) {
+        bits |= match name.to_ascii_lowercase().as_str() {
+            "" => 0,
+            "bypass" => 0x01,
+            "reset" => 0x02,
+            "restart" => 0x04,
+            "causal" => 0x08,
+            "erterm" => 0x10,
+            "segmark" => 0x20,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "codeblock_style: no style {other:?} (bypass, reset, restart, causal, \
+                     erterm, segmark)"
+                )));
+            }
+        };
+    }
+    // `most`, or `(most, splits)`.
+    let sub_levels = match sub_levels.filter(|s| !s.is_none()) {
+        None => None,
+        Some(s) => {
+            let (most, splits) = match s.extract::<(Vec<u8>, Vec<u8>)>() {
+                Ok(pair) => pair,
+                Err(_) => (
+                    s.extract::<Vec<u8>>().map_err(|_| {
+                        PyTypeError::new_err(
+                            "sub_levels is a list of each level's most sub-levels, or \
+                             (most, splits)",
+                        )
+                    })?,
+                    Vec::new(),
+                ),
+            };
+            Some(engine::SubLevels { most, splits })
+        }
+    };
+    let kernel = match kernel.map(str::to_ascii_lowercase).as_deref() {
+        None => None,
+        Some("rev53") => Some(engine::Kernel::reversible_53()),
+        Some("irv53") => Some(engine::Kernel::irreversible_53()),
+        Some("irv97") => Some(engine::Kernel::irreversible_97()),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "kernel {other:?} is not 'rev53', 'irv53' or 'irv97'"
+            )));
+        }
+    };
+    // `matrix`, or `(matrix, offsets)`: the decoding matrix row by row; without offsets,
+    // `encode` gives the components' level shifts.
+    let array_mct = match array_mct.filter(|a| !a.is_none()) {
+        None => None,
+        Some(a) => {
+            let (matrix, offsets) = match a.extract::<(Vec<f32>, Vec<f32>)>() {
+                Ok(pair) => pair,
+                Err(_) => (
+                    a.extract::<Vec<f32>>().map_err(|_| {
+                        PyTypeError::new_err(
+                            "array_mct is the decoding matrix, row by row, or (matrix, offsets)",
+                        )
+                    })?,
+                    Vec::new(),
+                ),
+            };
+            Some(engine::ArrayMct { matrix, offsets })
+        }
+    };
+    let nlt = match nlt.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("none") => None,
+        Some("binary-complement" | "complement") => Some(engine::NonLinearity::BinaryComplement),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "nlt {other:?} is not 'binary-complement'"
+            )));
+        }
+    };
+    Ok(Part2 {
+        style: bits,
+        sub_levels,
+        kernel,
+        array_mct,
+        nlt,
+    })
+}
+
 /// Encode a numpy array.
 #[pyfunction]
 #[pyo3(signature = (array, *, lossless=true, step=None, rates=None, psnr=None, levels=5,
     ht=None, mixed=false, tiles=None, progression="LRCP", codeblock=(64, 64), precision=None,
     mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, plt=false, comment=None, threads=None, alpha=None,
     origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
-    capture_resolution=None, display_resolution=None, color_space=None, cinema_mode=None))]
+    capture_resolution=None, display_resolution=None, color_space=None, cinema_mode=None,
+    codeblock_style=None, decomposition=None, sub_levels=None, kernel=None, array_mct=None,
+    nlt=None, bypass_extension=0))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -935,7 +1038,15 @@ fn encode<'py>(
     display_resolution: Option<(f64, f64)>,
     color_space: Option<&Bound<'py, PyAny>>,
     cinema_mode: Option<&str>,
+    codeblock_style: Option<&str>,
+    decomposition: Option<Vec<u8>>,
+    sub_levels: Option<&Bound<'py, PyAny>>,
+    kernel: Option<&str>,
+    array_mct: Option<&Bound<'py, PyAny>>,
+    nlt: Option<&str>,
+    bypass_extension: u8,
 ) -> PyResult<Bound<'py, PyBytes>> {
+    let part2 = part2_options(codeblock_style, sub_levels, kernel, array_mct, nlt)?;
     let format = format.to_ascii_lowercase();
     let cinema = match cinema_mode.map(str::to_ascii_lowercase).as_deref() {
         None | Some("off" | "none") => None,
@@ -1076,6 +1187,26 @@ fn encode<'py>(
         return Err(PyValueError::new_err("image too large"));
     };
     let alike = comps.len() >= 3 && sub[..3].iter().all(|&s| s == sub[0]);
+    let mut part2 = part2;
+    if let Some(a) = &mut part2.array_mct {
+        if lossless {
+            return Err(PyValueError::new_err(
+                "array_mct is an irreversible transform: give lossless=False",
+            ));
+        }
+        if a.offsets.is_empty() {
+            a.offsets = comps
+                .iter()
+                .map(|c| {
+                    if c.4 {
+                        0.0
+                    } else {
+                        (1_u64 << (c.3 - 1)) as f32
+                    }
+                })
+                .collect();
+        }
+    }
     let params = engine::EncodeParams {
         width,
         height,
@@ -1086,7 +1217,11 @@ fn encode<'py>(
         precincts,
         reversible: lossless,
         step: step.unwrap_or(1.0 / 256.0),
-        levels,
+        // A decomposition has one split a level, so it sets the levels, as the CLI's does.
+        levels: decomposition
+            .as_ref()
+            .map_or(Ok(levels), |d| u8::try_from(d.len()))
+            .map_err(|_| PyValueError::new_err("decomposition of more than 255 levels"))?,
         code_block: (exponent(codeblock.0)?, exponent(codeblock.1)?),
         progression: self::progression(progression)?,
         // sYCC's samples are already decorrelated.
@@ -1115,6 +1250,13 @@ fn encode<'py>(
         threads: self::threads(threads),
         layers: rates.unwrap_or_default(),
         layer_psnr: psnr.unwrap_or_default(),
+        code_block_style: part2.style,
+        decomposition: decomposition.unwrap_or_default(),
+        sub_levels: part2.sub_levels,
+        kernel: part2.kernel,
+        array_mct: part2.array_mct,
+        nlt: part2.nlt,
+        bypass_extension,
         ..Default::default()
     };
     let params = if let Some(cinema) = cinema {

@@ -307,6 +307,46 @@ def test_jpx_round_trip(fragment_size):
         j2k.decode(data, codestream=3)
 
 
+@pytest.mark.parametrize(
+    "kw",
+    [
+        dict(codeblock_style="reset,causal,segmark"),
+        dict(decomposition=[1, 2, 3, 1]),
+        dict(sub_levels=[2]),
+        dict(sub_levels=([3, 1], [3, 2, 0, 3, 0, 0, 2, 0, 3])),
+        dict(kernel="rev53", decomposition=[1, 1, 2]),
+        dict(nlt="binary-complement"),
+        dict(codeblock_style="bypass", bypass_extension=2),
+    ],
+)
+def test_part2_options_lossless(kw):
+    a = RNG.integers(-2048, 2048, size=(29, 35), dtype=np.int16)
+    out = j2k.decode(j2k.encode(a, precision=12, **kw))
+    np.testing.assert_array_equal(out, a)
+
+
+def test_part2_array_mct_and_kernel():
+    a = smooth(32, 32, 3)
+    # A decoding matrix that undoes nothing much: the identity with a little mixing.
+    m = [1.0, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0]
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, array_mct=m, mct=False))
+    assert out.shape == a.shape
+    out = j2k.decode(j2k.encode(a, lossless=False, step=1 / 1024, kernel="irv97"))
+    assert np.abs(out.astype(int) - a.astype(int)).max() <= 3
+    with pytest.raises(ValueError):
+        j2k.encode(a, array_mct=m)
+    with pytest.raises(ValueError):
+        j2k.encode(a, kernel="haar")
+    with pytest.raises(ValueError):
+        j2k.encode(a, nlt="gamma")
+    with pytest.raises(ValueError):
+        j2k.encode(a, codeblock_style="fast")
+    with pytest.raises(TypeError):
+        j2k.encode(a, sub_levels="two")
+    with pytest.raises(j2k.J2kError):
+        j2k.encode(a, bypass_extension=1)
+
+
 def test_errors():
     data = j2k.encode(smooth(40, 40, 3))
     assert issubclass(j2k.TruncatedError, j2k.CorruptError)

@@ -10,6 +10,8 @@ brackets are pull requests in the original development repository, which is not 
 ### Added
 - CLI: `--sub-levels` (ADS), `--nlt binary-complement` and `--bypass-extension` (Annex P), so
   every Part 2 coding option the encoder has can be given on the command line.
+- Python: `encode()` takes `codeblock_style` and the Part 2 options `decomposition`,
+  `sub_levels`, `kernel`, `array_mct`, `nlt` and `bypass_extension`.
 - Part 2's reversible decorrelation component transform (SERM, T.801 J.3.1.1.3), decoded in
   exact integer arithmetic. J-5 is followed as printed; T.801's worked example (O.3.2) rounds
   its last step otherwise (see the review checklist).

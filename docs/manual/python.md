@@ -100,6 +100,14 @@ j2k.encode(rgb, origin=(16, 16), tiles=(256, 256), tile_origin=(0, 0))
 j2k.encode(rgb, precincts=(128, 128))                     # or a list, lowest resolution first
 j2k.encode(rgb, format="jp2", icc_profile=icc, xml="<meta/>", xmp=xmp_packet,
            capture_resolution=(300 / 0.0254, 300 / 0.0254))  # 300 dpi, in pixels per metre
+j2k.encode(img, codeblock_style="bypass,reset")          # Part 1 code-block style
+# Part 2 (JPEG 2000 extensions):
+j2k.encode(img, decomposition=[1, 2, 3])                 # each level's split (DFS); sets levels
+j2k.encode(img, sub_levels=([3, 1], [3, 2, 0, 3]))       # sub-level decompositions (ADS)
+j2k.encode(img, kernel="rev53")                          # the wavelet as an ATK kernel
+j2k.encode(rgb, lossless=False, array_mct=matrix9)       # array transform (+ offsets as a pair)
+j2k.encode(half_floats_as_int16, nlt="binary-complement")  # Amendment 3's NLT
+j2k.encode(img, codeblock_style="bypass", bypass_extension=2)  # Annex P
 ```
 
 Arrays may be uint8, uint16, uint32, int8, int16 or int32. The output does not depend on
@@ -146,8 +154,8 @@ options map to `encode` like this:
 | `xml`, `xmp` (newer Pillow) | `xml`, `xmp` |
 | `info["dpi"]` | `info()["jp2"]["capture_resolution"]` × 0.0254 |
 
-Pillow's `cinema_mode` and `plt`, and JP2 files labelled CMYK or YCbCr, have no equivalent yet;
-they are [planned](../planned.md).
+Pillow's `cinema_mode`, `plt` and JP2 files labelled CMYK or YCbCr have their equivalents
+above (`cinema_mode`, `plt`, `color_space`).
 
 ## Tests
 
