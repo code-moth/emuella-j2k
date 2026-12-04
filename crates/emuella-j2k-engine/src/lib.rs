@@ -55,8 +55,8 @@ pub use compose::{
     jpx_render, jpx_scene,
 };
 pub use encode::{
-    ArrayMct, ChannelDefinitions, EncodeComponent, EncodeParams, Jp2Boxes, Kernel, NonLinearity,
-    PackedHeaders, Progression, ProgressionChange, Roi, TileParts, encode,
+    ArrayMct, ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, Jp2Boxes, Kernel,
+    NonLinearity, PackedHeaders, Progression, ProgressionChange, Roi, TileParts, encode,
 };
 pub use jp2::{Jp2Info, Palette, apply_jp2, codestream_of};
 pub use jpx::{Jpx, JpxCodestream, JpxLayerParams, JpxParams, color_space_name, jpx, jpx_file};

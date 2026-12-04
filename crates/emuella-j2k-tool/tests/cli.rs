@@ -282,6 +282,50 @@ fn colour_spaces_are_named_as_asked() {
 }
 
 #[test]
+fn cinema_codestreams_are_written() {
+    let dir = folder("cinema");
+    let input = write(
+        &dir.join("frame.ppm"),
+        &pnm("P6", 2048, 8, 4095, &samples(2048, 8, 3, 4095, 6)),
+    );
+    for (profile, rsiz, parts) in [("2k-24", 3, 3), ("cinema2k-48", 3, 3)] {
+        let coded = dir.join("frame.j2c");
+        ok(&[
+            &"encode",
+            &input,
+            &"-o",
+            &coded,
+            &"--cinema",
+            &profile,
+            &"-q",
+        ]);
+        let bytes = read(&coded);
+        assert_eq!(u16::from_be_bytes([bytes[6], bytes[7]]), rsiz, "{profile}");
+        let sots = bytes.windows(2).filter(|w| *w == [0xff, 0x90]).count();
+        assert_eq!(sots, parts, "{profile}");
+        ok(&[&"decode", &coded, &"-o", &dir.join("back.ppm"), &"-q"]);
+    }
+    // Lossless, another order, an 8-bit image, an unknown profile: refused.
+    let eight = write(
+        &dir.join("eight.ppm"),
+        &pnm("P6", 2048, 8, 255, &samples(2048, 8, 3, 255, 6)),
+    );
+    let out = dir.join("x.j2c");
+    for (image, extra) in [
+        (&input, &["--cinema", "2k-24", "--lossless"][..]),
+        (&input, &["--cinema", "2k-24", "-p", "RPCL"]),
+        (&eight, &["--cinema", "2k-24"]),
+        (&input, &["--cinema", "8k"]),
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> = vec![&"encode", image, &"-o", &out];
+        for e in extra {
+            args.push(e);
+        }
+        assert_ne!(run(&args).status.code(), Some(0), "{extra:?}");
+    }
+}
+
+#[test]
 fn pgx_components_keep_sign_and_subsampling() {
     let dir = folder("pgx");
     let (w, h) = (24, 18);

@@ -5,7 +5,8 @@ use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 
 use emuella_j2k_engine::{
-    ChannelDefinitions, EncodeComponent, EncodeParams, Jp2Boxes, Progression, TileParts, encode,
+    ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, Jp2Boxes, Progression, TileParts,
+    encode,
 };
 
 use crate::file::give_buffer;
@@ -39,6 +40,15 @@ pub const EJ2K_ALPHA_NONE: u32 = 1;
 pub const EJ2K_ALPHA_STRAIGHT: u32 = 2;
 /// The last of two or four components premultiplied alpha.
 pub const EJ2K_ALPHA_PREMULTIPLIED: u32 = 3;
+
+/// No digital-cinema profile.
+pub const EJ2K_CINEMA_NONE: u32 = 0;
+/// The 2K digital-cinema profile at 24 frames a second.
+pub const EJ2K_CINEMA_2K_24: u32 = 1;
+/// The 2K digital-cinema profile at 48 frames a second.
+pub const EJ2K_CINEMA_2K_48: u32 = 2;
+/// The 4K digital-cinema profile at 24 frames a second.
+pub const EJ2K_CINEMA_4K_24: u32 = 3;
 
 /// One component to encode (`ej2k_component`).
 #[repr(C)]
@@ -98,6 +108,8 @@ pub struct ej2k_encode_options {
     /// Appended after ABI version 1: with a JP2 file, the enumerated colour space the file
     /// names (16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK); 0 for sRGB or greyscale by colours.
     pub color_space: u32,
+    /// Appended after ABI version 1: `EJ2K_CINEMA_*`, a digital-cinema profile.
+    pub cinema: u32,
 }
 
 impl Default for ej2k_encode_options {
@@ -144,6 +156,7 @@ impl Default for ej2k_encode_options {
             alpha: EJ2K_ALPHA_AUTO,
             plt: 0,
             color_space: 0,
+            cinema: EJ2K_CINEMA_NONE,
         }
     }
 }
@@ -213,8 +226,15 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
                 .or_else(|_| argument("the comment is not UTF-8"))?,
         )
     };
+    let cinema = match o.cinema {
+        EJ2K_CINEMA_NONE => None,
+        EJ2K_CINEMA_2K_24 => Some(Cinema::Cinema2k24),
+        EJ2K_CINEMA_2K_48 => Some(Cinema::Cinema2k48),
+        EJ2K_CINEMA_4K_24 => Some(Cinema::Cinema4k24),
+        c => return argument(format!("cinema {c} is none of EJ2K_CINEMA_*")),
+    };
     let defaults = EncodeParams::default();
-    Ok(EncodeParams {
+    let mut p = EncodeParams {
         width: o.width,
         height: o.height,
         x0: o.x0,
@@ -261,8 +281,38 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
         threads: o.threads.max(1) as usize,
         layers: rates.to_vec(),
         layer_psnr: psnr.to_vec(),
+        cinema,
         ..defaults
-    })
+    };
+    if let Some(cinema) = cinema {
+        // The profile's settings where the options keep their defaults; what conflicts, the
+        // encoder refuses.
+        let base = EncodeParams::cinema(o.width, o.height, cinema);
+        let init = ej2k_encode_options::default();
+        p.reversible = false;
+        if o.step.to_bits() == init.step.to_bits() {
+            p.step = base.step;
+        }
+        if o.levels == init.levels {
+            p.levels = base.levels;
+        }
+        if (o.code_block_width_exp, o.code_block_height_exp)
+            == (init.code_block_width_exp, init.code_block_height_exp)
+        {
+            p.code_block = base.code_block;
+        }
+        if p.precincts.is_empty() {
+            p.precincts = base.precincts;
+        }
+        if o.progression == init.progression {
+            p.progression = base.progression;
+        }
+        if p.tile_parts == TileParts::One {
+            p.tile_parts = TileParts::ByComponent;
+        }
+        p.tlm = true;
+    }
+    Ok(p)
 }
 
 /// The caller's component as the engine takes it: rows made contiguous where a stride

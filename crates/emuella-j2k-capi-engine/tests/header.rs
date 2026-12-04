@@ -91,6 +91,10 @@ fn header_constants_match() {
         ("EJ2K_ALPHA_NONE", EJ2K_ALPHA_NONE.into()),
         ("EJ2K_ALPHA_STRAIGHT", EJ2K_ALPHA_STRAIGHT.into()),
         ("EJ2K_ALPHA_PREMULTIPLIED", EJ2K_ALPHA_PREMULTIPLIED.into()),
+        ("EJ2K_CINEMA_NONE", EJ2K_CINEMA_NONE.into()),
+        ("EJ2K_CINEMA_2K_24", EJ2K_CINEMA_2K_24.into()),
+        ("EJ2K_CINEMA_2K_48", EJ2K_CINEMA_2K_48.into()),
+        ("EJ2K_CINEMA_4K_24", EJ2K_CINEMA_4K_24.into()),
     ];
     let text = without_comments(&header());
     let mut defined = Vec::new();
@@ -131,7 +135,7 @@ fn structure_layout() {
         assert_eq!(size_of::<ej2k_decode_options>(), 40 + 8 * 4);
         assert_eq!(size_of::<ej2k_plane>(), 40 + 8);
         assert_eq!(size_of::<ej2k_component>(), 32);
-        // alpha, plt and color_space appended, then padding to 8.
+        // alpha, plt, color_space and cinema appended.
         assert_eq!(size_of::<ej2k_encode_options>(), 26 * 4 + 9 * 8 + 16);
         assert_eq!(
             std::mem::offset_of!(ej2k_encode_options, alpha),

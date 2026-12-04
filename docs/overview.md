@@ -15,7 +15,7 @@ clause; [Verification](reference/verification.md) shows how each claim was check
 | Area | What you get |
 |---|---|
 | **Decoding** | Every Part 1 codestream and every HTJ2K codestream, HTMIX included; any progression, POC, PPM/PPT, ROI, tiles, precincts, code-block styles. A region at any resolution, chosen components and quality layers, on many threads, stoppable, under a sample limit. |
-| **Encoding** | Part 1, HTJ2K or HTMIX; lossless (5-3) or lossy (9-7); quality layers by bit rate or PSNR; tiles, precincts, five progressions and progression changes; SOP, EPH, TLM, PLT, PPM/PPT, tile-parts by resolution; ROI by max-shift; several Part 2 options. |
+| **Encoding** | Part 1, HTJ2K or HTMIX; lossless (5-3) or lossy (9-7); quality layers by bit rate or PSNR; tiles, precincts, five progressions and progression changes; SOP, EPH, TLM, PLT, PPM/PPT, tile-parts by resolution or component; digital-cinema 2K and 4K profiles; ROI by max-shift; several Part 2 options. |
 | **Files** | JP2 and JPH read and written (ICC profile, resolutions, XML and UUID boxes, alpha); JPX read and written, compositing layers and animation rendered; Motion JPEG 2000 read and written, with fields and copied audio tracks. |
 | **Colour** | Palettes and channel definitions applied as OpenJPEG does; sYCC to sRGB; ICC v2 and v4 profiles (matrix/TRC and lookup tables; grey, RGB, CMYK, Lab, n-colour) to sRGB, linear sRGB or XYZ, all four intents, black-point compensation. |
 | **Streaming** | JPIP (ITU-T T.808): a JPP- and JPT-stream server over HTTP with sessions and cache models, and a client that rebuilds decodable codestreams from what it receives. |

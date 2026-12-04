@@ -87,6 +87,10 @@ bits and the bits the samples need for 32; `precision=` states fewer.
   colour space), `xml` (a str or a list of them, one box each), `xmp` (bytes or str, in the XMP
   `uuid` box), `capture_resolution` and `display_resolution` (`(across, down)` in pixels per
   metre; Pillow's `dpi` is the capture resolution times 0.0254).
+- `cinema_mode`: `"cinema2k-24"`, `"cinema2k-48"` or `"cinema4k-24"` (Pillow's names): a
+  digital-cinema codestream of three 12-bit components (`precision` defaults to 12), as wide
+  or as high as 2048×1080 or 4096×2160, cut to the profile's size caps; arguments left at their
+  defaults take the profile's settings, and what it does not admit is refused.
 - `alpha`: what a file says the last component is: by default straight alpha of a 2nd or 4th
   component; `True` or `"straight"`, `"premultiplied"`, or `False` or `"none"` (all colour).
 - `threads`: by default every core; the output does not depend on it.

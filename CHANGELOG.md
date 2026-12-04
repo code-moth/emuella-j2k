@@ -20,10 +20,15 @@ brackets are pull requests in the original development repository, which is not 
 - JP2 and JPH files labelled sYCC or CMYK (or sRGB or grey as asked): `Jp2Boxes::color_space`,
   `--color-space`, `color_space` in C and Python (as Pillow labels YCbCr and CMYK images); with
   default alpha, one component past the space's colours is alpha.
-- Documentation: `docs/planned.md` lists work not done yet: encoder features (digital-cinema
-  profiles, exact gains for small tiles, settings per component, ROI per tile, refinement in
-  later HT layers), the Part 2 extensions the decoder refuses, speed work and the crates.io
-  release.
+- Encoder: the digital-cinema profiles (2K at 24 or 48 frames a second, 4K at 24; Rsiz 3 and 4):
+  `EncodeParams::cinema` and `cinema`, `--cinema`, `cinema` in C and `cinema_mode` in Python
+  (Pillow's names). The codestream is checked against the profile, its tile-parts split by
+  component (and the 4K progression changes written), and its size kept within the profile's
+  caps for the whole codestream and for each component. Tile-parts by component
+  (`TileParts::ByComponent`, `--tile-parts component`) are also available on their own.
+- Documentation: `docs/planned.md` lists work not done yet: encoder features (exact gains for
+  small tiles, settings per component, ROI per tile, refinement in later HT layers), the Part 2
+  extensions the decoder refuses, speed work and the crates.io release.
 
 ## [0.1.0] — not yet tagged
 

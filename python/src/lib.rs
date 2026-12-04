@@ -899,7 +899,7 @@ fn exponent(size: u32) -> PyResult<u8> {
     ht=None, mixed=false, tiles=None, progression="LRCP", codeblock=(64, 64), precision=None,
     mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, plt=false, comment=None, threads=None, alpha=None,
     origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
-    capture_resolution=None, display_resolution=None, color_space=None))]
+    capture_resolution=None, display_resolution=None, color_space=None, cinema_mode=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -934,8 +934,23 @@ fn encode<'py>(
     capture_resolution: Option<(f64, f64)>,
     display_resolution: Option<(f64, f64)>,
     color_space: Option<&Bound<'py, PyAny>>,
+    cinema_mode: Option<&str>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let format = format.to_ascii_lowercase();
+    let cinema = match cinema_mode.map(str::to_ascii_lowercase).as_deref() {
+        None | Some("off" | "none") => None,
+        Some("cinema2k-24" | "2k-24") => Some(engine::Cinema::Cinema2k24),
+        Some("cinema2k-48" | "2k-48") => Some(engine::Cinema::Cinema2k48),
+        Some("cinema4k-24" | "4k-24") => Some(engine::Cinema::Cinema4k24),
+        Some(other) => {
+            return Err(PyValueError::new_err(format!(
+                "cinema_mode {other:?} is not 'cinema2k-24', 'cinema2k-48' or 'cinema4k-24'"
+            )));
+        }
+    };
+    // The profile codes with the 9-7 and 12-bit samples.
+    let lossless = lossless && cinema.is_none();
+    let precision = precision.or(cinema.map(|_| 12));
     let color_space = enumerated_space(color_space)?;
     if color_space.is_some() && format == "j2k" {
         return Err(PyValueError::new_err(
@@ -1101,6 +1116,35 @@ fn encode<'py>(
         layers: rates.unwrap_or_default(),
         layer_psnr: psnr.unwrap_or_default(),
         ..Default::default()
+    };
+    let params = if let Some(cinema) = cinema {
+        // The profile's settings where none were given; what conflicts, the encoder refuses.
+        let base = engine::EncodeParams::cinema(width, height, cinema);
+        engine::EncodeParams {
+            step: step.unwrap_or(base.step),
+            levels: if levels == 5 { base.levels } else { levels },
+            code_block: if codeblock == (64, 64) {
+                base.code_block
+            } else {
+                params.code_block
+            },
+            precincts: if params.precincts.is_empty() {
+                base.precincts
+            } else {
+                params.precincts
+            },
+            progression: if progression.eq_ignore_ascii_case("lrcp") {
+                base.progression
+            } else {
+                params.progression
+            },
+            tile_parts: base.tile_parts,
+            tlm: true,
+            cinema: Some(cinema),
+            ..params
+        }
+    } else {
+        params
     };
     // A JPX file's channel definitions are its compositing layer's.
     let jpx = engine::JpxParams {

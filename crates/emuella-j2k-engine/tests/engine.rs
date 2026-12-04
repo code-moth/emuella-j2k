@@ -1952,6 +1952,330 @@ fn jp2_colour_spaces_are_named() {
     assert!(emuella_j2k_engine::encode(&input, &p).is_err());
 }
 
+/// A main-header marker segment: its marker and body.
+type Segment = (u16, Vec<u8>);
+/// A tile-part's tile, index, count and Psot.
+type PartHeader = (u16, u8, u8, usize);
+
+/// The main-header segments and each tile-part's header fields of a codestream.
+fn cinema_layout(cs: &[u8]) -> (Vec<Segment>, Vec<PartHeader>) {
+    let mut at = 2;
+    let mut main = Vec::new();
+    while cs[at..at + 2] != [0xff, 0x90] {
+        let len = usize::from(u16::from_be_bytes([cs[at + 2], cs[at + 3]]));
+        main.push((
+            u16::from_be_bytes([cs[at], cs[at + 1]]),
+            cs[at + 4..at + 2 + len].to_vec(),
+        ));
+        at += 2 + len;
+    }
+    let mut parts = Vec::new();
+    while cs[at..at + 2] == [0xff, 0x90] {
+        let psot = u32::from_be_bytes(cs[at + 6..at + 10].try_into().unwrap()) as usize;
+        parts.push((
+            u16::from_be_bytes([cs[at + 4], cs[at + 5]]),
+            cs[at + 10],
+            cs[at + 11],
+            psot,
+        ));
+        at += psot;
+    }
+    assert_eq!(cs[at..], [0xff, 0xd9]);
+    (main, parts)
+}
+
+/// Encode three 12-bit planes by `params`.
+fn cinema_encode(planes: &[Vec<i32>], params: &emuella_j2k_engine::EncodeParams) -> Vec<u8> {
+    let input: Vec<_> = planes
+        .iter()
+        .map(|s| emuella_j2k_engine::EncodeComponent {
+            samples: s,
+            precision: 12,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        })
+        .collect();
+    emuella_j2k_engine::encode(&input, params).unwrap()
+}
+
+/// Digital-cinema profiles: Rsiz, the coding style the profile fixes, one tile-part a
+/// component (4K: the 2K resolutions, then the last), the 4K profile's two progression
+/// changes and no more, a TLM marker; and the samples back closely.
+#[test]
+fn cinema_codestreams_keep_their_profile() {
+    use emuella_j2k_engine::{Cinema, EncodeParams};
+    for (cinema, (w, h), rsiz, levels) in [
+        (Cinema::Cinema2k24, (2048, 24), 3, 5),
+        (Cinema::Cinema2k48, (2048, 20), 3, 5),
+        (Cinema::Cinema4k24, (4096, 16), 4, 6),
+    ] {
+        let planes: Vec<Vec<i32>> = (0..3).map(|c| pattern(w, h, c * 5, 12)).collect();
+        let params = EncodeParams::cinema(w, h, cinema);
+        let cs = cinema_encode(&planes, &params);
+        let (main, parts) = cinema_layout(&cs);
+        let codes: Vec<u16> = main.iter().map(|m| m.0).collect();
+        let siz = &main[0].1;
+        assert_eq!(u16::from_be_bytes([siz[0], siz[1]]), rsiz, "{cinema:?}");
+        let cod = &main.iter().find(|m| m.0 == 0xff52).unwrap().1;
+        // Precincts; CPRL, one layer, the transform; levels; 32x32; no switches; 9-7; then
+        // 128 at the lowest resolution, 256 above.
+        assert_eq!(&cod[..4], [0x01, 4, 0, 1], "{cinema:?}");
+        assert_eq!(&cod[5..9], [levels, 3, 3, 0], "{cinema:?}");
+        assert_eq!(cod[9], 0, "9-7");
+        assert_eq!(cod[10], 0x77);
+        assert!(cod[11..].iter().all(|&p| p == 0x88));
+        assert!(codes.contains(&0xff55), "TLM");
+        let pocs: Vec<&Vec<u8>> = main
+            .iter()
+            .filter(|m| m.0 == 0xff5f)
+            .map(|m| &m.1)
+            .collect();
+        if rsiz == 4 {
+            assert_eq!(
+                pocs,
+                [&vec![
+                    0,
+                    0,
+                    0,
+                    1,
+                    levels,
+                    3,
+                    4,
+                    levels,
+                    0,
+                    0,
+                    1,
+                    levels + 1,
+                    3,
+                    4
+                ]]
+            );
+            assert_eq!(parts.len(), 6);
+        } else {
+            assert!(pocs.is_empty());
+            assert_eq!(parts.len(), 3);
+        }
+        for (i, p) in parts.iter().enumerate() {
+            assert_eq!(
+                (p.0, usize::from(p.1), usize::from(p.2)),
+                (0, i, parts.len())
+            );
+        }
+        assert!(cs.len() <= cinema.caps().0);
+        let out = decode_file(&cs, &DecodeParams::default()).unwrap();
+        for (o, i) in out.iter().zip(&planes) {
+            let mse = o
+                .data
+                .iter()
+                .zip(i)
+                .map(|(a, b)| f64::from(a - b).powi(2))
+                .sum::<f64>()
+                / i.len() as f64;
+            let psnr = 10.0 * (4095.0_f64.powi(2) / mse.max(1e-9)).log10();
+            assert!(psnr > 50.0, "{cinema:?}: {psnr} dB");
+        }
+    }
+}
+
+/// The caps: a component of noise and two flat ones, at 48 frames a second, keep the whole
+/// codestream and each component's tile-parts within the profile's bytes.
+#[test]
+fn cinema_caps_hold() {
+    use emuella_j2k_engine::{Cinema, EncodeParams};
+    let (w, h) = (2048, 300);
+    let mut state = 12_345_u32;
+    let noise: Vec<i32> = (0..w * h)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            ((state >> 8) & 4095) as i32
+        })
+        .collect();
+    let flat = vec![2000; (w * h) as usize];
+    let planes = vec![flat.clone(), flat, noise];
+    let cinema = Cinema::Cinema2k48;
+    let (total, each) = cinema.caps();
+    // Without the colour transform the noise stays in the last component.
+    let params = EncodeParams {
+        mct: false,
+        ..EncodeParams::cinema(w, h, cinema)
+    };
+    let cs = cinema_encode(&planes, &params);
+    let (_, parts) = cinema_layout(&cs);
+    assert!(cs.len() <= total, "{} bytes", cs.len());
+    assert!(parts.iter().all(|p| p.3 <= each), "{parts:?}");
+    // The cap binds: the noise's tile-part is near it.
+    assert!(parts[2].3 > each * 99 / 100, "{parts:?}");
+    // A lower rate asked is kept.
+    let low = EncodeParams {
+        layers: vec![1.0],
+        ..params.clone()
+    };
+    let cs = cinema_encode(&planes, &low);
+    assert!(cs.len() as f64 <= f64::from(w * h) / 8.0);
+}
+
+/// Tile-parts by component in any order: a new one wherever the component changes, each
+/// holding one component's packets, lossless; past 255 in a tile, refused.
+#[test]
+fn tile_parts_split_by_component() {
+    use emuella_j2k_engine::{EncodeParams, Progression, TileParts};
+    for (order, layers, want) in [
+        (Progression::Cprl, 1, 3),
+        (Progression::Lrcp, 2, 2 * 4 * 3),
+        (Progression::Rpcl, 1, 4 * 3),
+    ] {
+        let p = EncodeParams {
+            width: 61,
+            height: 47,
+            levels: 3,
+            progression: order,
+            tile_parts: TileParts::ByComponent,
+            layers: if layers == 1 {
+                Vec::new()
+            } else {
+                vec![1.0, f64::INFINITY]
+            },
+            ..Default::default()
+        };
+        let (bytes, max, _) = round_trip(3, 8, false, &p);
+        assert_eq!(max, 0, "{order:?}");
+        let (_, parts) = cinema_layout(&bytes);
+        assert_eq!(parts.len(), want, "{order:?}");
+    }
+    let many = EncodeParams {
+        width: 61,
+        height: 47,
+        levels: 5,
+        progression: Progression::Lrcp,
+        tile_parts: TileParts::ByComponent,
+        layers: (1..=20).map(f64::from).collect(),
+        ..Default::default()
+    };
+    let planes: Vec<Vec<i32>> = (0..3).map(|c| pattern(61, 47, c, 8)).collect();
+    let input: Vec<_> = planes
+        .iter()
+        .map(|s| emuella_j2k_engine::EncodeComponent {
+            samples: s,
+            precision: 8,
+            signed: false,
+            dx: 1,
+            dy: 1,
+        })
+        .collect();
+    assert!(emuella_j2k_engine::encode(&input, &many).is_err());
+}
+
+/// What the profiles do not admit is refused.
+#[test]
+fn cinema_refuses_what_its_profile_does_not_admit() {
+    use emuella_j2k_engine::{Cinema, EncodeParams, PackedHeaders, Progression, TileParts};
+    let (w, h) = (2048, 8);
+    let good = EncodeParams::cinema(w, h, Cinema::Cinema2k24);
+    let planes: Vec<Vec<i32>> = (0..3).map(|c| pattern(w, h, c, 12)).collect();
+    let try_encode = |p: &EncodeParams, planes: &[Vec<i32>], bits: u32| {
+        let input: Vec<_> = planes
+            .iter()
+            .map(|s| emuella_j2k_engine::EncodeComponent {
+                samples: s,
+                precision: bits,
+                signed: false,
+                dx: 1,
+                dy: 1,
+            })
+            .collect();
+        emuella_j2k_engine::encode(&input, p)
+    };
+    assert!(try_encode(&good, &planes, 12).is_ok());
+    assert!(try_encode(&good, &planes, 10).is_err(), "10 bits");
+    assert!(
+        try_encode(&good, &planes[..2], 12).is_err(),
+        "two components"
+    );
+    let small: Vec<Vec<i32>> = (0..3).map(|c| pattern(2000, 8, c, 12)).collect();
+    let narrow = EncodeParams {
+        width: 2000,
+        ..good.clone()
+    };
+    assert!(
+        try_encode(&narrow, &small, 12).is_err(),
+        "neither side full"
+    );
+    let bad = [
+        EncodeParams {
+            reversible: true,
+            ..good.clone()
+        },
+        EncodeParams {
+            levels: 6,
+            ..good.clone()
+        },
+        EncodeParams {
+            code_block: (6, 6),
+            ..good.clone()
+        },
+        EncodeParams {
+            code_block_style: 1,
+            ..good.clone()
+        },
+        EncodeParams {
+            precincts: vec![(8, 8)],
+            ..good.clone()
+        },
+        EncodeParams {
+            progression: Progression::Lrcp,
+            ..good.clone()
+        },
+        EncodeParams {
+            tile_parts: TileParts::ByResolution,
+            ..good.clone()
+        },
+        EncodeParams {
+            layers: vec![1.0, 2.0],
+            ..good.clone()
+        },
+        EncodeParams {
+            layer_psnr: vec![40.0],
+            ..good.clone()
+        },
+        EncodeParams {
+            tile_size: Some((1024, 8)),
+            ..good.clone()
+        },
+        EncodeParams {
+            x0: 1,
+            ..good.clone()
+        },
+        EncodeParams {
+            ht: true,
+            ..good.clone()
+        },
+        EncodeParams {
+            packed_headers: PackedHeaders::Main,
+            ..good.clone()
+        },
+        EncodeParams {
+            decomposition: vec![1; 5],
+            ..good.clone()
+        },
+        EncodeParams {
+            height: 1081,
+            ..good.clone()
+        },
+    ];
+    for (i, p) in bad.iter().enumerate() {
+        let planes: Vec<Vec<i32>> = (0..3).map(|c| pattern(p.width, p.height, c, 12)).collect();
+        assert!(try_encode(p, &planes, 12).is_err(), "case {i}");
+    }
+    // 4K: at least one level.
+    let four = EncodeParams {
+        levels: 0,
+        ..EncodeParams::cinema(4096, 4, Cinema::Cinema4k24)
+    };
+    let planes: Vec<Vec<i32>> = (0..3).map(|c| pattern(4096, 4, c, 12)).collect();
+    assert!(try_encode(&four, &planes, 12).is_err());
+}
+
 /// Irreversible tiles whose origin is no multiple of 2^levels leave a line of one sample at
 /// an odd place somewhere: a high-pass coefficient twice the sample, as the decoders read it.
 /// Every such tile comes back as finely as the step allows, in every irreversible path.

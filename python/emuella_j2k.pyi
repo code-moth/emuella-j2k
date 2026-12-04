@@ -145,6 +145,7 @@ def encode(
     capture_resolution: tuple[float, float] | None = None,
     display_resolution: tuple[float, float] | None = None,
     color_space: int | Literal["srgb", "grey", "gray", "sycc", "cmyk"] | None = None,
+    cinema_mode: Literal["cinema2k-24", "cinema2k-48", "cinema4k-24"] | None = None,
 ) -> bytes:
     """Encode an image.
 
@@ -176,6 +177,13 @@ def encode(
     its YCbCr and CMYK modes; a 'jpx' file takes any number. The samples are written as
     given ('sycc' takes Y, Cb and Cr, and ``mct`` then defaults to off), and the default
     ``alpha`` takes one component past the space's colours for alpha.
+
+    ``cinema_mode`` (Pillow's names) writes a digital-cinema codestream: three components of
+    12 bits (``precision`` defaults to 12), as wide or as high as 2048x1080 or 4096x2160.
+    It codes with the 9-7 (``lossless`` is ignored) and takes the profile's settings where
+    the arguments keep their defaults: ``step`` 1/4096, 5 levels (4K: 6), 32x32 code-blocks,
+    its precincts, CPRL, a tile-part a component, TLM, and its size caps (one value in
+    ``rates`` may ask for less). What the profile does not admit is refused.
     """
 
 class Mj2FrameInfo(TypedDict):

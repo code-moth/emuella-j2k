@@ -17,6 +17,7 @@ under similar names (see each manual).
 | Video frames | `mj2 pack frames/ -o clip.mj2 --ht -I --step 1/128` |
 | Medical / scientific, 16-bit signed | `encode slice.pgx -o slice.j2k` (lossless, precision kept) |
 | A face or label kept sharp | `encode in.ppm -o out.j2k -I --rate 0.3 --roi x0,y0,x1,y1` |
+| Digital-cinema frame (DCI 2K or 4K) | `encode frame.ppm -o frame.j2c --cinema 2k-24` (12-bit XYZ, a PPM of maxval 4095) |
 
 ## Lossless or lossy
 
@@ -84,6 +85,8 @@ RPCL).
   Each length counts the packet's bytes in the tile-part: its SOP marker, and its header
   unless the headers are packed into PPM or PPT. Like TLM, it costs a few bytes and is
   counted against the rate.
+- **Tile-parts by component** (`--tile-parts component`) start a new tile-part wherever the
+  packets' component changes: one per component in CPRL, as digital cinema has them.
 - **Tile-parts by resolution** (`--tile-parts resolution`) let a reader take all low-resolution
   data from the front of each tile.
 
@@ -123,6 +126,25 @@ They cost a few bytes per packet.
 `--roi x0,y0,x1,y1[:components]` codes the region first by max-shift: at a low rate it is
 sharper than the rest. It applies to Part 1 blocks only, and not with `--psnr` layers; OpenJPEG decodes such files to the same
 samples (except with the `bypass` style, which OpenJPEG 2.5.4 misreads).
+
+## Digital cinema
+
+`--cinema 2k-24`, `2k-48` or `4k-24` writes a codestream of the digital-cinema profiles
+(ISO/IEC 15444-1 Annex A.10, Rsiz 3 and 4, as DCI packages use them; Pillow's `cinema_mode`).
+The frame must be three 12-bit components, as wide or as high as 2048×1080 (2K) or
+4096×2160 (4K): 1998×1080 and 2048×858 are the usual 2K frames. The profile fixes the rest,
+and the options take its values unless given: the 9-7 wavelet (at a step of 1/4096), 5 levels
+(4K: 6, so that the 2K picture comes out by dropping one), 32×32 code-blocks with no mode
+switches, precincts of 128×128 at the lowest resolution and 256×256 above, CPRL, one layer, a
+tile-part for each component (4K: one each for the 2K resolutions, then one each for the
+last, with the profile's two progression changes) and TLM. The codestream is cut to at most
+1,302,083 bytes (24 frames a second; 651,041 at 48), each component's tile-parts to at most
+1,041,666 (520,833): a component over its cap gives up passes of its own. `--rate` may ask
+for less; `--levels` (within the profile), `--step`, `--no-mct`, `--sop`, `--eph` and `--plt`
+may change. Anything else the profile does not admit is refused rather than changed.
+
+The colour transform stays on by default, as OpenJPEG's `opj_compress` writes cinema
+codestreams; Pillow writes them without it, which `--no-mct` matches.
 
 ## Part 2 options
 

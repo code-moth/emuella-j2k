@@ -674,3 +674,37 @@ def test_colour_space_choices():
             j2k.encode(a, **bad)
     with pytest.raises(j2k.RequestError):
         j2k.encode(smooth(12, 10, 3), format="jp2", color_space="cmyk")
+
+
+@needs_openjpeg
+def test_cinema_mode_as_pillow_codes_it():
+    # Pillow writes cinema from 8-bit images (OpenJPEG then drops the profile's Rsiz); ours
+    # takes the profile's 12 bits. The coding style is the same.
+    rgb = smooth(1080, 2048, 3)
+    buf = io.BytesIO()
+    Image.fromarray(rgb).save(buf, "JPEG2000", cinema_mode="cinema2k-24")
+    theirs = j2k.info(buf.getvalue())
+    a = rgb.astype(np.uint16) << 4
+    data = j2k.encode(a, cinema_mode="cinema2k-24")
+    ours = j2k.info(data)
+    for key in ("progression", "codeblock", "levels", "layers", "tiles", "reversible"):
+        assert ours[key] == theirs[key], key
+    assert len(data) <= 1_302_083
+    assert data[6:8] == b"\x00\x03"  # Rsiz: 2K digital cinema
+    mse = ((j2k.decode(data).astype(float) - a) ** 2).mean()
+    assert 10 * np.log10(4095**2 / mse) > 30  # a noisy image at the cap
+
+
+def test_cinema_mode_choices():
+    a = np.zeros((8, 4096, 3), np.uint16)
+    assert j2k.encode(a, cinema_mode="cinema4k-24")[6:8] == b"\x00\x04"
+    for bad in [
+        dict(cinema_mode="cinema8k"),
+        dict(cinema_mode="cinema2k-24"),  # 4096 wide
+        dict(cinema_mode="cinema4k-24", rates=[1, 2]),
+        dict(cinema_mode="cinema4k-24", progression="RPCL"),
+    ]:
+        with pytest.raises((ValueError, j2k.RequestError)):
+            j2k.encode(a, **bad)
+    with pytest.raises((ValueError, j2k.RequestError)):
+        j2k.encode(np.zeros((8, 4096, 3), np.uint8), cinema_mode="cinema4k-24")

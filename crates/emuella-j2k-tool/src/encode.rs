@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use emuella_j2k_engine::{
-    self as engine, ArrayMct, ChannelDefinitions, EncodeComponent, EncodeParams, JpxParams, Kernel,
-    PackedHeaders, Progression, ProgressionChange, Roi, TileParts,
+    self as engine, ArrayMct, ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, JpxParams,
+    Kernel, PackedHeaders, Progression, ProgressionChange, Roi, TileParts,
 };
 
 use crate::args::{self, Arg, Args};
@@ -43,6 +43,13 @@ Wavelet and quantization:
                              range, as 0.004 or 1/256 (the default); implies --irreversible
       --levels <n>           Decomposition levels (default 5)
       --no-mct               No colour transform over the first three components
+      --cinema <profile>     A digital-cinema codestream: 2k-24, 2k-48 or 4k-24 (Pillow's
+                             cinema2k-24 and so on too). Three 12-bit components (a PPM
+                             of maxval 4095, say), as wide or as high as 2048x1080 or
+                             4096x2160; the 9-7, 32x32 blocks, the profile's precincts,
+                             CPRL, tile-parts by component, TLM and the profile's size caps
+                             unless given otherwise; --levels, --step, --rate (lower),
+                             --no-mct and markers may change; the rest is refused
 
 Quality layers (the wavelet stays as chosen above; a 5-3 codestream cut short is lossy):
   -r, --rate <bpp,...>       One layer a value: bits per pixel of the image up to and
@@ -70,7 +77,8 @@ Packets and tiles:
       --tiles <WxH>          Tile size (default: one tile)
       --tile-origin <x,y>    The tile grid's origin (default 0,0)
       --origin <x,y>         The image's offset on the reference grid (default 0,0)
-      --tile-parts <split>   one (default) or resolution: a tile-part each resolution
+      --tile-parts <split>   one (default), resolution (a tile-part each resolution) or
+                             component (a new one wherever the component changes)
       --sop                  An SOP marker before each packet
       --eph                  An EPH marker after each packet header
       --packed-headers <at>  Packet headers packed in the main header (ppm) or in each
@@ -117,6 +125,10 @@ pub struct Coding {
     roi: Option<String>,
     /// Whether --levels was given.
     levels: bool,
+    /// Whether --step was given.
+    step: bool,
+    /// A digital-cinema profile.
+    cinema: Option<Cinema>,
     pub threads: Option<usize>,
 }
 
@@ -130,6 +142,17 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
             let v = a.value(flag)?;
             p.step = fraction(flag, &v)?;
             c.irreversible = true;
+            c.step = true;
+        }
+        "--cinema" => {
+            let v = a.value(flag)?;
+            let name = v.to_ascii_lowercase();
+            c.cinema = Some(match name.trim_start_matches("cinema") {
+                "2k-24" | "2k24" | "2k" => Cinema::Cinema2k24,
+                "2k-48" | "2k48" => Cinema::Cinema2k48,
+                "4k-24" | "4k24" | "4k" => Cinema::Cinema4k24,
+                _ => return usage(format!("{flag}: `{v}` is not 2k-24, 2k-48 or 4k-24")),
+            });
         }
         "--levels" => {
             p.levels = a.parse(flag)?;
@@ -199,7 +222,12 @@ pub fn coding_flag(flag: &str, a: &mut Args, c: &mut Coding) -> Res<bool> {
             p.tile_parts = match a.value(flag)?.as_str() {
                 "one" => TileParts::One,
                 "resolution" | "resolutions" => TileParts::ByResolution,
-                other => return usage(format!("{flag}: `{other}` is not one or resolution")),
+                "component" | "components" => TileParts::ByComponent,
+                other => {
+                    return usage(format!(
+                        "{flag}: `{other}` is not one, resolution or component"
+                    ));
+                }
             }
         }
         "--sop" => p.sop = true,
@@ -303,6 +331,35 @@ pub fn params_for(c: &Coding, channels: &[Channel]) -> Res<(EncodeParams, Vec<(u
     }
     if !c.levels && !p.decomposition.is_empty() {
         p.levels = p.decomposition.len() as u8;
+    }
+    if let Some(cinema) = c.cinema {
+        // The profile's settings where none were given; what conflicts, the encoder refuses.
+        if c.lossless {
+            return usage("--cinema takes the 9-7 wavelet: not --lossless");
+        }
+        let base = EncodeParams::cinema(0, 0, cinema);
+        let default = EncodeParams::default();
+        p.reversible = false;
+        if !c.step {
+            p.step = base.step;
+        }
+        if !c.levels {
+            p.levels = base.levels;
+        }
+        if p.code_block == default.code_block {
+            p.code_block = base.code_block;
+        }
+        if p.precincts.is_empty() {
+            p.precincts = base.precincts;
+        }
+        if p.progression == default.progression {
+            p.progression = base.progression;
+        }
+        if p.tile_parts == TileParts::One {
+            p.tile_parts = TileParts::ByComponent;
+        }
+        p.tlm = true;
+        p.cinema = Some(cinema);
     }
     p.threads = c.threads.unwrap_or_else(args::default_threads);
     // The image's size is the largest component's; the others are subsampled.
