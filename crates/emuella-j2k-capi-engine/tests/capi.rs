@@ -862,3 +862,103 @@ fn cinema_profiles_are_written_when_asked() {
         assert_ne!(status, EJ2K_OK);
     }
 }
+
+/// The Part 2 options: lossless round trips of signed 12-bit samples through each, the
+/// array transform, refusals, and an older caller's options without them.
+#[test]
+fn part2_options_are_written_when_asked() {
+    let (w, h) = (33_u32, 27_u32);
+    let samples: Vec<i32> = (0..w * h)
+        .map(|i| (i.wrapping_mul(2654435761) >> 20) as i32 % 4096 - 2048)
+        .collect();
+    let comp = ej2k_component {
+        samples: samples.as_ptr(),
+        stride: 0,
+        precision: 12,
+        is_signed: 1,
+        dx: 1,
+        dy: 1,
+    };
+    let err = |r: Result<Buffer, String>| r.err().unwrap_or_default();
+    let run = |o: &ej2k_encode_options| -> Result<Buffer, String> {
+        let mut out = null_mut();
+        // SAFETY: the component, its samples and the options are live locals.
+        let status = unsafe { ej2k_encode(&comp, 1, o, &mut out) };
+        if status == EJ2K_OK {
+            Ok(Buffer(out))
+        } else {
+            Err(last_error())
+        }
+    };
+    let base = || {
+        let mut o = encode_options();
+        (o.width, o.height) = (w, h);
+        o
+    };
+    let decomposition = [1_u8, 2, 3];
+    let (most, splits) = ([3_u8, 1], [3_u8, 2, 0, 3, 0, 0, 2, 0, 3]);
+    let mut cases = Vec::new();
+    let mut o = base();
+    o.decomposition = decomposition.as_ptr();
+    o.num_decomposition = decomposition.len();
+    o.kernel = EJ2K_KERNEL_REV53;
+    cases.push(o);
+    let mut o = base();
+    o.sub_levels_most = most.as_ptr();
+    o.num_sub_levels_most = most.len();
+    o.sub_levels_splits = splits.as_ptr();
+    o.num_sub_levels_splits = splits.len();
+    cases.push(o);
+    let mut o = base();
+    o.nlt = EJ2K_NLT_BINARY_COMPLEMENT;
+    o.code_block_style = 0x01;
+    o.bypass_extension = 2;
+    cases.push(o);
+    for o in &cases {
+        let coded = run(o).unwrap();
+        assert_eq!(
+            decode(coded.bytes(), 0, None).unwrap().planes(),
+            vec![samples.clone()]
+        );
+    }
+    // The NLT and the bypass extension are written: NLT, and Rsiz's Part 2 bit.
+    let coded = run(&cases[2]).unwrap();
+    assert!(coded.bytes().windows(2).any(|m| m == [0xff, 0x76]));
+    assert_ne!(coded.bytes()[6] & 0x80, 0);
+    // An older caller's options end at cinema: none of these apply.
+    let mut old = cases[2];
+    old.struct_size = std::mem::offset_of!(ej2k_encode_options, decomposition) as u32;
+    let coded = run(&old).unwrap();
+    assert!(!coded.bytes().windows(2).any(|m| m == [0xff, 0x76]));
+    // Refusals: unknown kernel or NLT, an extension without bypass, splits without most.
+    let mut bad = base();
+    bad.kernel = 9;
+    assert!(err(run(&bad)).contains("EJ2K_KERNEL_"));
+    let mut bad = base();
+    bad.nlt = 1;
+    assert!(err(run(&bad)).contains("EJ2K_NLT_"));
+    let mut bad = base();
+    bad.bypass_extension = 1;
+    assert!(run(&bad).is_err());
+    let mut bad = base();
+    bad.sub_levels_splits = splits.as_ptr();
+    bad.num_sub_levels_splits = splits.len();
+    assert!(err(run(&bad)).contains("sub_levels_most"));
+
+    // The array transform, irreversible: three components, offsets by default.
+    let planes = pattern(32, 24, 3, 255);
+    let matrix = [1.0_f32, 0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let mut o = encode_options();
+    (o.width, o.height) = (32, 24);
+    o.reversible = 0;
+    o.mct = 0;
+    o.step = 1.0 / 1024.0;
+    o.array_mct = matrix.as_ptr();
+    o.num_array_mct = matrix.len();
+    let coded = encode(&planes, 8, &o);
+    assert!(coded.bytes().windows(2).any(|m| m == [0xff, 0x74]));
+    let back = decode(coded.bytes(), 0, None).unwrap().planes();
+    for (b, p) in back.iter().zip(&planes) {
+        assert!(b.iter().zip(p).all(|(x, y)| (x - y).abs() <= 3));
+    }
+}

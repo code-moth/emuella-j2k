@@ -103,6 +103,12 @@ For an MJ2 frame of two fields, `ej2k_open` with no flags decodes both fields wo
 | `alpha` | JP2: `EJ2K_ALPHA_AUTO`, `_NONE`, `_STRAIGHT`, `_PREMULTIPLIED` | auto |
 | `color_space` | JP2: the enumerated space named, 16 sRGB, 17 grey, 18 sYCC or 12 CMYK (appended after ABI version 1) | 0: by colours |
 | `cinema` | `EJ2K_CINEMA_2K_24`, `_2K_48`, `_4K_24`: a digital-cinema codestream; options left at their defaults take the profile's settings (appended after ABI version 1) | `EJ2K_CINEMA_NONE` |
+| `decomposition`, `num_decomposition` | Part 2 DFS: each level's split, finest first (1 both ways, 2 across, 3 down); sets the levels (appended after ABI version 1, as are the rows below) | none |
+| `sub_levels_most`, `sub_levels_splits` (+ counts) | Part 2 ADS: each level's most sub-levels (1–3, finest first), then each sub-band's split (0 whole, 1 both ways, 2 across, 3 down) | none |
+| `kernel` | `EJ2K_KERNEL_REV53`, `_IRV53`, `_IRV97`: the wavelet as a Part 2 arbitrary kernel (ATK) | `EJ2K_KERNEL_NONE` |
+| `nlt` | `EJ2K_NLT_BINARY_COMPLEMENT`: Amendment 3's NLT of every signed component | `EJ2K_NLT_NONE` |
+| `array_mct`, `array_mct_offsets` (+ counts) | an irreversible array-based component transform (with `reversible` 0): decoding matrix row by row, and offsets (none: the level shifts) | none |
+| `bypass_extension` | 1 to 3 with bypass in `code_block_style`: raw passes from an earlier bit-plane (Annex P) | 0 |
 
 Each `ej2k_component` gives `samples` (int32, row by row), `stride` (0: the width), `precision`
 (1–31), `is_signed`, `dx`, `dy`. A subsampled component holds

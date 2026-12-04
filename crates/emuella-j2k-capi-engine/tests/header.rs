@@ -95,6 +95,15 @@ fn header_constants_match() {
         ("EJ2K_CINEMA_2K_24", EJ2K_CINEMA_2K_24.into()),
         ("EJ2K_CINEMA_2K_48", EJ2K_CINEMA_2K_48.into()),
         ("EJ2K_CINEMA_4K_24", EJ2K_CINEMA_4K_24.into()),
+        ("EJ2K_KERNEL_NONE", EJ2K_KERNEL_NONE.into()),
+        ("EJ2K_KERNEL_REV53", EJ2K_KERNEL_REV53.into()),
+        ("EJ2K_KERNEL_IRV53", EJ2K_KERNEL_IRV53.into()),
+        ("EJ2K_KERNEL_IRV97", EJ2K_KERNEL_IRV97.into()),
+        ("EJ2K_NLT_NONE", EJ2K_NLT_NONE.into()),
+        (
+            "EJ2K_NLT_BINARY_COMPLEMENT",
+            EJ2K_NLT_BINARY_COMPLEMENT.into(),
+        ),
     ];
     let text = without_comments(&header());
     let mut defined = Vec::new();
@@ -135,8 +144,16 @@ fn structure_layout() {
         assert_eq!(size_of::<ej2k_decode_options>(), 40 + 8 * 4);
         assert_eq!(size_of::<ej2k_plane>(), 40 + 8);
         assert_eq!(size_of::<ej2k_component>(), 32);
-        // alpha, plt, color_space and cinema appended.
-        assert_eq!(size_of::<ej2k_encode_options>(), 26 * 4 + 9 * 8 + 16);
+        // alpha, plt, color_space and cinema appended, then the Part 2 options: five
+        // pointer-and-count pairs, kernel, nlt and bypass_extension (padded to 8).
+        assert_eq!(
+            size_of::<ej2k_encode_options>(),
+            26 * 4 + 9 * 8 + 16 + 10 * 8 + 3 * 4 + 4
+        );
+        assert_eq!(
+            std::mem::offset_of!(ej2k_encode_options, decomposition),
+            26 * 4 + 9 * 8 + 16
+        );
         assert_eq!(
             std::mem::offset_of!(ej2k_encode_options, alpha),
             26 * 4 + 9 * 8

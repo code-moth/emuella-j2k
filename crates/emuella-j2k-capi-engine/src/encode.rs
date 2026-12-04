@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use std::ffi::{CStr, c_char};
 
 use emuella_j2k_engine::{
-    ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, Jp2Boxes, Progression, TileParts,
-    encode,
+    ArrayMct, ChannelDefinitions, Cinema, EncodeComponent, EncodeParams, Jp2Boxes, Kernel,
+    NonLinearity, Progression, SubLevels, TileParts, encode,
 };
 
 use crate::file::give_buffer;
@@ -49,6 +49,20 @@ pub const EJ2K_CINEMA_2K_24: u32 = 1;
 pub const EJ2K_CINEMA_2K_48: u32 = 2;
 /// The 4K digital-cinema profile at 24 frames a second.
 pub const EJ2K_CINEMA_4K_24: u32 = 3;
+
+/// The wavelet as the codestream's own, with no arbitrary kernel (ATK).
+pub const EJ2K_KERNEL_NONE: u32 = 0;
+/// The reversible 5-3 written as an arbitrary kernel (Part 2 ATK).
+pub const EJ2K_KERNEL_REV53: u32 = 1;
+/// An irreversible 5-3 written as an arbitrary kernel.
+pub const EJ2K_KERNEL_IRV53: u32 = 2;
+/// The 9-7 written as an arbitrary kernel.
+pub const EJ2K_KERNEL_IRV97: u32 = 3;
+
+/// No non-linear point transform.
+pub const EJ2K_NLT_NONE: u32 = 0;
+/// Amendment 3's binary complement (Tnlt 3) of every signed component.
+pub const EJ2K_NLT_BINARY_COMPLEMENT: u32 = 3;
 
 /// One component to encode (`ej2k_component`).
 #[repr(C)]
@@ -110,6 +124,31 @@ pub struct ej2k_encode_options {
     pub color_space: u32,
     /// Appended after ABI version 1: `EJ2K_CINEMA_*`, a digital-cinema profile.
     pub cinema: u32,
+    /// Appended after ABI version 1: Part 2's arbitrary decomposition (DFS), each level's
+    /// split, finest first (1 both ways, 2 across, 3 down); sets the levels.
+    pub decomposition: *const u8,
+    pub num_decomposition: usize,
+    /// Appended after ABI version 1: sub-level decompositions (ADS), each level's most
+    /// sub-levels (1 to 3, finest first), then each sub-band's split (0 whole, 1 both ways,
+    /// 2 across, 3 down); none of `most` for no ADS.
+    pub sub_levels_most: *const u8,
+    pub num_sub_levels_most: usize,
+    pub sub_levels_splits: *const u8,
+    pub num_sub_levels_splits: usize,
+    /// Appended after ABI version 1: `EJ2K_KERNEL_*`, the wavelet as an arbitrary kernel.
+    pub kernel: u32,
+    /// Appended after ABI version 1: `EJ2K_NLT_*`.
+    pub nlt: u32,
+    /// Appended after ABI version 1: an irreversible array-based component transform over
+    /// every component (`reversible` 0): its decoding matrix row by row, components by
+    /// components, and each component's offset (none: the level shifts).
+    pub array_mct: *const f32,
+    pub num_array_mct: usize,
+    pub array_mct_offsets: *const f32,
+    pub num_array_mct_offsets: usize,
+    /// Appended after ABI version 1: with bypass in `code_block_style`, 1 to 3 starts the raw
+    /// passes at an earlier bit-plane (Part 2 Annex P); 0 for Part 1's.
+    pub bypass_extension: u32,
 }
 
 impl Default for ej2k_encode_options {
@@ -157,6 +196,19 @@ impl Default for ej2k_encode_options {
             plt: 0,
             color_space: 0,
             cinema: EJ2K_CINEMA_NONE,
+            decomposition: std::ptr::null(),
+            num_decomposition: 0,
+            sub_levels_most: std::ptr::null(),
+            num_sub_levels_most: 0,
+            sub_levels_splits: std::ptr::null(),
+            num_sub_levels_splits: 0,
+            kernel: EJ2K_KERNEL_NONE,
+            nlt: EJ2K_NLT_NONE,
+            array_mct: std::ptr::null(),
+            num_array_mct: 0,
+            array_mct_offsets: std::ptr::null(),
+            num_array_mct_offsets: 0,
+            bypass_extension: 0,
         }
     }
 }
@@ -226,6 +278,42 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
                 .or_else(|_| argument("the comment is not UTF-8"))?,
         )
     };
+    // SAFETY: the caller's contract, for each pointer and its count.
+    let (decomposition, most, splits, matrix, offsets) = unsafe {
+        (
+            slice(o.decomposition, o.num_decomposition, "decomposition")?,
+            slice(o.sub_levels_most, o.num_sub_levels_most, "sub_levels_most")?,
+            slice(
+                o.sub_levels_splits,
+                o.num_sub_levels_splits,
+                "sub_levels_splits",
+            )?,
+            slice(o.array_mct, o.num_array_mct, "array_mct")?,
+            slice(
+                o.array_mct_offsets,
+                o.num_array_mct_offsets,
+                "array_mct_offsets",
+            )?,
+        )
+    };
+    let kernel = match o.kernel {
+        EJ2K_KERNEL_NONE => None,
+        EJ2K_KERNEL_REV53 => Some(Kernel::reversible_53()),
+        EJ2K_KERNEL_IRV53 => Some(Kernel::irreversible_53()),
+        EJ2K_KERNEL_IRV97 => Some(Kernel::irreversible_97()),
+        k => return argument(format!("kernel {k} is none of EJ2K_KERNEL_*")),
+    };
+    let nlt = match o.nlt {
+        EJ2K_NLT_NONE => None,
+        EJ2K_NLT_BINARY_COMPLEMENT => Some(NonLinearity::BinaryComplement),
+        n => return argument(format!("nlt {n} is none of EJ2K_NLT_*")),
+    };
+    if !splits.is_empty() && most.is_empty() {
+        return argument("sub_levels_splits without sub_levels_most");
+    }
+    if !offsets.is_empty() && matrix.is_empty() {
+        return argument("array_mct_offsets without array_mct");
+    }
     let cinema = match o.cinema {
         EJ2K_CINEMA_NONE => None,
         EJ2K_CINEMA_2K_24 => Some(Cinema::Cinema2k24),
@@ -282,8 +370,24 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
         layers: rates.to_vec(),
         layer_psnr: psnr.to_vec(),
         cinema,
+        decomposition: decomposition.to_vec(),
+        sub_levels: (!most.is_empty()).then(|| SubLevels {
+            most: most.to_vec(),
+            splits: splits.to_vec(),
+        }),
+        kernel,
+        nlt,
+        array_mct: (!matrix.is_empty()).then(|| ArrayMct {
+            matrix: matrix.to_vec(),
+            offsets: offsets.to_vec(),
+        }),
+        bypass_extension: small(o.bypass_extension, "bypass_extension")?,
         ..defaults
     };
+    // A decomposition has one split a level, so it sets the levels.
+    if !decomposition.is_empty() {
+        p.levels = small(decomposition.len() as u32, "num_decomposition")?;
+    }
     if let Some(cinema) = cinema {
         // The profile's settings where the options keep their defaults; what conflicts, the
         // encoder refuses.
@@ -397,9 +501,24 @@ pub unsafe extern "C" fn ej2k_encode(
         // SAFETY: the caller's contract.
         let options = unsafe { read_versioned(options, "options") }?;
         // SAFETY: the caller's contract.
-        let params = unsafe { params(&options) }?;
+        let mut params = unsafe { params(&options) }?;
         // SAFETY: the caller's contract.
         let list = unsafe { slice(components, count, "components") }?;
+        // An array transform's offsets default to the components' level shifts.
+        if let Some(a) = &mut params.array_mct
+            && a.offsets.is_empty()
+        {
+            a.offsets = list
+                .iter()
+                .map(|c| {
+                    if c.is_signed != 0 || c.precision == 0 || c.precision > 31 {
+                        0.0
+                    } else {
+                        (1_u64 << (c.precision - 1)) as f32
+                    }
+                })
+                .collect();
+        }
         let owned = list
             .iter()
             .enumerate()

@@ -341,6 +341,16 @@ ej2k_status ej2k_image_interleave(const ej2k_image *image,
 #define EJ2K_CINEMA_2K_48 2 /* 2K at 48 frames a second */
 #define EJ2K_CINEMA_4K_24 3 /* 4K at 24 frames a second */
 
+/* The wavelet written as a Part 2 arbitrary kernel (ej2k_encode_options.kernel). */
+#define EJ2K_KERNEL_NONE 0  /* the codestream's own 5-3 or 9-7 */
+#define EJ2K_KERNEL_REV53 1 /* the reversible 5-3 */
+#define EJ2K_KERNEL_IRV53 2 /* an irreversible 5-3 */
+#define EJ2K_KERNEL_IRV97 3 /* the 9-7 */
+
+/* Part 2 non-linear point transforms (ej2k_encode_options.nlt). */
+#define EJ2K_NLT_NONE 0
+#define EJ2K_NLT_BINARY_COMPLEMENT 3 /* Amendment 3, of every signed component */
+
 /* One component to encode. The component's grid is
  * ceil((x0 + width) / dx) - ceil(x0 / dx) samples across and likewise
  * down, x0, y0, width and height being the image's. */
@@ -416,6 +426,31 @@ typedef struct ej2k_encode_options {
      * size is kept within the profile's caps (layer_rates may ask for less).
      * Options the profile does not admit are refused. */
     uint32_t cinema;
+    /* Appended after ABI version 1: Part 2 coding. An arbitrary
+     * decomposition (DFS): each level's split, finest first, 1 both ways,
+     * 2 across, 3 down; it sets the levels. */
+    const uint8_t *decomposition;
+    size_t num_decomposition;
+    /* Sub-level decompositions (ADS): each level's most sub-levels, 1 to 3,
+     * finest first (the last for the levels past it), then each sub-band's
+     * split, 0 whole, 1 both ways, 2 across, 3 down (none: both ways). No
+     * most for no ADS. */
+    const uint8_t *sub_levels_most;
+    size_t num_sub_levels_most;
+    const uint8_t *sub_levels_splits;
+    size_t num_sub_levels_splits;
+    uint32_t kernel; /* EJ2K_KERNEL_*: the wavelet as an arbitrary kernel (ATK) */
+    uint32_t nlt;    /* EJ2K_NLT_* */
+    /* An irreversible array-based component transform over every component
+     * (with reversible 0): its decoding matrix row by row, count * count
+     * values, and each component's offset (none: the level shifts). */
+    const float *array_mct;
+    size_t num_array_mct;
+    const float *array_mct_offsets;
+    size_t num_array_mct_offsets;
+    /* With bypass in code_block_style, 1 to 3 starts the raw passes at an
+     * earlier bit-plane (Annex P); 0 for Part 1's. */
+    uint32_t bypass_extension;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

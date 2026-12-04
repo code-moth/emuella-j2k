@@ -8,6 +8,10 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- C API: `ej2k_encode_options` gains the Part 2 options, appended: `decomposition`,
+  `sub_levels_most`/`sub_levels_splits`, `kernel` (`EJ2K_KERNEL_*`), `nlt` (`EJ2K_NLT_*`),
+  `array_mct`/`array_mct_offsets` and `bypass_extension`. Callers built against the older
+  header pass the smaller `struct_size` and get none of them.
 - CLI: `--sub-levels` (ADS), `--nlt binary-complement` and `--bypass-extension` (Annex P), so
   every Part 2 coding option the encoder has can be given on the command line.
 - Python: `encode()` takes `codeblock_style` and the Part 2 options `decomposition`,
