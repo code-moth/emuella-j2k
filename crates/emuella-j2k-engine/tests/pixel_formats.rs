@@ -163,10 +163,58 @@ fn half_floats_round_trip_through_a_jpx_file() {
         );
         assert!((got - f64::from(v)).abs() < 2e-3, "{got} for {v}");
     }
-    // The renderer does not draw non-integer channels; it says so.
-    match jpx_render(&file, 0, &opts()) {
-        Err(Error::Unsupported(m)) => assert!(m.contains("pixel format"), "{m}"),
-        other => panic!("{:?}", other.map(|_| ())),
+    // The renderer draws them as intensities, 1.0 full, clamped to 0 to 1.
+    let drawn = jpx_render(&file, 0, &opts()).unwrap();
+    let grey = &drawn.planes[0];
+    let max = f64::from((1_u32 << grey.precision) - 1);
+    for (&d, &v) in grey.data.iter().zip(&values) {
+        let half = f64::from(f32::from_bits(f16_to_f32_bits(half_bits(v))));
+        let want = (half.clamp(0.0, 1.0) * max).round();
+        assert!((f64::from(d) - want).abs() <= 1.0, "{d} for {v}");
+    }
+    // Fixed point: 16-bit unsigned, 15 fractional bits, 1.0 at 32,768 and past it clamped.
+    let fixed: Vec<i32> = (0..16).map(|i| i * 4096).collect();
+    let cs = stream(std::slice::from_ref(&fixed), 16, false, false);
+    let params = JpxParams {
+        color_spaces: vec![17],
+        layers: vec![JpxLayerParams {
+            pixel_formats: vec![PixelFormat::Fixed { fraction_bits: 15 }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let drawn = jpx_render(&jpx_file(&[&cs], &params).unwrap(), 0, &opts()).unwrap();
+    let grey = &drawn.planes[0];
+    let max = f64::from((1_u32 << grey.precision) - 1);
+    for (&d, &f) in grey.data.iter().zip(&fixed) {
+        let want = (f64::from(f) / 32768.0).min(1.0) * max;
+        assert!((f64::from(d) - want.round()).abs() <= 1.0, "{d} for {f}");
+    }
+}
+
+/// A mantissa channel and its exponent channel, associated with the same colour, render as
+/// `mantissa · 2^(exponent − 136)`.
+#[test]
+fn mantissa_and_exponent_channels_render() {
+    let mantissa: Vec<i32> = (0..16).map(|i| i * 17).collect();
+    let exponent: Vec<i32> = (0..16).map(|i| 127 + i % 3).collect();
+    let cs = stream(&[mantissa.clone(), exponent.clone()], 8, false, false);
+    let params = JpxParams {
+        color_spaces: vec![17],
+        layers: vec![JpxLayerParams {
+            pixel_formats: vec![PixelFormat::Mantissa, PixelFormat::Exponent],
+            channel_definitions: vec![(0, 0, 1), (1, 65_535, 1)],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let drawn = jpx_render(&jpx_file(&[&cs], &params).unwrap(), 0, &opts()).unwrap();
+    let grey = &drawn.planes[0];
+    let max = f64::from((1_u32 << grey.precision) - 1);
+    for ((&d, &m), &e) in grey.data.iter().zip(&mantissa).zip(&exponent) {
+        let v = mantissa_exponent(f64::from(m), f64::from(e));
+        let want = (v.min(1.0) * max).round();
+        assert!((f64::from(d) - want).abs() <= 1.0, "{d} for {m}, {e}");
     }
 }
 

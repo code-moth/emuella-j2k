@@ -87,8 +87,10 @@ channels with 10 mantissa bits), or as RGBE-style mantissa and exponent channels
 `cdef` (`Mantissa`, `Exponent`; `mantissa_exponent` joins them). `JpxLayer::pixel_formats`
 gives a layer's, and `PixelFormat::value` turns a decoded sample into its number. Floats code
 best as signed integers with NLT type 3 (`NonLinearity::BinaryComplement`), which makes their
-sign and magnitude two's complement. The renderer draws only integer channels and refuses
-others by name. `JpxLayerParams::pixel_formats` writes the box, with features 80 to 82.
+sign and magnitude two's complement. The renderer draws non-integer channels (fixed point,
+floats, and mantissas with the exponent channel associated with their colour, else with the
+whole image) as intensities with 1.0 the full one (Table M.24bis's MAXᵢ), clamped to 0 to 1,
+NaN as 0. `JpxLayerParams::pixel_formats` writes the box, with features 80 to 82.
 
 `colr` method 5 names a colour space by Rec. ITU-T H.273 code points (`ColourParams`). The
 renderer takes BT.709 primaries with the sRGB transfer at full range as sRGB, with the

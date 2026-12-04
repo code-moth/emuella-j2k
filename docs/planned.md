@@ -46,11 +46,6 @@ can be implemented from it.
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
   4, with an extra SPcod/SPcoc field; Annex I), refused today when set.
 
-## JPX file format (Annex M)
-
-- **Rendering non-integer pixel formats.** `pxfm` is read and written, but the renderer
-  draws only integer channels.
-
 ## Speed
 
 - **PLT in the engine's decoder.** The encoder writes PLT (`plt`), and the facade's

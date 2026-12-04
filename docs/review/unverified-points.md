@@ -283,9 +283,11 @@ Checked on 4 December 2026 against T.801 (06/2021) M.11 with Cor. 3, Cor. 4 and 
       mantissa bits; e = channel bits − 1 − m, bias 2^(e−1) − 1, IEEE 60559 subnormals,
       infinities, NaN); other codes refused as unsupported. In the JP2 header or a layer
       header, the layer's taking precedence. Features 80–82 (Table M.15). Half floats with
-      NLT type 3 round-trip exactly. Choices: the renderer refuses non-integer channels
-      rather than map them to MAXᵢ = 1.0 (Table M.24bis); the count N is not checked
-      against the layer's channels on reading. No independent file was available.
+      NLT type 3 round-trip exactly. Choices: the renderer draws non-integer channels as
+      intensities, MAXᵢ = 1.0 (Table M.24bis), MIN 0, clamped, NaN as 0; a mantissa takes
+      the exponent channel associated with its colour, else the one associated with the
+      whole image (association 0); the count N is not checked against the layer's channels
+      on reading. No independent file was available.
 - [x] ✓ `colr` METH 5 (M.11.7.3.4, Table M.28bis): COLPRIMS, TRANSFC, MATCOEFFS 16 bits each,
       then VIDFRNG in the top bit of a last byte. **Done, read and written.** The text gives
       no rreq feature for it. H.273's (1, 13, 0, full) is read as sRGB and (1, 13, 5 or 6,

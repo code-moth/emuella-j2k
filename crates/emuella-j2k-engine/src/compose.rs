@@ -1301,16 +1301,6 @@ impl<'a> JpxScene<'a> {
     /// Decode a layer and bring it to sRGB (or grey), premultiplied.
     fn layer_image(&self, n: usize, o: &RenderOptions<'_>, work: &mut u64) -> Result<LayerImage> {
         let layer = &self.layers[n];
-        if let Some((c, f)) = layer
-            .pixel_formats
-            .iter()
-            .find(|(_, f)| *f != PixelFormat::Integer)
-        {
-            return Err(Error::Unsupported(format!(
-                "layer {n}: channel {c}'s pixel format {f:?}; decode it and read its samples \
-                 with PixelFormat::value"
-            )));
-        }
         let (w, h) = self.layer_size(n)?;
         let params = DecodeParams {
             threads: o.threads,
@@ -1450,6 +1440,37 @@ impl<'a> JpxScene<'a> {
             };
             (max, shift)
         };
+        // A channel's pixel format (pxfm, M.11.7.8), and a mantissa channel's exponent channel:
+        // the exponent channel associated with the same colour, else with the whole image.
+        let format = |c: usize| {
+            layer
+                .pixel_formats
+                .iter()
+                .find(|(k, _)| usize::from(*k) == c)
+                .map_or(PixelFormat::Integer, |&(_, f)| f)
+        };
+        let association = |c: usize| defs.iter().find(|d| usize::from(d.0) == c).map(|d| d.2);
+        let exponent_of = |c: usize| -> Result<usize> {
+            let own = association(c);
+            let exponents: Vec<usize> = layer
+                .pixel_formats
+                .iter()
+                .filter(|(_, f)| *f == PixelFormat::Exponent)
+                .map(|&(k, _)| usize::from(k))
+                .collect();
+            exponents
+                .iter()
+                .find(|&&e| own.is_some() && association(e) == own)
+                .or_else(|| exponents.iter().find(|&&e| association(e) == Some(0)))
+                .copied()
+                .filter(|&e| e < channels.len())
+                .ok_or_else(|| {
+                    Error::Corrupt(format!(
+                        "layer {n}: mantissa channel {c} with no exponent channel of its colour \
+                         or the whole image"
+                    ))
+                })
+        };
         let sample = |c: usize| -> Result<Vec<f32>> {
             let s = &channels[c];
             let (max, shift) = normal(s);
@@ -1457,11 +1478,46 @@ impl<'a> JpxScene<'a> {
             let rows = s.indices(h, layer.grid.1, false);
             let mut out = zeroed::<f32>(total, "a layer")?;
             let pw = s.plane.width as usize;
+            let bits = s.plane.precision;
+            let f = format(c);
+            // Non-integer formats are colour intensities, 1.0 the full one (M.11.7.8: the
+            // bit patterns cast to numbers taken relative to the colour space), clamped to 0
+            // to 1; NaN is 0.
+            let exponent = match f {
+                PixelFormat::Mantissa => Some(&channels[exponent_of(c)?]),
+                _ => None,
+            };
+            if let Some(e) = exponent
+                && (e.plane.width, e.plane.height) != (s.plane.width, s.plane.height)
+            {
+                return Err(Error::Unsupported(format!(
+                    "layer {n}: mantissa channel {c} and its exponent channel of other sizes"
+                )));
+            }
             for (j, &r) in rows.iter().enumerate() {
                 let line = &s.plane.data[r * pw..];
-                for (i, &c) in cols.iter().enumerate() {
-                    out[j * w as usize + i] =
-                        ((f64::from(line[c]) + shift) / max).clamp(0.0, 1.0) as f32;
+                for (i, &k) in cols.iter().enumerate() {
+                    let v = match f {
+                        PixelFormat::Integer | PixelFormat::Exponent => {
+                            (f64::from(line[k]) + shift) / max
+                        }
+                        PixelFormat::Mantissa => {
+                            let e = exponent.expect("an exponent channel");
+                            let ev = PixelFormat::Integer.value(
+                                i64::from(e.plane.data[r * pw + k]),
+                                e.plane.precision,
+                                e.plane.signed,
+                            )?;
+                            let m = f.value(i64::from(line[k]), bits, s.plane.signed)?;
+                            mantissa_exponent(m, ev)
+                        }
+                        _ => f.value(i64::from(line[k]), bits, s.plane.signed)?,
+                    };
+                    out[j * w as usize + i] = if v.is_nan() {
+                        0.0
+                    } else {
+                        v.clamp(0.0, 1.0) as f32
+                    };
                 }
             }
             Ok(out)
