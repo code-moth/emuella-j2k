@@ -48,7 +48,7 @@ lossless or at a rate, and offers the file for download.
 ## API
 
 ```js
-import init, { decode, decodeToImageData, info, encode } from './pkg/emuella_j2k_wasm.js';
+import init, { decode, decodeToImageData, info, encode, jpxWrite } from './pkg/emuella_j2k_wasm.js';
 await init();
 
 const bytes = new Uint8Array(await file.arrayBuffer());
@@ -131,3 +131,15 @@ CMYK. Samples are scaled to 8 bits, signed ones offset by half their range.
 
 A kept opacity channel is written as a fourth (or second) component, and the JP2 file's channel
 definition box marks it as straight or premultiplied opacity, as `alpha` says.
+
+**`jpxWrite(codestreams, options)`** writes an array of codestreams (`Uint8Array`s, such as
+`encode(..., { jp2: false })` gives) into a JPX file, returned as a `Uint8Array`.
+
+| option | default | |
+|---|---|---|
+| `colorSpaces` | sRGB, or greyscale below three channels | each layer's enumerated colour space |
+| `fragmentSize` | none | split each codestream into fragments of at most this many bytes |
+| `layers` | one a codestream | each `{ codestreams, grid, opacity, channelDefinitions, colourParams, pixelFormats }`: `codestreams` numbers or `{ codestream, xr, yr, xo, yo }`; `opacity` `"last"`, `"last-premultiplied"` or a chroma key's values; `channelDefinitions` `[channel, type, association]`s; `colourParams` `{ primaries, transfer, matrix, fullRange }` (H.273); `pixelFormats` names (`"int"`, `"mantissa"`, `"exponent"`, `"fixed:<n>"`, `"float:<n>"`, `"half"`, `"single"`) |
+| `composition` | none | `{ width, height, loops, sets }`, each set `{ repeat, tick, instructions }`, each instruction any of `offset` `[x, y]`, `size` `[w, h]`, `life` `{ ticks, persist, nextUse }`, `crop` `[x, y, w, h]`, `rotation` `{ quarterTurns, flip }` |
+| `extensions` | none | compositing layer extensions boxes, each `{ repeat, codestreams, groups, lifeStartMs }`, each group `{ layers, sets }`; their codestreams are the last ones given |
+| `multipleCodestreams` | false | the extensions' codestreams in a multiple codestream box |

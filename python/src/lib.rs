@@ -4,6 +4,8 @@
 //! (`emuella_j2k::engine`). Samples go to and from numpy arrays; the GIL is released while
 //! the engine works.
 
+mod jpx_params;
+
 use std::borrow::Cow;
 use std::ops::Deref;
 
@@ -1556,14 +1558,22 @@ fn jpx_codestreams<'py>(py: Python<'py>, data: &Bound<'py, PyAny>) -> PyResult<B
     )
 }
 
-/// A JPX file of codestreams, one compositing layer each.
+/// A JPX file of codestreams: one compositing layer each, or `layers`; a `composition`;
+/// compositing layer `extensions`; their codestreams in a multiple codestream box with
+/// `multiple_codestreams`.
 #[pyfunction]
-#[pyo3(signature = (codestreams, *, color_spaces=None, fragment_size=None))]
+#[pyo3(signature = (codestreams, *, color_spaces=None, fragment_size=None, layers=None,
+    composition=None, extensions=None, multiple_codestreams=false))]
+#[allow(clippy::too_many_arguments)]
 fn jpx_write<'py>(
     py: Python<'py>,
     codestreams: Vec<Bound<'py, PyAny>>,
     color_spaces: Option<Vec<u32>>,
     fragment_size: Option<usize>,
+    layers: Option<Vec<Bound<'py, PyAny>>>,
+    composition: Option<Bound<'py, PyAny>>,
+    extensions: Option<Vec<Bound<'py, PyAny>>>,
+    multiple_codestreams: bool,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let owned = inputs(&codestreams)?;
     if fragment_size == Some(0) {
@@ -1572,7 +1582,21 @@ fn jpx_write<'py>(
     let params = engine::JpxParams {
         color_spaces: color_spaces.unwrap_or_default(),
         fragment_size,
-        ..Default::default()
+        layers: layers
+            .unwrap_or_default()
+            .iter()
+            .map(jpx_params::layer)
+            .collect::<PyResult<_>>()?,
+        composition: composition
+            .filter(|c| !c.is_none())
+            .map(|c| jpx_params::composition(&c))
+            .transpose()?,
+        extensions: extensions
+            .unwrap_or_default()
+            .iter()
+            .map(jpx_params::extension)
+            .collect::<PyResult<_>>()?,
+        multiple_codestreams,
     };
     let out = py
         .detach(|| {

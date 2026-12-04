@@ -595,6 +595,137 @@ fn motion_jpeg_2000_and_jpx() {
     }
 }
 
+/// `ej2k_write_jpx_with`: layers with pixel formats and opacity, a composition, and a
+/// compositing layer extensions box in a multiple codestream box, read back by the engine.
+#[test]
+fn jpx_files_with_layers_composition_and_extensions() {
+    let streams: Vec<Buffer> = (0..5)
+        .map(|k| {
+            let mut o = encode_options();
+            (o.width, o.height) = (8, 8);
+            encode(&[vec![k * 3; 64]], 8, &o)
+        })
+        .collect();
+    let ptrs: Vec<*const u8> = streams.iter().map(|b| b.bytes().as_ptr()).collect();
+    let sizes: Vec<usize> = streams.iter().map(|b| b.bytes().len()).collect();
+    let reg = |codestream: u16| ej2k_jpx_registration {
+        codestream,
+        xr: 1,
+        yr: 1,
+        xo: 0,
+        yo: 0,
+    };
+    let layer = |r: &ej2k_jpx_registration| ej2k_jpx_layer {
+        codestreams: r,
+        num_codestreams: 1,
+        grid_x: 1,
+        grid_y: 1,
+        opacity: EJ2K_OPACITY_NONE,
+        chroma_key: null(),
+        num_chroma_key: 0,
+        channel_definitions: null(),
+        num_channel_definitions: 0,
+        has_colour_params: 0,
+        primaries: 0,
+        transfer: 0,
+        matrix: 0,
+        full_range: 0,
+        pixel_formats: null(),
+        num_pixel_formats: 0,
+    };
+    let life = |ticks: u32, persist: u32| ej2k_jpx_instruction {
+        fields: EJ2K_INSTRUCTION_LIFE,
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        life: ticks,
+        persist,
+        next_use: 0,
+        crop_x: 0,
+        crop_y: 0,
+        crop_width: 0,
+        crop_height: 0,
+        quarter_turns: 0,
+        flip: 0,
+    };
+    let regs = [reg(0), reg(1), reg(2)];
+    let formats = [0x3004_u16];
+    let mut top = layer(&regs[0]);
+    top.pixel_formats = formats.as_ptr();
+    top.num_pixel_formats = 1;
+    let top_inst = [life(1, 1)];
+    let top_set = ej2k_jpx_set {
+        repeat: 0,
+        tick: 10,
+        instructions: top_inst.as_ptr(),
+        num_instructions: 1,
+    };
+    let thread_inst = [life(2, 0)];
+    let thread_set = ej2k_jpx_set {
+        repeat: 65_535,
+        tick: 10,
+        instructions: thread_inst.as_ptr(),
+        num_instructions: 1,
+    };
+    let group_layers = [layer(&regs[1]), layer(&regs[2])];
+    let groups = [
+        ej2k_jpx_group {
+            layers: &group_layers[0],
+            num_layers: 1,
+            sets: &thread_set,
+            num_sets: 1,
+        },
+        ej2k_jpx_group {
+            layers: &group_layers[1],
+            num_layers: 1,
+            sets: null(),
+            num_sets: 0,
+        },
+    ];
+    let extension = ej2k_jpx_extension {
+        repeat: 2,
+        codestreams: 2,
+        groups: groups.as_ptr(),
+        num_groups: 2,
+        has_life_start: 1,
+        life_start_ms: 10,
+    };
+    let mut o = ej2k_jpx_options::default();
+    // SAFETY: a live local of its own size.
+    check(unsafe { ej2k_jpx_options_init(&mut o, size_of::<ej2k_jpx_options>()) });
+    o.layers = &top;
+    o.num_layers = 1;
+    o.has_composition = 1;
+    (o.width, o.height) = (8, 8);
+    o.sets = &top_set;
+    o.num_sets = 1;
+    o.extensions = &extension;
+    o.num_extensions = 1;
+    o.multiple_codestreams = 1;
+    let mut out = null_mut();
+    // SAFETY: live locals, each pointer valid for its count.
+    check(unsafe { ej2k_write_jpx_with(ptrs.as_ptr(), sizes.as_ptr(), 5, &o, &mut out) });
+    let file = Buffer(out);
+    let scene = emuella_j2k_engine::jpx_scene(file.bytes()).unwrap();
+    assert_eq!(scene.layers.len(), 5);
+    assert_eq!(scene.extensions[0].threads[0].layers, vec![1, 3]);
+    assert_eq!(
+        scene.layers[0].pixel_formats,
+        vec![(
+            0,
+            emuella_j2k_engine::PixelFormat::Fixed { fraction_bits: 4 }
+        )]
+    );
+    assert!(file.bytes().windows(4).any(|w| w == b"j2cx"));
+    // A bad opacity is refused.
+    let bad = ej2k_jpx_layer { opacity: 9, ..top };
+    o.layers = &bad;
+    // SAFETY: as above.
+    let status = unsafe { ej2k_write_jpx_with(ptrs.as_ptr(), sizes.as_ptr(), 5, &o, &mut out) };
+    assert_eq!(status, EJ2K_ERR_ARGUMENT);
+}
+
 /// Every fixture of the engine's tests decodes through the C API to the engine's samples.
 #[test]
 fn mj2_fields_are_woven() {

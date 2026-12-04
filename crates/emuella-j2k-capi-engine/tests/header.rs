@@ -105,6 +105,21 @@ fn header_constants_match() {
             EJ2K_NLT_BINARY_COMPLEMENT.into(),
         ),
         ("EJ2K_NLT_GAMMA", EJ2K_NLT_GAMMA.into()),
+        ("EJ2K_OPACITY_NONE", EJ2K_OPACITY_NONE.into()),
+        ("EJ2K_OPACITY_LAST", EJ2K_OPACITY_LAST.into()),
+        (
+            "EJ2K_OPACITY_LAST_PREMULTIPLIED",
+            EJ2K_OPACITY_LAST_PREMULTIPLIED.into(),
+        ),
+        ("EJ2K_OPACITY_CHROMA_KEY", EJ2K_OPACITY_CHROMA_KEY.into()),
+        ("EJ2K_INSTRUCTION_OFFSET", EJ2K_INSTRUCTION_OFFSET.into()),
+        ("EJ2K_INSTRUCTION_SIZE", EJ2K_INSTRUCTION_SIZE.into()),
+        ("EJ2K_INSTRUCTION_LIFE", EJ2K_INSTRUCTION_LIFE.into()),
+        ("EJ2K_INSTRUCTION_CROP", EJ2K_INSTRUCTION_CROP.into()),
+        (
+            "EJ2K_INSTRUCTION_ROTATION",
+            EJ2K_INSTRUCTION_ROTATION.into(),
+        ),
         ("EJ2K_NLT_TABLE", EJ2K_NLT_TABLE.into()),
     ];
     let text = without_comments(&header());

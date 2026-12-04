@@ -863,6 +863,43 @@ pub fn code_block_style(names: &str) -> Result<u8, String> {
     Ok(bits)
 }
 
+/// A pixel format by name (Table M.35bis): int, mantissa, exponent, fixed:<n>, float:<n>,
+/// half or single.
+pub fn pixel_format(name: &str) -> Result<engine::PixelFormat, String> {
+    let bits = |n: &str| -> Result<u16, String> {
+        n.parse()
+            .ok()
+            .filter(|&b: &u16| b < 0x1000)
+            .ok_or_else(|| format!("`{n}` is not 0 to 4095 bits"))
+    };
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "int" | "integer" => engine::PixelFormat::Integer,
+        "mantissa" => engine::PixelFormat::Mantissa,
+        "exponent" => engine::PixelFormat::Exponent,
+        "half" => engine::PixelFormat::Float { mantissa_bits: 10 },
+        "single" => engine::PixelFormat::Float { mantissa_bits: 23 },
+        other => match other.split_once(':') {
+            Some(("fixed", n)) => engine::PixelFormat::Fixed {
+                fraction_bits: bits(n)?,
+            },
+            Some(("float", n)) => engine::PixelFormat::Float {
+                mantissa_bits: bits(n)?,
+            },
+            _ => {
+                return Err(format!(
+                    "pixel format {name:?} is not int, mantissa, exponent, fixed:<n>, \
+                     float:<n>, half or single"
+                ));
+            }
+        },
+    })
+}
+
+/// A JPX file of `codestreams` by `params` (layers, composition, extensions).
+pub fn jpx_write(codestreams: &[&[u8]], params: &engine::JpxParams) -> Result<Vec<u8>, String> {
+    engine::jpx_file(codestreams, params).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1174,5 +1211,81 @@ mod tests {
         assert_eq!(to_8(127, 8, true), 255);
         assert_eq!(to_8(4095, 12, false), 255);
         assert_eq!(to_8(1, 1, false), 255);
+    }
+
+    #[test]
+    fn jpx_files_are_written() {
+        let one = |v: u8| {
+            let flat = vec![v; 64];
+            encode(
+                Pixels::U8(&flat),
+                8,
+                8,
+                &EncodeOptions {
+                    channels: Some(1),
+                    jp2: false,
+                    ..EncodeOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let streams = [one(1), one(10), one(11)];
+        let refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+        let params = engine::JpxParams {
+            layers: vec![engine::JpxLayerParams {
+                pixel_formats: vec![pixel_format("fixed:4").unwrap()],
+                ..Default::default()
+            }],
+            composition: Some(engine::Composition {
+                width: 8,
+                height: 8,
+                loops: 0,
+                sets: vec![engine::InstructionSet {
+                    tick: 10,
+                    instructions: vec![engine::Instruction {
+                        life: Some(engine::Life {
+                            ticks: 1,
+                            persist: true,
+                            next_use: 0,
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }),
+            extensions: vec![engine::JpxExtensionParams {
+                repeat: 2,
+                codestreams: 1,
+                groups: vec![engine::JpxGroupParams {
+                    layers: vec![engine::JpxLayerParams::default()],
+                    sets: vec![engine::InstructionSet {
+                        repeat: engine::InstructionSet::FOREVER,
+                        tick: 10,
+                        instructions: vec![engine::Instruction {
+                            life: Some(engine::Life {
+                                ticks: 2,
+                                persist: false,
+                                next_use: 0,
+                            }),
+                            ..Default::default()
+                        }],
+                    }],
+                }],
+                life_start_ms: Some(10),
+            }],
+            multiple_codestreams: true,
+            ..Default::default()
+        };
+        let file = jpx_write(&refs, &params).unwrap();
+        assert_eq!(kind(&file).unwrap(), Kind::Jpx);
+        let scene = engine::jpx_scene(&file).unwrap();
+        assert_eq!(scene.layers.len(), 3);
+        assert_eq!(scene.extensions[0].threads[0].layers, vec![1, 2]);
+        assert!(file.windows(4).any(|w| w == b"j2cx"));
+        assert!(pixel_format("octal").is_err());
+        assert_eq!(
+            pixel_format("half").unwrap(),
+            engine::PixelFormat::Float { mantissa_bits: 10 }
+        );
     }
 }

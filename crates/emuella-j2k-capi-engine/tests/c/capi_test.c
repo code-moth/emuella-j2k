@@ -195,6 +195,11 @@ static void movies_and_jpx(void)
     ej2k_frame_info frame;
     ej2k_image *image = NULL;
     uint32_t spaces[1];
+    ej2k_jpx_options jo;
+    ej2k_jpx_layer layers[2];
+    ej2k_jpx_registration regs[2];
+    ej2k_jpx_instruction inst[2];
+    ej2k_jpx_set set;
     int f;
 
     for (f = 0; f < 3; f++) {
@@ -225,8 +230,43 @@ static void movies_and_jpx(void)
     OK(ej2k_decode_memory(data, size, 2, NULL, &image));
     CHECK(same(image));
     ej2k_image_free(image);
-
     ej2k_buffer_free(jpx);
+
+    /* Two layers, each its codestream, placed by a composition. */
+    OK(ej2k_jpx_options_init(&jo, sizeof jo));
+    CHECK(jo.struct_size == sizeof jo);
+    memset(layers, 0, sizeof layers);
+    memset(regs, 0, sizeof regs);
+    memset(inst, 0, sizeof inst);
+    for (f = 0; f < 2; f++) {
+        regs[f].codestream = (uint16_t)f;
+        regs[f].xr = regs[f].yr = 1;
+        layers[f].codestreams = &regs[f];
+        layers[f].num_codestreams = 1;
+        inst[f].fields = EJ2K_INSTRUCTION_OFFSET;
+        inst[f].x = (uint32_t)f;
+    }
+    set.repeat = 0;
+    set.tick = 0;
+    set.instructions = inst;
+    set.num_instructions = 2;
+    jo.layers = layers;
+    jo.num_layers = 2;
+    jo.has_composition = 1;
+    jo.width = W + 1;
+    jo.height = H;
+    jo.sets = &set;
+    jo.num_sets = 1;
+    OK(ej2k_write_jpx_with(ptrs, sizes, 2, &jo, &jpx));
+    bytes_of(jpx, &data, &size);
+    OK(ej2k_probe(data, size, &info));
+    CHECK(info.kind == EJ2K_KIND_JPX && info.count == 2);
+    ej2k_buffer_free(jpx);
+    jpx = NULL;
+    /* Unknown instruction fields are refused. */
+    inst[1].fields = 0x80;
+    CHECK(ej2k_write_jpx_with(ptrs, sizes, 2, &jo, &jpx) == EJ2K_ERR_ARGUMENT);
+
     ej2k_buffer_free(movie);
     for (f = 0; f < 3; f++)
         ej2k_buffer_free(frames[f]);
@@ -276,7 +316,7 @@ static void failures_and_flags(void)
  * below: the header's layout must be the library's. */
 static void sizes(int argc, char **argv)
 {
-    size_t c[8];
+    size_t c[15];
     int i;
     c[0] = sizeof(ej2k_decode_options);
     c[1] = sizeof(ej2k_encode_options);
@@ -286,8 +326,15 @@ static void sizes(int argc, char **argv)
     c[5] = sizeof(ej2k_component_info);
     c[6] = sizeof(ej2k_file_info);
     c[7] = sizeof(ej2k_frame_info);
-    CHECK(argc == 9);
-    for (i = 0; i < 8 && i + 1 < argc; i++) {
+    c[8] = sizeof(ej2k_jpx_registration);
+    c[9] = sizeof(ej2k_jpx_layer);
+    c[10] = sizeof(ej2k_jpx_instruction);
+    c[11] = sizeof(ej2k_jpx_set);
+    c[12] = sizeof(ej2k_jpx_group);
+    c[13] = sizeof(ej2k_jpx_extension);
+    c[14] = sizeof(ej2k_jpx_options);
+    CHECK(argc == 16);
+    for (i = 0; i < 15 && i + 1 < argc; i++) {
         if (strtoul(argv[i + 1], NULL, 10) != (unsigned long)c[i]) {
             fprintf(stderr, "structure %d: %lu bytes in C, %s in the library\n", i,
                     (unsigned long)c[i], argv[i + 1]);

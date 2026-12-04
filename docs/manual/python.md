@@ -131,7 +131,19 @@ data = j2k.mj2_write(frames, timescale=30000, frame_duration=1001)
 streams = j2k.jpx_codestreams(open("pages.jpx", "rb").read())
 page2 = j2k.decode("pages.jpx", codestream=1)
 data = j2k.jpx_write([j2k.encode(p) for p in pages], fragment_size=1 << 16)
+data = j2k.jpx_write(
+    [background, logo],
+    layers=[{"codestreams": [0]}, {"codestreams": [(1, 1, 1, 0, 0)], "opacity": "last"}],
+    composition={"width": 640, "height": 480, "sets": [
+        {"instructions": [{"offset": (0, 0)}, {"offset": (16, 16)}]},
+    ]},
+)
 ```
+
+`jpx_write`'s `layers` and `composition` are dicts as the stub describes (registration,
+opacity, channel definitions, H.273 colour, pixel formats; offsets, sizes, lives, crops and
+rotations); `extensions` writes compositing layer extensions boxes, and
+`multiple_codestreams` a multiple codestream box.
 
 `mj2_tracks` lists every track; `mj2_track_samples` reads a track's samples as stored;
 `mj2_write(..., audio=[...])` copies audio tracks from other ISO media files.

@@ -188,6 +188,13 @@ fn c_program() {
         size_of::<ej2k_component_info>(),
         size_of::<ej2k_file_info>(),
         size_of::<ej2k_frame_info>(),
+        size_of::<ej2k_jpx_registration>(),
+        size_of::<ej2k_jpx_layer>(),
+        size_of::<ej2k_jpx_instruction>(),
+        size_of::<ej2k_jpx_set>(),
+        size_of::<ej2k_jpx_group>(),
+        size_of::<ej2k_jpx_extension>(),
+        size_of::<ej2k_jpx_options>(),
     ];
     run("capi_test", "capi_test.c", false, Some("c89"), &sizes);
 }

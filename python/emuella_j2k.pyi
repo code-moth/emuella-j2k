@@ -306,8 +306,25 @@ def jpx_write(
     *,
     color_spaces: Sequence[int] | None = None,
     fragment_size: int | None = None,
+    layers: Sequence[dict[str, Any]] | None = None,
+    composition: dict[str, Any] | None = None,
+    extensions: Sequence[dict[str, Any]] | None = None,
+    multiple_codestreams: bool = False,
 ) -> bytes:
     """A JPX file of codestreams, one compositing layer each. ``color_spaces`` are
     enumerated colour spaces (16 sRGB, 17 greyscale, 18 sYCC, ...), by default sRGB for
     three components or more and greyscale for fewer; ``fragment_size`` splits each
-    codestream into fragments of at most that many bytes."""
+    codestream into fragments of at most that many bytes.
+
+    ``layers`` are dicts: ``codestreams`` (numbers, or ``(codestream, xr, yr, xo, yo)``
+    registrations), ``grid`` ``(xs, ys)``, ``opacity`` ('last', 'last-premultiplied' or a
+    chroma key's values), ``channel_definitions`` ``(channel, type, association)`` triples,
+    ``colour_params`` ``(primaries, transfer, matrix[, full_range])`` (H.273) and
+    ``pixel_formats`` (int, mantissa, exponent, 'fixed:<n>', 'float:<n>', half, single, or
+    codes). ``composition`` is a dict of ``width``, ``height``, ``loops`` and ``sets``, each
+    set ``repeat`` (65535 without end), ``tick`` (ms) and ``instructions``, each any of
+    ``offset`` ``(x, y)``, ``size`` ``(w, h)``, ``life`` ``(ticks, persist[, next_use])``,
+    ``crop`` ``(x, y, w, h)`` and ``rotation`` ``(quarter_turns, flip)``. ``extensions`` are
+    compositing layer extensions boxes: ``repeat``, ``codestreams`` (a replica's; the last
+    ones given), ``groups`` (``layers`` and ``sets``) and ``life_start_ms``;
+    ``multiple_codestreams`` puts their codestreams in a multiple codestream box."""

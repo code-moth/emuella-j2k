@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The JavaScript bindings: `decode`, `decodeToImageData`, `info` and `encode`.
+//! The JavaScript bindings: `decode`, `decodeToImageData`, `info`, `encode` and `jpxWrite`.
 //!
 //! Options are plain objects; a missing or `undefined` field takes its default. Failures are
 //! thrown as `Error`s carrying the decoder's or encoder's message. On targets other than
@@ -362,4 +362,236 @@ pub fn encode(
     };
     out.map(|bytes| Uint8Array::from(bytes.as_slice()))
         .map_err(|e| JsError::new(&e))
+}
+
+/// The objects of option `name`, an array of them.
+fn objects(options: &JsValue, name: &str) -> Result<Vec<JsValue>, JsError> {
+    match field(options, name)? {
+        None => Ok(Vec::new()),
+        Some(v) if Array::is_array(&v) => Ok(Array::from(&v).iter().collect()),
+        Some(_) => Err(JsError::new(&format!("option {name} must be an array"))),
+    }
+}
+
+/// `n` whole numbers of at most `max` each, from option `name`.
+fn wholes(options: &JsValue, name: &str, n: usize, max: f64) -> Result<Option<Vec<u32>>, JsError> {
+    let Some(v) = numbers(options, name)? else {
+        return Ok(None);
+    };
+    if v.len() != n
+        || v.iter()
+            .any(|&x| !(0.0..=max).contains(&x) || x.fract() != 0.0)
+    {
+        return Err(JsError::new(&format!(
+            "option {name} must be {n} whole numbers up to {max}"
+        )));
+    }
+    Ok(Some(v.into_iter().map(|x| x as u32).collect()))
+}
+
+fn jpx_layer(l: &JsValue) -> Result<emuella_j2k_engine::JpxLayerParams, JsError> {
+    use emuella_j2k_engine::{ColourParams, JpxLayerParams, Opacity, Registration};
+    let mut out = JpxLayerParams::default();
+    for r in objects(l, "codestreams")? {
+        out.codestreams.push(if let Some(n) = r.as_f64() {
+            if !(0.0..=65535.0).contains(&n) || n.fract() != 0.0 {
+                return Err(JsError::new("a layer's codestream must be 0 to 65535"));
+            }
+            Registration {
+                codestream: n as u16,
+                xr: 1,
+                yr: 1,
+                xo: 0,
+                yo: 0,
+            }
+        } else {
+            let at = |k: &str, max: f64, default: u64| -> Result<u64, JsError> {
+                Ok(whole(&r, k, max)?.unwrap_or(default))
+            };
+            Registration {
+                codestream: whole(&r, "codestream", 65535.0)?
+                    .ok_or_else(|| JsError::new("a registration needs codestream"))?
+                    as u16,
+                xr: at("xr", 255.0, 1)? as u8,
+                yr: at("yr", 255.0, 1)? as u8,
+                xo: at("xo", 255.0, 0)? as u8,
+                yo: at("yo", 255.0, 0)? as u8,
+            }
+        });
+    }
+    if let Some(g) = wholes(l, "grid", 2, 65535.0)? {
+        out.grid = (g[0] as u16, g[1] as u16);
+    }
+    out.opacity = match field(l, "opacity")? {
+        None => None,
+        Some(o) => Some(match o.as_string().as_deref() {
+            Some("last") => Opacity::Last,
+            Some("last-premultiplied") => Opacity::LastPremultiplied,
+            Some(other) => {
+                return Err(JsError::new(&format!(
+                    "opacity {other} is not \"last\", \"last-premultiplied\" or a chroma key"
+                )));
+            }
+            None => Opacity::ChromaKey(
+                numbers(l, "opacity")?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|v| v as i64)
+                    .collect(),
+            ),
+        }),
+    };
+    for d in objects(l, "channelDefinitions")? {
+        let t: Vec<f64> = if Array::is_array(&d) {
+            Array::from(&d).iter().filter_map(|x| x.as_f64()).collect()
+        } else {
+            Vec::new()
+        };
+        if t.len() != 3 || t.iter().any(|&x| !(0.0..=65535.0).contains(&x)) {
+            return Err(JsError::new(
+                "a channel definition is [channel, type, association]",
+            ));
+        }
+        out.channel_definitions
+            .push((t[0] as u16, t[1] as u16, t[2] as u16));
+    }
+    if let Some(p) = field(l, "colourParams")?.or(field(l, "colorParams")?) {
+        out.colour_params = Some(ColourParams {
+            primaries: whole(&p, "primaries", 65535.0)?.unwrap_or(2) as u16,
+            transfer: whole(&p, "transfer", 65535.0)?.unwrap_or(2) as u16,
+            matrix: whole(&p, "matrix", 65535.0)?.unwrap_or(2) as u16,
+            full_range: flag(&p, "fullRange", true)?,
+        });
+    }
+    for f in objects(l, "pixelFormats")? {
+        let name = f
+            .as_string()
+            .ok_or_else(|| JsError::new("a pixel format is a name"))?;
+        out.pixel_formats
+            .push(crate::pixel_format(&name).map_err(|e| JsError::new(&e))?);
+    }
+    Ok(out)
+}
+
+fn jpx_sets(o: &JsValue) -> Result<Vec<emuella_j2k_engine::InstructionSet>, JsError> {
+    use emuella_j2k_engine::{Instruction, InstructionSet, Life, Rotation};
+    objects(o, "sets")?
+        .iter()
+        .map(|s| {
+            let instructions = objects(s, "instructions")?
+                .iter()
+                .map(|i| {
+                    let pair = |k: &str| -> Result<Option<(u32, u32)>, JsError> {
+                        Ok(wholes(i, k, 2, f64::from(u32::MAX))?.map(|v| (v[0], v[1])))
+                    };
+                    let life = match field(i, "life")? {
+                        None => None,
+                        Some(l) => Some(Life {
+                            ticks: whole(&l, "ticks", f64::from(Life::FOREVER))?.unwrap_or(0)
+                                as u32,
+                            persist: flag(&l, "persist", false)?,
+                            next_use: whole(&l, "nextUse", f64::from(u32::MAX))?.unwrap_or(0)
+                                as u32,
+                        }),
+                    };
+                    let rotation = match field(i, "rotation")? {
+                        None => None,
+                        Some(r) => Some(Rotation {
+                            quarter_turns: whole(&r, "quarterTurns", 3.0)?.unwrap_or(0) as u8,
+                            flip: flag(&r, "flip", false)?,
+                        }),
+                    };
+                    Ok(Instruction {
+                        offset: pair("offset")?,
+                        size: pair("size")?,
+                        life,
+                        crop: wholes(i, "crop", 4, f64::from(u32::MAX))?
+                            .map(|v| (v[0], v[1], v[2], v[3])),
+                        rotation,
+                    })
+                })
+                .collect::<Result<Vec<_>, JsError>>()?;
+            Ok(InstructionSet {
+                repeat: whole(s, "repeat", 65535.0)?.unwrap_or(0) as u16,
+                tick: whole(s, "tick", f64::from(u32::MAX))?.unwrap_or(0) as u32,
+                instructions,
+            })
+        })
+        .collect()
+}
+
+/// Write `codestreams` (an array of `Uint8Array`s) into a JPX file. Options: `colorSpaces`
+/// (enumerated, one a layer), `fragmentSize`, `layers` (each `codestreams` — numbers or
+/// `{codestream, xr, yr, xo, yo}` — `grid`, `opacity` (`"last"`, `"last-premultiplied"` or
+/// a chroma key's values), `channelDefinitions` (`[channel, type, association]`s),
+/// `colourParams` (`{primaries, transfer, matrix, fullRange}`) and `pixelFormats` (names)),
+/// `composition` (`{width, height, loops, sets}`, each set `{repeat, tick, instructions}`,
+/// each instruction any of `offset`, `size`, `life` (`{ticks, persist, nextUse}`), `crop`
+/// and `rotation` (`{quarterTurns, flip}`)), `extensions` (each `{repeat, codestreams,
+/// groups, lifeStartMs}`, each group `{layers, sets}`) and `multipleCodestreams`.
+#[wasm_bindgen(js_name = jpxWrite)]
+pub fn jpx_write(codestreams: Array, options: JsValue) -> Result<Uint8Array, JsError> {
+    use emuella_j2k_engine::{Composition, JpxExtensionParams, JpxGroupParams, JpxParams};
+    let streams: Vec<Vec<u8>> = codestreams
+        .iter()
+        .map(|c| {
+            c.dyn_into::<Uint8Array>()
+                .map(|a| a.to_vec())
+                .map_err(|_| JsError::new("codestreams must be Uint8Arrays"))
+        })
+        .collect::<Result<_, _>>()?;
+    let composition = match field(&options, "composition")? {
+        None => None,
+        Some(c) => Some(Composition {
+            width: whole(&c, "width", f64::from(u32::MAX))?
+                .ok_or_else(|| JsError::new("the composition needs width"))?
+                as u32,
+            height: whole(&c, "height", f64::from(u32::MAX))?
+                .ok_or_else(|| JsError::new("the composition needs height"))?
+                as u32,
+            loops: whole(&c, "loops", 255.0)?.unwrap_or(0) as u8,
+            sets: jpx_sets(&c)?,
+        }),
+    };
+    let extensions = objects(&options, "extensions")?
+        .iter()
+        .map(|x| {
+            let groups = objects(x, "groups")?
+                .iter()
+                .map(|g| {
+                    Ok(JpxGroupParams {
+                        layers: objects(g, "layers")?
+                            .iter()
+                            .map(jpx_layer)
+                            .collect::<Result<_, JsError>>()?,
+                        sets: jpx_sets(g)?,
+                    })
+                })
+                .collect::<Result<_, JsError>>()?;
+            Ok(JpxExtensionParams {
+                repeat: whole(x, "repeat", f64::from(u32::MAX))?.unwrap_or(1) as u32,
+                codestreams: whole(x, "codestreams", 65535.0)?.unwrap_or(0) as usize,
+                groups,
+                life_start_ms: whole(x, "lifeStartMs", f64::from(u32::MAX))?.map(|v| v as u32),
+            })
+        })
+        .collect::<Result<_, JsError>>()?;
+    let params = JpxParams {
+        color_spaces: numbers(&options, "colorSpaces")?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|v| v as u32)
+            .collect(),
+        fragment_size: whole(&options, "fragmentSize", 1e12)?.map(|v| v as usize),
+        layers: objects(&options, "layers")?
+            .iter()
+            .map(jpx_layer)
+            .collect::<Result<_, JsError>>()?,
+        composition,
+        extensions,
+        multiple_codestreams: flag(&options, "multipleCodestreams", false)?,
+    };
+    let refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+    let out = crate::jpx_write(&refs, &params).map_err(|e| JsError::new(&e))?;
+    Ok(Uint8Array::from(&out[..]))
 }

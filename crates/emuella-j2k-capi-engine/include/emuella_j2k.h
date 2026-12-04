@@ -174,6 +174,108 @@ ej2k_status ej2k_write_jpx(const uint8_t *const *codestreams,
                            size_t color_space_count, size_t fragment_size,
                            ej2k_buffer **out);
 
+/* Compositing layers' opacity (ej2k_jpx_layer.opacity). */
+#define EJ2K_OPACITY_NONE 0
+#define EJ2K_OPACITY_LAST 1
+#define EJ2K_OPACITY_LAST_PREMULTIPLIED 2
+#define EJ2K_OPACITY_CHROMA_KEY 3
+
+/* An instruction's fields (ej2k_jpx_instruction.fields), ITYP's bits. */
+#define EJ2K_INSTRUCTION_OFFSET 0x01
+#define EJ2K_INSTRUCTION_SIZE 0x02
+#define EJ2K_INSTRUCTION_LIFE 0x08
+#define EJ2K_INSTRUCTION_CROP 0x20
+#define EJ2K_INSTRUCTION_ROTATION 0x40
+
+/* A layer's codestream and its place on the registration grid. */
+typedef struct ej2k_jpx_registration {
+    uint16_t codestream;
+    uint8_t xr, yr, xo, yo;
+} ej2k_jpx_registration;
+
+/* A compositing layer. */
+typedef struct ej2k_jpx_layer {
+    /* Its codestreams, registered; none for the codestream of its number. */
+    const ej2k_jpx_registration *codestreams;
+    size_t num_codestreams;
+    uint16_t grid_x, grid_y; /* the registration grid; 0 is taken as 1 */
+    uint32_t opacity;        /* EJ2K_OPACITY_* */
+    const int64_t *chroma_key; /* one value a colour channel */
+    size_t num_chroma_key;
+    /* (channel, type, association) triples: 3 * num_channel_definitions */
+    const uint16_t *channel_definitions;
+    size_t num_channel_definitions;
+    /* Non-zero for H.273 code points (colr method 5). */
+    uint32_t has_colour_params;
+    uint16_t primaries, transfer, matrix, full_range;
+    /* Each channel's pixel format, Table M.35bis codes; none for integers. */
+    const uint16_t *pixel_formats;
+    size_t num_pixel_formats;
+} ej2k_jpx_layer;
+
+/* A compositing instruction: the fields `fields` names. */
+typedef struct ej2k_jpx_instruction {
+    uint32_t fields; /* EJ2K_INSTRUCTION_*, or-ed; every one of a set alike */
+    uint32_t x, y, width, height;
+    uint32_t life, persist, next_use;
+    uint32_t crop_x, crop_y, crop_width, crop_height;
+    uint32_t quarter_turns, flip;
+} ej2k_jpx_instruction;
+
+/* An instruction set: REPT (65535 without end) and milliseconds a tick. */
+typedef struct ej2k_jpx_set {
+    uint32_t repeat;
+    uint32_t tick;
+    const ej2k_jpx_instruction *instructions;
+    size_t num_instructions;
+} ej2k_jpx_set;
+
+/* A compositing group of an extension: its layers, then its sets. */
+typedef struct ej2k_jpx_group {
+    const ej2k_jpx_layer *layers;
+    size_t num_layers;
+    const ej2k_jpx_set *sets;
+    size_t num_sets;
+} ej2k_jpx_group;
+
+/* A compositing layer extensions box: `repeat` replicas of `codestreams`
+ * codestreams (the last ones given) and its groups' layers. */
+typedef struct ej2k_jpx_extension {
+    uint32_t repeat;
+    size_t codestreams;
+    const ej2k_jpx_group *groups;
+    size_t num_groups;
+    uint32_t has_life_start;
+    uint32_t life_start_ms;
+} ej2k_jpx_extension;
+
+/* Options of ej2k_write_jpx_with. */
+typedef struct ej2k_jpx_options {
+    uint32_t struct_size;
+    const uint32_t *color_spaces; /* enumerated, one a layer */
+    size_t num_color_spaces;
+    size_t fragment_size;         /* 0 for contiguous codestreams */
+    const ej2k_jpx_layer *layers; /* none: one a codestream */
+    size_t num_layers;
+    uint32_t has_composition;     /* non-zero: the next five */
+    uint32_t width, height, loops;
+    const ej2k_jpx_set *sets;
+    size_t num_sets;
+    const ej2k_jpx_extension *extensions;
+    size_t num_extensions;
+    uint32_t multiple_codestreams; /* the extensions' codestreams in a j2cx */
+} ej2k_jpx_options;
+
+/* Fill options with the defaults; pass sizeof(*options). */
+ej2k_status ej2k_jpx_options_init(ej2k_jpx_options *options, size_t struct_size);
+
+/* Write codestreams into one JPX file with layers, a composition and
+ * compositing layer extensions, as `options` says. */
+ej2k_status ej2k_write_jpx_with(const uint8_t *const *codestreams,
+                                const size_t *sizes, size_t count,
+                                const ej2k_jpx_options *options,
+                                ej2k_buffer **out);
+
 /* ----------------------------------------------------------- codestreams */
 
 /* One codestream chosen from a buffer, with its file's header information.

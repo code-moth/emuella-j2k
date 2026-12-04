@@ -8,6 +8,11 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- JPX writing with layers, a composition and compositing layer extensions in the bindings:
+  Python `jpx_write(..., layers=, composition=, extensions=, multiple_codestreams=)` (dicts),
+  C `ej2k_write_jpx_with` with `ej2k_jpx_options` (`ej2k_jpx_options_init`) and its
+  `ej2k_jpx_layer`, `ej2k_jpx_set`, `ej2k_jpx_instruction`, `ej2k_jpx_group` and
+  `ej2k_jpx_extension` structures, and WebAssembly `jpxWrite(codestreams, options)`.
 - JPX renderer: non-integer pixel formats (fixed point, floats, mantissa and exponent
   channels; `pxfm`, T.801 M.11.7.8) are drawn as intensities, 1.0 the full one (Table
   M.24bis), clamped. They were refused.

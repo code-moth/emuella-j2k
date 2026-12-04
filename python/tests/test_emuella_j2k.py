@@ -307,6 +307,54 @@ def test_jpx_round_trip(fragment_size):
         j2k.decode(data, codestream=3)
 
 
+def test_jpx_layers_composition_and_extensions():
+    grey = [j2k.encode(np.full((8, 8), v, np.uint8)) for v in (1, 10, 11, 12, 13)]
+    life = lambda ticks, persist: {"life": (ticks, persist)}
+    data = j2k.jpx_write(
+        grey,
+        layers=[
+            {
+                "codestreams": [(0, 1, 1, 0, 0)],
+                "pixel_formats": ["fixed:4"],
+                "colour_params": (9, 16, 9, False),
+            }
+        ],
+        composition={
+            "width": 8,
+            "height": 8,
+            "sets": [{"tick": 10, "instructions": [{"life": (1, True), "rotation": (1, True)}]}],
+        },
+        extensions=[
+            {
+                "repeat": 2,
+                "codestreams": 2,
+                "groups": [
+                    {"layers": [{"codestreams": [1]}], "sets": [
+                        {"repeat": 65535, "tick": 10, "instructions": [life(2, False)]}
+                    ]},
+                    {"layers": [{"codestreams": [2]}]},
+                ],
+                "life_start_ms": 10,
+            }
+        ],
+        multiple_codestreams=True,
+    )
+    assert j2k.jpx_codestreams(data) == grey
+    for box in (b"comp", b"jclx", b"jlxi", b"j2cx", b"j2ci", b"pxfm", b"creg"):
+        assert box in data, box
+    for k, v in enumerate((1, 10, 11, 12, 13)):
+        assert (j2k.decode(data, codestream=k) == v).all()
+    # Misspelt keys, wrong types and what the writer refuses.
+    with pytest.raises(ValueError):
+        j2k.jpx_write(grey[:1], layers=[{"codestream": [0]}])
+    with pytest.raises(TypeError):
+        j2k.jpx_write(grey[:1], composition={"width": 8, "height": 8, "sets": [{"tick": "x"}]})
+    with pytest.raises(ValueError):
+        j2k.jpx_write(grey[:1], layers=[{"pixel_formats": ["octal"]}])
+    with pytest.raises(j2k.RequestError):
+        j2k.jpx_write(grey, extensions=[{"repeat": 2, "codestreams": 2, "groups": [{"layers": [{}]}]}])
+
+
 @pytest.mark.parametrize(
     "kw",
     [
