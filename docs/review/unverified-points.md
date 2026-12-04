@@ -161,8 +161,17 @@ unless Annex O's examples settle them.
       then the output range clamps (B.2's note allows rounding and clipping). DCO with Part
       2's multiple component transform is corrupt (A.3.1 "shall not"). Not written by the
       encoder. Reading: the Rsiz DCO bit is not required, as for the other Part 2 markers.
-- [ ] Not implemented yet: variable scalar and TCQ quantization (C, D), visual masking (E),
-      ROI shapes (L).
+- [x] ⚠ **Variable scalar quantization (Annex C; Tables A.12–A.15). Decoded.** Styles 3 (the
+      LL band's num_nz and step, 32 bits; steps derived by E-5, nz_b = nz₀ by C-2), 4 (one
+      num_nz, then a 16-bit step a band) and 5 (num_nz and step a band, 32 bits each); nz =
+      num_nz / 2^15 (C-1). A dead-zone with a reversible transform is corrupt ("shall only be
+      used with irreversible filters"). TCQ (styles 9 and 10) stays refused. Reading:
+      - **C-3 prints − nz_b for negative coefficients as well as positive** (2002 and 2021
+        alike). Taken literally it pulls positive reconstructions towards zero and pushes
+        negative ones away, which neither C.1's symmetric dead-zone of 2(1 − nz_b)Δ_b nor
+        C-4's quantizer, sign(a)·⌊(|a| + nz_b·Δ_b)/Δ_b⌋, allows. Read symmetrically:
+        (q̄ − r·2^(M_b−N) + nz_b)·Δ_b for q̄ < 0. Worth checking against Kakadu.
+- [ ] Not implemented yet: TCQ quantization (D), visual masking (E), ROI shapes (L).
 - [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though

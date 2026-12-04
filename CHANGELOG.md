@@ -8,6 +8,8 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's variable scalar quantization (T.801 Annex C, quantization styles 3 to 5), decoded:
+  dead-zone adjustments in extended QCD and QCC segments. Such codestreams were refused.
 - Part 2's gamma-style and table-style non-linear point transforms (NLT types 1 and 2, T.801
   K.2.1.2 and K.2.2), decoded; the decoded component takes the depth and sign NLT states.
   Such codestreams were refused.

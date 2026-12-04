@@ -47,8 +47,8 @@ can be implemented from it.
   decorrelation (SERM) component transforms, and MCT/MCC/MCO in tile-part headers and in
   series of segments are now read.)
 - **A tile whose MCO turns the component transform on or off** against the main header's.
-- **Variable scalar and trellis-coded quantization (Annexes C and D)**, quantization
-  styles 3–5, 9 and 10, and the QPD/QPC marker segments.
+- **Trellis-coded quantization (Annex D)**, quantization styles 9 and 10, and the QPD/QPC
+  marker segments. (Variable scalar quantization, styles 3 to 5, is now read.)
 - **Visual masking (Annex E).**
 - **NLT in tile-part headers.** The gamma, table and binary-complement types are read from
   the main header; a tile's own NLT is refused.

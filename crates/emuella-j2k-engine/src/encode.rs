@@ -1200,6 +1200,7 @@ fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Resul
         style: if params.reversible { 0 } else { 2 },
         guard: params.guard_bits,
         steps,
+        nz: Vec::new(),
     })
 }
 

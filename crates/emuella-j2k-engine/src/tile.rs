@@ -167,6 +167,8 @@ pub(crate) struct Band {
     pub mb: u8,
     /// Half OpenJPEG's step size, for irreversible dequantization.
     pub half_step: f32,
+    /// Twice Part 2's dead-zone adjustment nz_b (Annex C), in half steps; 0 in Part 1.
+    pub nz2: f32,
     pub precincts: Vec<Precinct>,
 }
 
@@ -326,7 +328,11 @@ pub(crate) fn make_comp(
             let ycb = u32::from(style.cbh).min(cbgh);
             let index = qi;
             qi += 1;
-            let (exp, mant) = if quant.style == 1 {
+            let nz = quant.nz(index)?;
+            if nz != 0.0 && style.reversible {
+                return corrupt("a variable dead-zone with a reversible transform (Annex C)");
+            }
+            let (exp, mant) = if quant.derived() {
                 let n2 = depth2(r)
                     + bp.steps
                         .iter()
@@ -426,6 +432,7 @@ pub(crate) fn make_comp(
                 highs,
                 mb: mb as u8,
                 half_step: 0.5_f32 * step,
+                nz2: 2.0 * nz,
                 precincts,
             });
         }
@@ -1023,10 +1030,24 @@ fn decode_tile(
             for ((job, x, y), values) in jobs.iter().zip(&decoded) {
                 let bw = (job.block.x1 - job.block.x0) as usize;
                 let half = job.band.half_step;
+                let nz2 = job.band.nz2;
                 for (row, chunk) in values.chunks_exact(bw).enumerate() {
                     let at = (y + row) * w + x;
-                    for (d, &v) in plane[at..at + bw].iter_mut().zip(chunk) {
-                        *d = v as f32 * half;
+                    if nz2 == 0.0 {
+                        for (d, &v) in plane[at..at + bw].iter_mut().zip(chunk) {
+                            *d = v as f32 * half;
+                        }
+                    } else {
+                        // C-3, the dead-zone adjustment taken towards zero on either side
+                        // (read symmetrically; C-3 prints - nz_b for negative values too).
+                        for (d, &v) in plane[at..at + bw].iter_mut().zip(chunk) {
+                            let v = v as f32;
+                            *d = if v == 0.0 {
+                                0.0
+                            } else {
+                                (v - v.signum() * nz2) * half
+                            };
+                        }
                     }
                 }
             }

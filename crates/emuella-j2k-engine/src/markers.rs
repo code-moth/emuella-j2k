@@ -309,12 +309,32 @@ pub(crate) struct Quant {
     pub style: u8,
     pub guard: u8,
     pub steps: Vec<(u8, u16)>,
+    /// Part 2's dead-zone adjustments (Annex C, styles 3 to 5): num_nz, nz = num_nz / 2^15;
+    /// one for every band (styles 3 and 4, C-2) or one a band (style 5); empty otherwise.
+    pub nz: Vec<i16>,
 }
 
 impl Quant {
+    /// Whether steps are derived from the LL band's (E-5): styles 1 and 3.
+    pub fn derived(&self) -> bool {
+        matches!(self.style, 1 | 3)
+    }
+
+    /// Subband `band`'s dead-zone adjustment nz_b (C-1, C-2); 0 without one.
+    pub fn nz(&self, band: usize) -> Result<f32> {
+        let raw = match self.nz.len() {
+            0 => 0,
+            1 => self.nz[0],
+            _ => *self.nz.get(band).ok_or_else(|| {
+                Error::Corrupt(format!("QCD or QCC states no dead-zone for subband {band}"))
+            })?,
+        };
+        Ok(f32::from(raw) / 32768.0)
+    }
+
     /// Subband `band`'s exponent and mantissa (band 0 the LL band, then three to a level).
     pub fn step(&self, band: usize) -> Result<(u8, u16)> {
-        if self.style == 1 {
+        if self.derived() {
             let (e, m) = self.steps[0];
             let level = band.saturating_sub(1) / 3;
             return Ok((e.saturating_sub(level as u8), m));
@@ -928,6 +948,8 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
     let style = sq & 31;
     let guard = sq >> 5;
     let body = &seg[at + 1..];
+    let step_of = |v: u16| ((v >> 11) as u8, v & 0x7ff);
+    let mut nz = Vec::new();
     let steps = match style {
         0 => body.iter().map(|&b| (b >> 3, 0)).collect(),
         1 | 2 => {
@@ -943,13 +965,42 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
                 })
                 .collect()
         }
-        // Part 2's variable scalar quantization (a dead-zone offset, Annex C: styles 3 to 5)
-        // and trellis coded quantization (Annex D: 9 and 10), as T.801 (08/2002) Table A.12
-        // numbers them; 6 to 8 are reserved there.
-        3..=5 | 9 | 10 => {
+        // Part 2's variable scalar quantization (Annex C, Tables A.12 to A.15): 3, the LL
+        // band's dead-zone and step (32 bits), the rest derived; 4, one dead-zone, then a
+        // step a band; 5, a dead-zone and step a band.
+        3 | 5 => {
+            if body.is_empty() || !body.len().is_multiple_of(4) {
+                return corrupt("a variable dead-zone QCD or QCC of a part of an entry");
+            }
+            let entries = body.as_chunks::<4>().0;
+            if style == 3 && entries.len() != 1 {
+                return corrupt("a derived variable dead-zone QCD or QCC of other than one entry");
+            }
+            nz = entries
+                .iter()
+                .map(|c| i16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            entries
+                .iter()
+                .map(|c| step_of(u16::from_be_bytes([c[2], c[3]])))
+                .collect()
+        }
+        4 => {
+            if body.len() < 4 || !body.len().is_multiple_of(2) {
+                return corrupt("a variable dead-zone QCD or QCC cut short");
+            }
+            nz = vec![i16::from_be_bytes([body[0], body[1]])];
+            body[2..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| step_of(u16::from_be_bytes([c[0], c[1]])))
+                .collect()
+        }
+        // Trellis coded quantization (Annex D).
+        9 | 10 => {
             return unsupported(format!(
-                "Part 2's variable scalar or trellis coded quantization (quantization style \
-                 {style})"
+                "Part 2's trellis coded quantization (quantization style {style})"
             ));
         }
         _ => return corrupt(format!("quantization style {style}")),
@@ -961,6 +1012,7 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
         style,
         guard,
         steps,
+        nz,
     })
 }
 
