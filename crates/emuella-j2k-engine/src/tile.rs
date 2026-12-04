@@ -142,8 +142,23 @@ pub(crate) struct Block {
 #[derive(Clone)]
 pub(crate) struct Precinct {
     pub blocks: Vec<Block>,
+    /// Part 2's quantization of this precinct (QPD or QPC), where it is not its band's.
+    pub quant: Option<BandQuant>,
     incl: TagTree,
     zbp: TagTree,
+}
+
+/// A sub-band's quantization, or a precinct's of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BandQuant {
+    /// Mb: magnitude bit-planes (E-2).
+    pub mb: u8,
+    /// Half OpenJPEG's step size, for irreversible dequantization.
+    pub half_step: f32,
+    /// Twice Part 2's dead-zone adjustment nz_b (Annex C), in half steps; 0 in Part 1.
+    pub nz2: f32,
+    /// Whether its indices are trellis coded (Part 2, Annex D).
+    pub tcq: bool,
 }
 
 pub(crate) struct Band {
@@ -174,6 +189,18 @@ pub(crate) struct Band {
     /// Whether its indices are trellis coded (Part 2, Annex D).
     pub tcq: bool,
     pub precincts: Vec<Precinct>,
+}
+
+impl Band {
+    /// The band's own quantization.
+    pub fn quant(&self) -> BandQuant {
+        BandQuant {
+            mb: self.mb,
+            half_step: self.half_step,
+            nz2: self.nz2,
+            tcq: self.tcq,
+        }
+    }
 }
 
 pub(crate) struct Res {
@@ -258,10 +285,34 @@ pub(crate) struct TileComp {
 }
 
 /// A tile-component's geometry: resolutions, subbands, precincts and code-blocks.
+/// A sub-band's quantization from its exponent and mantissa (E-2, E-3), dead-zone
+/// adjustment and style.
+fn band_quant(
+    quant: &markers::Quant,
+    exp: u8,
+    mant: u16,
+    nz: f32,
+    precision: u32,
+) -> Result<BandQuant> {
+    let mb = i32::from(exp) + i32::from(quant.guard) - 1;
+    if !(0..=30).contains(&mb) {
+        return unsupported(format!("{mb} magnitude bit-planes in a subband"));
+    }
+    let step =
+        ((1.0 + f64::from(mant) / 2048.0) * 2_f64.powi(precision as i32 - i32::from(exp))) as f32;
+    Ok(BandQuant {
+        mb: mb as u8,
+        half_step: 0.5_f32 * step,
+        nz2: 2.0 * nz,
+        tcq: quant.tcq(),
+    })
+}
+
 pub(crate) fn make_comp(
     comp: crate::Component,
     style: &markers::Style,
     quant: &markers::Quant,
+    prec_quants: &[markers::PrecQuant],
     tile: (u32, u32, u32, u32),
 ) -> Result<TileComp> {
     let (dx, dy) = (u64::from(comp.dx), u64::from(comp.dy));
@@ -313,7 +364,22 @@ pub(crate) fn make_comp(
         }
         let band_plans = &plan.bands[r as usize];
         let mut bands = Vec::with_capacity(band_plans.len());
-        for bp in band_plans {
+        // Part 2's precinct quantizations of this level (A.3.11, A.3.12).
+        let level_quants: Vec<&markers::PrecQuant> = prec_quants
+            .iter()
+            .filter(|q| u32::from(q.level) == r)
+            .collect();
+        if let Some(q) = level_quants
+            .iter()
+            .find(|q| u64::from(q.precinct) >= u64::from(pw) * u64::from(ph))
+        {
+            return corrupt(format!(
+                "a precinct quantization for precinct {} of resolution level {r}, which has {}",
+                q.precinct,
+                u64::from(pw) * u64::from(ph)
+            ));
+        }
+        for (j, bp) in band_plans.iter().enumerate() {
             let ((bx0, bx1, by0, by1), (ox, oy)) = follow((x0, x1, y0, y1), &bp.steps);
             // Precincts on the band's grid, halved along each way a split on its way halves
             // it (Table F.2), and code-blocks no larger.
@@ -357,12 +423,27 @@ pub(crate) fn make_comp(
             } else {
                 quant.step(index)?
             };
-            let mb = i32::from(exp) + i32::from(quant.guard) - 1;
-            if !(0..=30).contains(&mb) {
-                return unsupported(format!("{mb} magnitude bit-planes in a subband"));
-            }
-            let step = ((1.0 + f64::from(mant) / 2048.0)
-                * 2_f64.powi(comp.precision as i32 - i32::from(exp))) as f32;
+            let own = band_quant(quant, exp, mant, nz, comp.precision)?;
+            // A precinct's QPD or QPC quantizes its sub-bands by their order in the level
+            // (F.2.4). Derived quantization there is not read: what it derives from in a
+            // level of its own is not stated.
+            let prec_quant = |q: &markers::PrecQuant| -> Result<BandQuant> {
+                let quant = &q.quant;
+                if quant.derived() {
+                    return unsupported("derived quantization in a QPD or QPC");
+                }
+                let nz = quant.nz(j)?;
+                if nz != 0.0 && style.reversible {
+                    return corrupt("a variable dead-zone with a reversible transform (Annex C)");
+                }
+                if quant.tcq() && style.reversible {
+                    return corrupt(
+                        "trellis coded quantization with a reversible transform (Annex D)",
+                    );
+                }
+                let (exp, mant) = quant.step(j)?;
+                band_quant(quant, exp, mant, nz, comp.precision)
+            };
             made += u64::from(pw) * u64::from(ph);
             if made > budget {
                 return Err(Error::Limit(format!(
@@ -407,8 +488,13 @@ pub(crate) fn make_comp(
                         ..Block::default()
                     });
                 }
+                let quant = match level_quants.iter().find(|q| u32::from(q.precinct) == p) {
+                    Some(q) => Some(prec_quant(q)?).filter(|q| *q != own),
+                    None => None,
+                };
                 precincts.push(Precinct {
                     blocks,
+                    quant,
                     incl: TagTree::new(cw as usize, ch as usize),
                     zbp: TagTree::new(cw as usize, ch as usize),
                 });
@@ -439,10 +525,10 @@ pub(crate) fn make_comp(
                 path_x,
                 path_y,
                 highs,
-                mb: mb as u8,
-                half_step: 0.5_f32 * step,
-                nz2: 2.0 * nz,
-                tcq: quant.tcq(),
+                mb: own.mb,
+                half_step: own.half_step,
+                nz2: own.nz2,
+                tcq: own.tcq,
                 precincts,
             });
         }
@@ -883,7 +969,7 @@ fn ht_cleanup(
 /// reconstruction (D.4.2): Part 1's, with the index's lowest bit cleared where it was decoded.
 fn tcq_dequantize(
     block: &Block,
-    band: &Band,
+    band: BandQuant,
     values: &[i32],
     bw: usize,
     mut put: impl FnMut(usize, usize, f32),
@@ -1100,6 +1186,7 @@ fn decode_tile(
                 cs.header.components[c],
                 &params.styles[c],
                 &params.quants[c],
+                &params.prec_quants[c],
                 rect,
             )
         })
@@ -1181,6 +1268,9 @@ fn decode_tile(
         if vms.is_some() && style.reversible {
             return unsupported("visual masking (VMS) of a reversibly coded component");
         }
+        if vms.is_some() && !params.prec_quants[c].is_empty() {
+            return unsupported("visual masking (VMS) with precinct-dependent quantization");
+        }
         let ht = style.cb_style & 0x40 != 0;
         let mut jobs = Vec::new();
         for res in comp.res.iter().take(top + 1) {
@@ -1195,6 +1285,7 @@ fn decode_tile(
                             BlockInput {
                                 block,
                                 band,
+                                q: prc.quant.unwrap_or_else(|| band.quant()),
                                 cb_style: style.cb_style,
                                 ht: ht && !block.part1,
                                 roi,
@@ -1232,16 +1323,16 @@ fn decode_tile(
             let mut plane = crate::zeroed::<f32>(w * h, "a tile-component")?;
             for ((job, x, y), values) in jobs.iter().zip(&decoded) {
                 let bw = (job.block.x1 - job.block.x0) as usize;
-                let half = job.band.half_step;
-                let nz2 = job.band.nz2;
-                if job.band.tcq {
+                let half = job.q.half_step;
+                let nz2 = job.q.nz2;
+                if job.q.tcq {
                     if job.ht || job.roi != 0 {
                         return unsupported(
                             "trellis coded quantization with HT code-blocks or a region of \
                              interest",
                         );
                     }
-                    tcq_dequantize(job.block, job.band, values, bw, |row, col, v| {
+                    tcq_dequantize(job.block, job.q, values, bw, |row, col, v| {
                         plane[(y + row) * w + x + col] = v;
                     });
                     continue;

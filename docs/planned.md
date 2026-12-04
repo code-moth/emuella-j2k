@@ -46,8 +46,6 @@ can be implemented from it.
   create beyond those SIZ describes. (ADS, the dependency, wavelet and reversible
   decorrelation (SERM) component transforms, and MCT/MCC/MCO in tile-part headers and in
   series of segments are now read.)
-- **The QPD and QPC marker segments** (precinct-dependent quantization). (Variable scalar
-  and trellis-coded quantization, styles 3 to 5, 9 and 10, are now read.)
 - **ROI shapes (rectangles and ellipses, Annex L).**
 - **Code-block anchor points (Scod bits 3 and 4) and single sample overlap** (Rsiz bit
   4, with an extra SPcod/SPcoc field; Annex I), refused today when set.

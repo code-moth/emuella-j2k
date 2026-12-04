@@ -1737,7 +1737,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     for t in 0..header.tile_count() {
         let rect = header.tile_rect(t);
         let mut tcs: Vec<TileComp> = (0..n)
-            .map(|c| make_comp(comps[c], &style, &quants[c], rect))
+            .map(|c| make_comp(comps[c], &style, &quants[c], &[], rect))
             .collect::<Result<_>>()?;
         // Samples, DC shift, colour transform, wavelet, quantization: each component's
         // coefficients in place.

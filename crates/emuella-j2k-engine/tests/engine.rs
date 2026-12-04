@@ -1339,7 +1339,8 @@ fn part2_features_it_does_not_read_are_refused() {
     // ADS is read: one of index 0, or whose strings run past its length, is corrupt.
     corrupt(&with_segment(&cs, 0xff73, &[0, 0, 0]), "ADS index 0");
     corrupt(&with_segment(&cs, 0xff73, &[1, 4, 0x55]), "a short ADS");
-    unsupported(&with_segment(&cs, 0xff5a, &[0, 0]), "QPD");
+    // QPD and QPC are read (tests/precinct_quant.rs): one cut short is corrupt.
+    corrupt(&with_segment(&cs, 0xff5a, &[0, 0]), "a short QPD");
     // Part 2's quantization styles, a bit of Scod past EPH, Scoc past precincts, and a
     // region of interest of another shape than max-shift's.
     let segs = main_segments(&cs);
@@ -1394,17 +1395,14 @@ fn part2_features_it_does_not_read_are_refused() {
         &with_segment(&cs, 0xff5e, &[0, 2, 2, 0, 0, 0, 0]),
         "ellipse",
     );
-    // Rsiz's arbitrary shaped ROI and precinct-dependent quantization (T.801 (06/2021)
-    // Table A.2), named; the same bits without Part 2's mean nothing of the kind.
-    for (rsiz, name) in [
-        (0x8400_u16, "arbitrary shaped"),
-        (0x8800, "precinct-dependent"),
-    ] {
+    // Rsiz's arbitrary shaped ROI (T.801 (06/2021) Table A.2), named; the same bit without
+    // Part 2's means nothing of the kind. (Precinct-dependent quantization, 0x0800, is read.)
+    {
         let mut b = cs.clone();
-        b[6..8].copy_from_slice(&rsiz.to_be_bytes());
-        unsupported(&b, name);
-        b[6..8].copy_from_slice(&(rsiz & 0x0fff).to_be_bytes());
-        assert!(decode_cs(&b).is_ok(), "Rsiz {:#06x}", rsiz & 0x0fff);
+        b[6..8].copy_from_slice(&0x8400_u16.to_be_bytes());
+        unsupported(&b, "arbitrary shaped");
+        b[6..8].copy_from_slice(&0x0400_u16.to_be_bytes());
+        assert!(decode_cs(&b).is_ok(), "Rsiz 0x0400");
     }
     // An RLT in a tile-part header (A.3.14) is skipped, as PLT is: the same samples.
     let sot = cs.windows(2).position(|w| w == [0xff, 0x90]).unwrap();

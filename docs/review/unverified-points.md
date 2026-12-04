@@ -206,8 +206,22 @@ unless Annex O's examples settle them.
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though
         Lsot stays 10 there: a misprint one way or the other), and the top two bits `11`
-        for "Part 2 capabilities extended by CAP". **Done:** 0x0400 and 0x0800 are refused by
-        name (they were ignored).
+        for "Part 2 capabilities extended by CAP". **Done:** 0x0400 is refused by name (it was
+        ignored); 0x0800 is read, with QPD and QPC (below).
+      - **QPD and QPC (A.3.11, A.3.12) decoded.** Readings:
+        - PLqpd and PLqpc are read as one byte: A-8 and A-10's lengths count one byte
+          (Lqpd = 5 + n for no quantization with a one-byte PPqpd), though Tables A.47 and
+          A.48 print 16 bits.
+        - The extended SOT (A.2.2) is read with Lsot 12, its fields' length; Table A.3
+          prints Lsot 10. Lsot 10 is read as Part 1's SOT even where Rsiz states 0x0800.
+        - SPqpd/SPqpc index the level's sub-bands in F.2.4's order, from 0. Derived
+          quantization (styles 1, 3, 9) in QPD or QPC is refused as unsupported: what a
+          level's own derivation starts from is not stated.
+        - A.3.11's precedence: tile QPC > tile QPD > tile QCC > tile QCD > main QPC > main
+          QPD; a tile's QCD or QCC sets the main header's QPD and QPC aside for its
+          components. QPD and QPC in any tile-part are read. A precinct index past the
+          level's precincts is corrupt; a level past the tile-component's is ignored.
+        - Visual masking with precinct quantization is refused (VMS takes one step a band).
       - Scod bit 5 (Table A.5): block coder extensions, a 16-bit SXcod after SPcod (Figure
         A.1bis, Table A.11bis, Annex P, from Amd. 4; Ccap2 bit 15). SXcod 1, 2, 3 start the
         raw SP/MR passes at the 2nd, 3rd or 4th significant bit-plane instead of the 5th,

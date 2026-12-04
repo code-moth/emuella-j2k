@@ -46,21 +46,83 @@ const SOT: u16 = 0xff90;
 const SOD: u16 = 0xff93;
 const EOC: u16 = 0xffd9;
 
-/// The Part 2 feature a marker the engine refuses stands for, where it is one.
-fn part2_refused(marker: u16) -> Option<&'static str> {
-    Some(match marker {
-        QPD | QPC => "Part 2's precinct-dependent quantization (QPD or QPC)",
-        _ => return None,
+/// The refusal of a marker segment the engine does not read.
+fn refuse_marker<T>(marker: u16, place: &str) -> Result<T> {
+    unsupported(format!("marker {marker:04X} in {place}"))
+}
+
+/// Part 2's quantization of one resolution level's precinct (QPD, or QPC for one component;
+/// T.801 A.3.11, A.3.12).
+#[derive(Debug, Clone)]
+pub(crate) struct PrecQuant {
+    /// QPC's component; `None` for QPD's, every component.
+    pub component: Option<usize>,
+    /// The resolution level, 0 the lowest.
+    pub level: u8,
+    pub precinct: u16,
+    /// Its sub-bands' quantization, in F.2.4's order within the level.
+    pub quant: Quant,
+}
+
+/// A QPD (`qpc` false) or QPC segment's body. PLqpd and PLqpc are read as one byte, as A-8
+/// and A-10's lengths count them (Tables A.47 and A.48 print 16 bits): the level, plus 128
+/// where PPqpd or PPqpc takes two bytes.
+fn parse_prec_quant(seg: &[u8], qpc: bool, count: usize) -> Result<PrecQuant> {
+    let (component, at) = if qpc {
+        let (c, at) = component_index(seg, 0, count)?;
+        if c >= count {
+            return corrupt(format!("QPC names component {c}, not given"));
+        }
+        (Some(c), at)
+    } else {
+        (None, 0)
+    };
+    let pl = byte(seg, at)?;
+    let (precinct, at) = if pl >= 128 {
+        (be16(seg, at + 1)?, at + 3)
+    } else {
+        (u16::from(byte(seg, at + 1)?), at + 2)
+    };
+    let level = pl & 0x7f;
+    if level > 32 {
+        return corrupt(format!(
+            "a precinct quantization for resolution level {level}"
+        ));
+    }
+    Ok(PrecQuant {
+        component,
+        level,
+        precinct,
+        quant: parse_quant(seg, at)?,
     })
 }
 
-/// The refusal of a marker segment the engine does not read, by its Part 2 feature where it
-/// is one.
-fn refuse_marker<T>(marker: u16, place: &str) -> Result<T> {
-    match part2_refused(marker) {
-        Some(feature) => unsupported(format!("{feature}, marker {marker:04X} in {place}")),
-        None => unsupported(format!("marker {marker:04X} in {place}")),
+/// Each component's precinct quantizations from QPD and QPC segments, a component's QPC
+/// before the QPD of its level and precinct; two of one kind for one precinct are corrupt.
+fn resolve_prec_quants(segs: &[PrecQuant], count: usize) -> Result<Vec<Vec<PrecQuant>>> {
+    for (i, a) in segs.iter().enumerate() {
+        if segs[..i]
+            .iter()
+            .any(|b| (b.component, b.level, b.precinct) == (a.component, a.level, a.precinct))
+        {
+            return corrupt(format!(
+                "two precinct quantizations for resolution level {} precinct {}",
+                a.level, a.precinct
+            ));
+        }
     }
+    Ok((0..count)
+        .map(|c| {
+            let own = segs.iter().filter(|q| q.component == Some(c));
+            let all = segs.iter().filter(|q| {
+                q.component.is_none()
+                    && !segs.iter().any(|o| {
+                        o.component == Some(c) && (o.level, o.precinct) == (q.level, q.precinct)
+                    })
+            });
+            own.chain(all).cloned().collect()
+        })
+        .collect())
 }
 
 /// Part 2's visual masking of one component (T.801 A.3.2, Annex E).
@@ -446,6 +508,8 @@ pub(crate) struct MainParams {
     pub coc: Vec<Option<Style>>,
     pub qcd: Quant,
     pub qcc: Vec<Option<Quant>>,
+    /// Each component's precinct quantizations (QPC, then QPD), from the main header.
+    pub prec_quants: Vec<Vec<PrecQuant>>,
     pub roi: Vec<u8>,
     pub poc: Vec<Poc>,
     /// PPM's packed packet headers, one run for each tile-part in codestream order.
@@ -497,6 +561,8 @@ pub(crate) struct TileParams {
     /// Each component's visual masking for the tile: its first tile-part's VMS, else the main
     /// header's.
     pub vms: Vec<Option<Vms>>,
+    /// Each component's precinct quantizations in force for the tile, first found first.
+    pub prec_quants: Vec<Vec<PrecQuant>>,
     /// Each component's NLT for the tile where its first tile-part header has NLT segments
     /// (over the main header's); `None` where it has none.
     pub nlt: Option<Vec<Nlt>>,
@@ -540,7 +606,6 @@ fn parse_siz(seg: &[u8]) -> Result<Header> {
         for (bit, name) in [
             (0x0010, "single sample overlap (SSO)"),
             (0x0400, "arbitrary shaped region of interest"),
-            (0x0800, "precinct-dependent quantization"),
         ] {
             if rsiz & bit != 0 {
                 return unsupported(format!("Part 2's {name}, which Rsiz states"));
@@ -1550,6 +1615,9 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
     let mut mcc_parts: Vec<SeriesPart> = Vec::new();
     let mut dco_seg: Option<Vec<u8>> = None;
     let mut vms_segs: Vec<(u16, Vms)> = Vec::new();
+    let mut qp_segs: Vec<PrecQuant> = Vec::new();
+    // Whether Rsiz states precinct-dependent quantization, whose SOT is extended (A.2.2).
+    let mut extended_sot = false;
     let mut tables = Tables::default();
     let mut cod_seg: Option<Vec<u8>> = None;
     let mut coc_segs: Vec<Vec<u8>> = Vec::new();
@@ -1579,6 +1647,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         match marker {
             SIZ => {
                 let h = parse_siz(&seg)?;
+                extended_sot = be16(&seg, 0)? & 0x8800 == 0x8800;
                 coc = vec![None; h.components.len()];
                 qcc = vec![None; h.components.len()];
                 roi = vec![0; h.components.len()];
@@ -1640,6 +1709,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             VMS => vms_segs.push(parse_vms(&seg)?),
             DCO if dco_seg.is_some() => return corrupt("two DCOs in the main header"),
             DCO => dco_seg = Some(seg.to_vec()),
+            QPD | QPC => qp_segs.push(parse_prec_quant(&seg, marker == QPC, count)?),
             _ => return refuse_marker(marker, "the main header"),
         }
         at += 2 + len;
@@ -1714,6 +1784,12 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             ));
         }
         let s = read_at(&*source, at, 12)?;
+        // Lsot 10; 12 where Rsiz states precinct-dependent quantization, its TPsot and TNsot
+        // taking 16 bits each (A.2.2; Table A.3 prints Lsot 10, which its fields exceed).
+        let lsot = u16::from_be_bytes([s[2], s[3]]);
+        if lsot != 10 && !(extended_sot && lsot == 12) {
+            return corrupt(format!("an SOT of length {lsot}"));
+        }
         let tile = u32::from(u16::from_be_bytes([s[4], s[5]]));
         let psot = u64::from(u32::from_be_bytes([s[6], s[7], s[8], s[9]]));
         if tile >= header.tile_count() {
@@ -1730,7 +1806,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         } else {
             psot
         };
-        if len < 14 {
+        if len < u64::from(lsot) + 4 {
             return corrupt(format!("tile-part at byte {at} is shorter than its header"));
         }
         // A tile-part longer than what is left is read as the last, to the end, as OpenJPEG
@@ -1774,6 +1850,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
         Some(runs)
     };
 
+    let prec_quants = resolve_prec_quants(&qp_segs, header.components.len())?;
     Ok(Codestream {
         header,
         main: MainParams {
@@ -1793,6 +1870,7 @@ pub(crate) fn open<'a>(source: Box<dyn Source + 'a>) -> Result<Codestream<'a>> {
             vms,
             tables,
             nlt,
+            prec_quants,
         },
         tile_parts,
         main_end,
@@ -1823,6 +1901,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
     let mut tile_dco: Option<Vec<f64>> = None;
     let mut tile_vms: Vec<(u16, Vms)> = Vec::new();
     let mut tile_nlt: Vec<(u16, u8, Nlt)> = Vec::new();
+    let mut tile_qp: Vec<PrecQuant> = Vec::new();
     for (index, place) in cs.tile_parts.iter().enumerate() {
         if place.tile != tile {
             continue;
@@ -1830,7 +1909,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         let bytes = read_at(&*cs.source, place.offset, place.len as usize)?;
         let first = parts == 0;
         parts += 1;
-        let mut at = 12;
+        let mut at = 2 + usize::from(be16(&bytes, 2)?);
         loop {
             let marker = be16(&bytes, at)?;
             if marker == SOD {
@@ -1900,6 +1979,8 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 PPT => ppt.push((byte(seg, 0)?, seg[1..].to_vec())),
                 // RLT, like PLT, only locates packets; the engine walks the headers instead.
                 PLT | RLT | COM => {}
+                // QPD and QPC may come in any tile-part, before the packets they quantize.
+                QPD | QPC => tile_qp.push(parse_prec_quant(seg, marker == QPC, count)?),
                 NLT if !first => return corrupt("an NLT in a tile's later tile-part"),
                 NLT => tile_nlt.push(parse_nlt(seg)?),
                 _ => return refuse_marker(marker, "a tile-part header"),
@@ -1956,6 +2037,18 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
                 .unwrap_or_else(|| main.qcd.clone())
         })
         .collect();
+    // A.3.11's order: the tile's QPC and QPD, then its QCC and QCD (which set the main
+    // header's precinct quantizations aside), then the main header's QPC and QPD.
+    let tile_qp = resolve_prec_quants(&tile_qp, count)?;
+    let prec_quants = (0..count)
+        .map(|c| {
+            let mut q = tile_qp[c].clone();
+            if tile_qcc[c].is_none() && tile_qcd.is_none() {
+                q.extend(main.prec_quants[c].iter().cloned());
+            }
+            q
+        })
+        .collect();
     // A tile's MCT and MCC override the main header's of the same index (and, for MCT, type:
     // Imct's low ten bits), its MCO the main header's order (A.3.7 to A.3.9).
     let part2_mct = if mct_parts.is_empty() && mcc_parts.is_empty() && tile_mco.is_none() {
@@ -2008,6 +2101,7 @@ pub(crate) fn tile_params(cs: &Codestream<'_>, tile: u32) -> Result<TileParams> 
         part2_mct,
         dco,
         vms: resolve_vms(&tile_vms, &main.vms, "a tile-part header")?,
+        prec_quants,
         nlt: if tile_nlt.is_empty() {
             None
         } else {

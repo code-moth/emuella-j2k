@@ -8,6 +8,8 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's precinct-dependent quantization (QPD and QPC, T.801 A.3.11 and A.3.12, Rsiz
+  0x0800 with its extended SOT), decoded. Such codestreams were refused.
 - Part 2: a tile whose MCO turns the multiple component transform on or off against the
   main header's (T.801 A.3.9), decoded, each tile level shifted by its own stages. Such
   codestreams were refused.

@@ -122,7 +122,10 @@ pub fn main_header_bin(cs: &Codestream<'_>) -> Result<Vec<u8>> {
 fn tile_header_bin(parts: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for bytes in parts {
-        let mut at = 12;
+        // Past SOT: Lsot 10, or 12 where it is extended (T.801 A.2.2).
+        let mut at = 2 + bytes
+            .get(2..4)
+            .map_or(10, |b| usize::from(u16::from_be_bytes([b[0], b[1]])));
         while at + 2 <= bytes.len() {
             let marker = u16::from_be_bytes([bytes[at], bytes[at + 1]]);
             if marker == SOD {
@@ -174,6 +177,7 @@ fn layout_of(cs: &Codestream<'_>, tile: u32, params: &markers::TileParams) -> Re
                 cs.header.components[c],
                 &params.styles[c],
                 &params.quants[c],
+                &params.prec_quants[c],
                 rect,
             )
         })
