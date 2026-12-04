@@ -368,7 +368,9 @@ fn cinema_refusal(
                 && params.sub_levels.is_none()
                 && params.kernel.is_none()
                 && params.array_mct.is_none()
-                && params.nlt.is_none(),
+                && params.nlt.is_none()
+                && params.dc_offsets.is_empty()
+                && dead_zone_units(params) == 0,
             "no Part 2 extensions",
         ),
         (params.guard_bits <= 7, "guard bits"),
@@ -640,6 +642,17 @@ pub struct EncodeParams {
     pub kernel: Option<Kernel>,
     /// Part 2's non-linear point transform (NLT) of every component.
     pub nlt: Option<NonLinearity>,
+    /// Part 2's variable DC offsets (DCO, T.801 Annex B), one a component, subtracted from
+    /// its samples in place of the level shift: empty for the level shift. Written as 16-bit
+    /// integers where all fit, else 32-bit floats (up to 2^24). Not with `array_mct`, whose
+    /// offsets stand for the shifts. An offset far from the middle of a component's range
+    /// may need another guard bit (B.3).
+    pub dc_offsets: Vec<i32>,
+    /// Part 2's variable scalar quantization (T.801 Annex C): the dead-zone adjustment nz,
+    /// -1 to below 1, for every sub-band of an irreversible coding; 0 is Part 1's dead-zone.
+    /// Read to 15 fractional bits, and written with one adjustment for every band
+    /// (quantization style 4).
+    pub dead_zone: f32,
     /// Part 1's code-block style (bypass 0x01, reset 0x02, terminate each pass 0x04, causal
     /// 0x08, predictable termination 0x10, segmentation symbols 0x20).
     pub code_block_style: u8,
@@ -726,6 +739,8 @@ impl Default for EncodeParams {
             sub_levels: None,
             kernel: None,
             nlt: None,
+            dc_offsets: Vec::new(),
+            dead_zone: 0.0,
             array_mct: None,
             code_block_style: 0,
             bypass_extension: 0,
@@ -1165,6 +1180,11 @@ fn band_list(params: &EncodeParams) -> Result<Vec<BandInfo>> {
     Ok(out)
 }
 
+/// The dead-zone adjustment written (C-1): nz in units of 2^-15.
+fn dead_zone_units(params: &EncodeParams) -> i16 {
+    (f64::from(params.dead_zone) * 32768.0).round() as i16
+}
+
 fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Result<Quant> {
     let range = precision + u32::from(extra_bit);
     let mut steps = Vec::new();
@@ -1196,11 +1216,16 @@ fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Resul
             steps.push((e as u8, m.clamp(0, 2047) as u16));
         }
     }
+    let nz = dead_zone_units(params);
     Ok(Quant {
-        style: if params.reversible { 0 } else { 2 },
+        style: match (params.reversible, nz) {
+            (true, _) => 0,
+            (false, 0) => 2,
+            (false, _) => 4,
+        },
         guard: params.guard_bits,
         steps,
-        nz: Vec::new(),
+        nz: if nz == 0 { Vec::new() } else { vec![nz] },
     })
 }
 
@@ -1219,7 +1244,17 @@ fn part2_capabilities(params: &EncodeParams) -> u16 {
         } else {
             0
         }
-        | if params.nlt.is_some() { 0x0200 } else { 0 };
+        | if params.nlt.is_some() { 0x0200 } else { 0 }
+        | if params.dc_offsets.is_empty() {
+            0
+        } else {
+            0x0001
+        }
+        | if dead_zone_units(params) != 0 {
+            0x0002
+        } else {
+            0
+        };
     if bits == 0 { 0 } else { 0x8000 | bits }
 }
 
@@ -1231,6 +1266,10 @@ fn marker(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 
 fn quant_body(q: &Quant) -> Vec<u8> {
     let mut b = vec![(q.guard << 5) | q.style];
+    // Style 4 (Table A.13): one dead-zone adjustment, then a step a band.
+    if q.style == 4 {
+        b.extend_from_slice(&q.nz[0].to_be_bytes());
+    }
     for &(e, m) in &q.steps {
         if q.style == 0 {
             b.push(e << 3);
@@ -1611,6 +1650,23 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     if params.mixed && (!params.ht || params.code_block_style & 0x05 != 0) {
         return request("HTMIX needs HT, and Part 1 blocks that neither bypass nor end each pass");
     }
+    if !params.dc_offsets.is_empty()
+        && (params.dc_offsets.len() != components.len() || params.array_mct.is_some())
+    {
+        return request(
+            "DC offsets need one a component, and not a multiple component transform (A.3.1)",
+        );
+    }
+    if params.dc_offsets.iter().any(|o| o.unsigned_abs() > 1 << 24) {
+        return request("a DC offset past 2^24");
+    }
+    if !(-1.0..1.0).contains(&params.dead_zone)
+        || (params.reversible && dead_zone_units(params) != 0)
+    {
+        return request(
+            "a dead-zone adjustment needs -1 to below 1, and an irreversible coding (Annex C)",
+        );
+    }
     if params.bypass_extension != 0
         && (params.bypass_extension > 3 || params.ht || params.code_block_style & 0x05 != 0x01)
     {
@@ -1751,10 +1807,11 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 (top.x0 - params.x0.div_ceil(e.dx)) as usize,
                 (top.y0 - params.y0.div_ceil(e.dy)) as usize,
             );
-            let shift = if e.signed {
-                0
-            } else {
-                1_i32 << (e.precision - 1)
+            // Part 2's DC offset in place of the level shift (B-3).
+            let shift = match params.dc_offsets.get(c) {
+                Some(&o) => o,
+                None if e.signed => 0,
+                None => 1_i32 << (e.precision - 1),
             };
             let mut plane = Vec::with_capacity(w * h);
             for y in 0..h {
@@ -1968,6 +2025,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             } = job;
             // Every block of a component with a region is coded to the shifted depth.
             let mb = mb + shift;
+            let nz = f64::from(dead_zone_units(params)) / 32768.0;
             let mut q = Vec::with_capacity(bw * bh);
             for row in 0..bh {
                 let at = (y + row) * stride + x;
@@ -1977,7 +2035,8 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     q.extend(floats[c][at..at + bw].iter().map(|&v| {
                         // The floor without a call: the quotient truncated, one lower where
                         // that is above it (a negative fraction), saturating as the cast does.
-                        let x = f64::from(v).abs() / delta;
+                        // C-4: nz_b of the step added before the floor, zero below it.
+                        let x = (f64::from(v).abs() / delta + nz).max(0.0);
                         let t = x as i32;
                         let m = if f64::from(t) > x {
                             t.saturating_sub(1)
@@ -2416,6 +2475,19 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 rgn.extend_from_slice(&[0, shift]);
                 marker(&mut out, 0xff5e, &rgn);
             }
+        }
+        if !params.dc_offsets.is_empty() {
+            // DCO (A.3.1): 16-bit integers where all fit, else 32-bit floats.
+            let small = params.dc_offsets.iter().all(|&o| i16::try_from(o).is_ok());
+            let mut dco = vec![if small { 1 } else { 2 }];
+            for &o in &params.dc_offsets {
+                if small {
+                    dco.extend_from_slice(&(o as i16).to_be_bytes());
+                } else {
+                    dco.extend_from_slice(&(o as f32).to_be_bytes());
+                }
+            }
+            marker(&mut out, 0xff70, &dco);
         }
         if let Some(NonLinearity::BinaryComplement) = params.nlt {
             // One NLT for every component where they share a depth and sign, else one each.
