@@ -137,7 +137,7 @@ pub struct ArrayMct {
 
 /// Part 2's non-linear point transform (NLT, Annex K), which the decoder applies to the
 /// samples last.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NonLinearity {
     /// Amendment 3's binary complement (Tnlt 3): the decoder reads each signed component's
     /// two's complement samples as sign and magnitude, each negative `z` of a `b`-bit
@@ -145,6 +145,179 @@ pub enum NonLinearity {
     /// given the same way first (the map is its own inverse); unsigned components are left
     /// be.
     BinaryComplement,
+    /// The gamma-style transform (Tnlt 1, K.2.1.2): the decoder takes each sample y,
+    /// normalized so the component's largest value is 1, to z = y / S where |y| <= T, else
+    /// sign(y) ((|y| + B) / A)^(1/E) (K-2). The encoder maps the samples it is given by the
+    /// inverse, rounded. Each parameter is written to 16 fractional bits, 0 to below 256;
+    /// E, S and A not 0. The decoded samples keep their component's depth and sign.
+    Gamma {
+        e: f64,
+        s: f64,
+        t: f64,
+        a: f64,
+        b: f64,
+    },
+    /// The table-style transform (Tnlt 2, K.2.2): the decoder clips each normalized sample
+    /// (signed ones shifted to 0 to 1) to `dmin` to `dmax`, 0 to 1, and interpolates between
+    /// `values` (0 to 1, 2 to 8,192 of them) spread evenly over that span (K-7 to K-9). The
+    /// encoder maps the samples it is given by the inverse, so the values must run one way
+    /// (rising or falling). Written to 32 bits (`dmin`, `dmax`) and 16 bits (`values`).
+    Lut {
+        dmin: f64,
+        dmax: f64,
+        values: Vec<f64>,
+    },
+}
+
+/// A non-linear point transform's parameters as written: the gamma style's five in units of
+/// 2^-16, or the table's span in units of 1 / (2^32 - 1) and values of 1 / (2^16 - 1).
+enum WrittenNlt {
+    Complement,
+    Gamma([u32; 5]),
+    Lut(u32, u32, Vec<u16>),
+}
+
+impl WrittenNlt {
+    fn of(nlt: &NonLinearity) -> Result<Self> {
+        Ok(match nlt {
+            NonLinearity::BinaryComplement => Self::Complement,
+            &NonLinearity::Gamma { e, s, t, a, b } => {
+                let mut out = [0; 5];
+                for (o, v) in out.iter_mut().zip([e, s, t, a, b]) {
+                    let n = (v * 65536.0).round();
+                    if !(0.0..16_777_216.0).contains(&n) {
+                        return request(format!("a gamma-style NLT parameter of {v}"));
+                    }
+                    *o = n as u32;
+                }
+                if out[0] == 0 || out[1] == 0 || out[3] == 0 {
+                    return request("a gamma-style NLT with E, S or A 0 (Table A.45)");
+                }
+                Self::Gamma(out)
+            }
+            NonLinearity::Lut { dmin, dmax, values } => {
+                let unit = |v: f64, max: f64| -> Option<f64> {
+                    (0.0..=1.0).contains(&v).then(|| (v * max).round())
+                };
+                let (Some(lo), Some(hi)) = (
+                    unit(*dmin, f64::from(u32::MAX)),
+                    unit(*dmax, f64::from(u32::MAX)),
+                ) else {
+                    return request("a table-style NLT's span outside 0 to 1");
+                };
+                if hi <= lo || !(2..=8192).contains(&values.len()) {
+                    return request("a table-style NLT needs Dmax past Dmin and 2 to 8,192 values");
+                }
+                let points = values
+                    .iter()
+                    .map(|&v| unit(v, 65535.0).map(|n| n as u16))
+                    .collect::<Option<Vec<u16>>>()
+                    .ok_or_else(|| {
+                        Error::Request("a table-style NLT value outside 0 to 1".into())
+                    })?;
+                let rising = points.windows(2).all(|w| w[0] <= w[1]);
+                let falling = points.windows(2).all(|w| w[0] >= w[1]);
+                if !(rising || falling) || points[0] == points[points.len() - 1] {
+                    return request(
+                        "a table-style NLT whose values do not run one way, which the encoder \
+                         cannot invert",
+                    );
+                }
+                Self::Lut(lo as u32, hi as u32, points)
+            }
+        })
+    }
+
+    /// Tnlt and its parameters (Tables A.45, A.46).
+    fn body(&self) -> Vec<u8> {
+        match self {
+            Self::Complement => vec![3],
+            Self::Gamma(p) => {
+                let mut b = vec![1];
+                for v in p {
+                    b.extend_from_slice(&v.to_be_bytes()[1..]);
+                }
+                b
+            }
+            Self::Lut(lo, hi, points) => {
+                let mut b = vec![2];
+                b.extend_from_slice(&((points.len() - 1) as u16).to_be_bytes());
+                b.extend_from_slice(&lo.to_be_bytes());
+                b.extend_from_slice(&hi.to_be_bytes());
+                b.push(16);
+                for p in points {
+                    b.extend_from_slice(&p.to_be_bytes());
+                }
+                b
+            }
+        }
+    }
+
+    /// The sample the encoder codes for `z`, one the decoder takes (about) to `z`: the inverse
+    /// of the decoder's map (tile.rs's `apply_nlt`, its depth that of the input), rounded and
+    /// clamped to the component's range.
+    fn forward(&self, z: i64, precision: u32, signed: bool) -> i64 {
+        let (lo, hi) = if signed {
+            (-(1_i64 << (precision - 1)), (1_i64 << (precision - 1)) - 1)
+        } else {
+            (0, (1_i64 << precision) - 1)
+        };
+        let y = match self {
+            Self::Complement => {
+                return if signed && z < 0 { lo - z - 1 } else { z };
+            }
+            Self::Gamma(p) => {
+                let [e, s, t, a, b] = p.map(|v| f64::from(v) / 65536.0);
+                // K-4 with the depth kept: f_y = f_z = f, A_S = f^(1-E) A.
+                let f = if signed {
+                    ((1_u64 << (precision - 1)) - 1) as f64
+                } else {
+                    ((1_u64 << precision) - 1) as f64
+                };
+                let (ts, ss, as_, bs) = (f * t, s, f.powf(1.0 - e) * a, f * b);
+                let z = z as f64;
+                let linear = z * ss;
+                if linear.abs() <= ts {
+                    linear
+                } else {
+                    z.signum() * (as_ * z.abs().powf(e) - bs)
+                }
+            }
+            Self::Lut(dlo, dhi, points) => {
+                let unit = f64::from(u32::MAX);
+                let (dmin, dmax) = (f64::from(*dlo) / unit, f64::from(*dhi) / unit);
+                let values: Vec<f64> = points.iter().map(|&v| f64::from(v) / 65535.0).collect();
+                let scale = ((1_u64 << precision) - 1) as f64;
+                let shift = if signed {
+                    (1_u64 << (precision - 1)) as f64
+                } else {
+                    0.0
+                };
+                let zn = (z as f64 + shift) / scale;
+                let delta = (dmax - dmin) / (values.len() - 1) as f64;
+                // The segment holding zn, else the nearer end.
+                let k = values
+                    .windows(2)
+                    .position(|w| (w[0] <= zn && zn <= w[1]) || (w[1] <= zn && zn <= w[0]));
+                let at = match k {
+                    Some(k) if values[k + 1] != values[k] => {
+                        k as f64 + (zn - values[k]) / (values[k + 1] - values[k])
+                    }
+                    Some(k) => k as f64,
+                    None => {
+                        let last = values.len() - 1;
+                        if (zn - values[0]).abs() <= (zn - values[last]).abs() {
+                            0.0
+                        } else {
+                            last as f64
+                        }
+                    }
+                };
+                (dmin + at * delta) * scale - shift
+            }
+        };
+        (y.round() as i64).clamp(lo, hi)
+    }
 }
 
 /// `m` (n by n) inverted in double precision, or `None` where it is singular.
@@ -370,7 +543,8 @@ fn cinema_refusal(
                 && params.array_mct.is_none()
                 && params.nlt.is_none()
                 && params.dc_offsets.is_empty()
-                && dead_zone_units(params) == 0,
+                && dead_zone_units(params) == 0
+                && !params.tcq,
             "no Part 2 extensions",
         ),
         (params.guard_bits <= 7, "guard bits"),
@@ -653,6 +827,11 @@ pub struct EncodeParams {
     /// Read to 15 fractional bits, and written with one adjustment for every band
     /// (quantization style 4).
     pub dead_zone: f32,
+    /// Part 2's trellis coded quantization (T.801 Annex D) of an irreversible coding: each
+    /// code-block's indices chosen by the Viterbi search of D.3 over the eight-state trellis,
+    /// written as quantization style 10 with Rsiz 0x0004. Part 1 code-blocks only, with no
+    /// region of interest and no dead-zone adjustment (as the decoder reads it).
+    pub tcq: bool,
     /// Part 1's code-block style (bypass 0x01, reset 0x02, terminate each pass 0x04, causal
     /// 0x08, predictable termination 0x10, segmentation symbols 0x20).
     pub code_block_style: u8,
@@ -741,6 +920,7 @@ impl Default for EncodeParams {
             nlt: None,
             dc_offsets: Vec::new(),
             dead_zone: 0.0,
+            tcq: false,
             array_mct: None,
             code_block_style: 0,
             bypass_extension: 0,
@@ -1180,6 +1360,88 @@ fn band_list(params: &EncodeParams) -> Result<Vec<BandInfo>> {
     Ok(out)
 }
 
+/// Annex D's eight-state trellis: A1 (rather than A0) in states 2, 3, 6 and 7 (Table D.4),
+/// and the next state by the index's parity (Table D.5), as the decoder walks it.
+const TCQ_A1: [bool; 8] = [false, false, true, true, false, false, true, true];
+const TCQ_NEXT: [[usize; 2]; 8] = [
+    [0, 4],
+    [4, 0],
+    [1, 5],
+    [5, 1],
+    [6, 2],
+    [2, 6],
+    [7, 3],
+    [3, 7],
+];
+
+/// The decoder's reconstruction (D.4.1, Figure D.2, r = 1/8) of union index `q` (after A1's
+/// negation) in half steps.
+fn tcq_level(a1: bool, q: i32) -> f64 {
+    let r = match (a1, q.signum()) {
+        (_, 0) => 0,
+        (false, 1) => 2 * q - 1,
+        (false, _) => 2 * q,
+        (true, 1) => 2 * q,
+        (true, _) => 2 * q + 1,
+    };
+    let pull = if q.abs() <= 2 { 0.125 } else { 0.0 };
+    f64::from(r) - f64::from(r.signum()) * pull
+}
+
+/// D.3's forward TCQ of one code-block sequence `x` (coefficients in half steps, scan order):
+/// the indices, as written, whose trellis path the decoder reconstructs nearest `x` in
+/// squared error, from state 0.
+fn tcq_indices(x: &[f64]) -> Vec<i32> {
+    let n = x.len();
+    let mut cost = [f64::INFINITY; 8];
+    cost[0] = 0.0;
+    // For each sample and state: the state before and the index written.
+    let mut back = vec![[(0_u8, 0_i32); 8]; n];
+    for (k, &v) in x.iter().enumerate() {
+        // The best index of each parity under each union quantizer (SQ of Table D.2).
+        let centre = (v / 2.0).round() as i32;
+        let mut best = [[(f64::INFINITY, 0_i32); 2]; 2];
+        for (a, row) in best.iter_mut().enumerate() {
+            for q in centre - 3..=centre + 3 {
+                let e = v - tcq_level(a == 1, q);
+                let slot = &mut row[(q.unsigned_abs() % 2) as usize];
+                if e * e < slot.0 {
+                    *slot = (e * e, q);
+                }
+            }
+        }
+        let mut next = [f64::INFINITY; 8];
+        for s in 0..8 {
+            if !cost[s].is_finite() {
+                continue;
+            }
+            let a1 = TCQ_A1[s];
+            for p in 0..2 {
+                let (d, q) = best[usize::from(a1)][p];
+                let ns = TCQ_NEXT[s][p];
+                if cost[s] + d < next[ns] {
+                    next[ns] = cost[s] + d;
+                    // A1 negates the indices ±1 (the decoder negates them back).
+                    let written = if a1 && q.abs() == 1 { -q } else { q };
+                    back[k][ns] = (s as u8, written);
+                }
+            }
+        }
+        cost = next;
+    }
+    // Trace back from the cheapest last state.
+    let mut s = (0..8)
+        .min_by(|&a, &b| cost[a].total_cmp(&cost[b]))
+        .unwrap_or(0);
+    let mut out = vec![0; n];
+    for k in (0..n).rev() {
+        let (prev, q) = back[k][s];
+        out[k] = q;
+        s = usize::from(prev);
+    }
+    out
+}
+
 /// The dead-zone adjustment written (C-1): nz in units of 2^-15.
 fn dead_zone_units(params: &EncodeParams) -> i16 {
     (f64::from(params.dead_zone) * 32768.0).round() as i16
@@ -1220,6 +1482,7 @@ fn quantization(params: &EncodeParams, precision: u32, extra_bit: bool) -> Resul
     Ok(Quant {
         style: match (params.reversible, nz) {
             (true, _) => 0,
+            (false, _) if params.tcq => 10,
             (false, 0) => 2,
             (false, _) => 4,
         },
@@ -1254,7 +1517,8 @@ fn part2_capabilities(params: &EncodeParams) -> u16 {
             0x0002
         } else {
             0
-        };
+        }
+        | if params.tcq { 0x0004 } else { 0 };
     if bits == 0 { 0 } else { 0x8000 | bits }
 }
 
@@ -1311,25 +1575,37 @@ pub fn encode(components: &[EncodeComponent<'_>], params: &EncodeParams) -> Resu
         }
         return encode_mapped(components, &p);
     }
-    let Some(NonLinearity::BinaryComplement) = params.nlt else {
+    let Some(nlt) = &params.nlt else {
         return encode_mapped(components, params);
     };
-    // The decoder's binary complement, its own inverse, made first on each signed component.
+    // The decoder's map undone first on each component: the binary complement (its own
+    // inverse) on signed ones only, the gamma and table styles on all.
+    let written = WrittenNlt::of(nlt)?;
     let mut mapped = Vec::with_capacity(components.len());
     for c in components {
-        if !c.signed || !(1..=32).contains(&c.precision) {
+        let complement = matches!(written, WrittenNlt::Complement);
+        if !complement && c.precision > 31 {
+            return request("a gamma- or table-style NLT of a component of more than 31 bits");
+        }
+        if (complement && !c.signed) || !(1..=32).contains(&c.precision) {
             mapped.push(None);
             continue;
         }
-        let low = -(1_i64 << (c.precision - 1));
-        let high = (1_i64 << (c.precision - 1)) - 1;
+        let (low, high) = if c.signed {
+            (
+                -(1_i64 << (c.precision - 1)),
+                (1_i64 << (c.precision - 1)) - 1,
+            )
+        } else {
+            (0, (1_i64 << c.precision) - 1)
+        };
         let mut v = Vec::with_capacity(c.samples.len());
         for &s in c.samples {
             let s = i64::from(s);
             if s < low || s > high {
                 return request("a sample outside its component's range, for the NLT");
             }
-            v.push(if s < 0 { low - s - 1 } else { s } as i32);
+            v.push(written.forward(s, c.precision, c.signed) as i32);
         }
         mapped.push(Some(v));
     }
@@ -1665,6 +1941,18 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     {
         return request(
             "a dead-zone adjustment needs -1 to below 1, and an irreversible coding (Annex C)",
+        );
+    }
+    if params.tcq
+        && (params.reversible
+            || params.ht
+            || params.mixed
+            || params.roi.is_some()
+            || dead_zone_units(params) != 0)
+    {
+        return request(
+            "trellis coded quantization needs an irreversible coding, Part 1 code-blocks, no \
+             region of interest and no dead-zone adjustment (Annex D)",
         );
     }
     if params.bypass_extension != 0
@@ -2047,6 +2335,26 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                     }));
                 }
             }
+            if params.tcq {
+                // Annex D: the indices over the block's scan order (stripes of four rows,
+                // column by column; D.2), the coefficients in half steps (D-1).
+                let mut order = Vec::with_capacity(bw * bh);
+                for top in (0..bh).step_by(4) {
+                    for col in 0..bw {
+                        for row in top..(top + 4).min(bh) {
+                            order.push(row * bw + col);
+                        }
+                    }
+                }
+                let half = delta / 2.0;
+                let xs: Vec<f64> = order
+                    .iter()
+                    .map(|&k| f64::from(floats[c][(y + k / bw) * stride + x + k % bw]) / half)
+                    .collect();
+                for (&k, v) in order.iter().zip(tcq_indices(&xs)) {
+                    q[k] = v;
+                }
+            }
             if q.iter().all(|&v| v == 0) {
                 return Ok(Coded::default());
             }
@@ -2263,6 +2571,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     }
 
     // The main header, then the tile-parts.
+    let written_nlt = params.nlt.as_ref().map(WrittenNlt::of).transpose()?;
     let assemble = |parts: &[TilePart], layers: usize| -> Vec<u8> {
         let mut out = vec![0xff, 0x4f];
         let mut siz = Vec::new();
@@ -2489,18 +2798,23 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
             }
             marker(&mut out, 0xff70, &dco);
         }
-        if let Some(NonLinearity::BinaryComplement) = params.nlt {
-            // One NLT for every component where they share a depth and sign, else one each.
+        if let Some(nlt) = &written_nlt {
+            // One NLT for every component where they share a depth and sign, else one each;
+            // BDnlt each component's own (the decoded samples keep it).
             let bd =
                 |c: &EncodeComponent<'_>| (c.precision - 1) as u8 | if c.signed { 0x80 } else { 0 };
             let first = bd(&components[0]);
+            let body = nlt.body();
             if components.iter().all(|c| bd(c) == first) {
-                marker(&mut out, 0xff76, &[0xff, 0xff, first, 3]);
+                let mut seg = vec![0xff, 0xff, first];
+                seg.extend_from_slice(&body);
+                marker(&mut out, 0xff76, &seg);
             } else {
                 for (c, comp) in components.iter().enumerate() {
-                    let mut nlt = (c as u16).to_be_bytes().to_vec();
-                    nlt.extend_from_slice(&[bd(comp), 3]);
-                    marker(&mut out, 0xff76, &nlt);
+                    let mut seg = (c as u16).to_be_bytes().to_vec();
+                    seg.push(bd(comp));
+                    seg.extend_from_slice(&body);
+                    marker(&mut out, 0xff76, &seg);
                 }
             }
         }

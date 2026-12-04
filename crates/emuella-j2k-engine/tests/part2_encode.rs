@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The encoder's Part 2 DC offsets (DCO, T.801 Annex B) and variable scalar quantization
-//! (Annex C): written as the decoder reads them, with Rsiz's bits.
+//! The encoder's Part 2 DC offsets (DCO, T.801 Annex B), variable scalar quantization
+//! (Annex C), trellis coded quantization (Annex D) and gamma- and table-style non-linear point
+//! transforms (Annex K): written as the decoder reads them, with Rsiz's bits.
 
 use emuella_j2k_engine::{
-    ArrayMct, DecodeParams, EncodeComponent, EncodeParams, Error, decode, encode, parse,
+    ArrayMct, DecodeParams, EncodeComponent, EncodeParams, Error, NonLinearity, decode, encode,
+    parse,
 };
 
 const W: u32 = 24;
@@ -216,6 +218,176 @@ fn part2_requests_out_of_reach_are_refused() {
     refused(EncodeParams {
         reversible: false,
         dead_zone: 1.0,
+        ..base
+    });
+}
+
+/// The largest difference between two planes, and their mean squared difference.
+fn errors(a: &[i32], b: &[i32]) -> (i32, f64) {
+    let max = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .max()
+        .unwrap_or(0);
+    let mse = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| f64::from(x - y).powi(2))
+        .sum::<f64>()
+        / a.len() as f64;
+    (max, mse)
+}
+
+#[test]
+fn gamma_and_table_nlts_are_inverted_and_written() {
+    let ramp8: Vec<i32> = (0..W * H).map(|i| (i * 255 / (W * H - 1)) as i32).collect();
+    let coded = |planes: &[(Vec<i32>, u32, bool)], nlt: NonLinearity| {
+        encode(
+            &inputs(planes),
+            &EncodeParams {
+                width: W,
+                height: H,
+                levels: 2,
+                nlt: Some(nlt),
+                ..Default::default()
+            },
+        )
+    };
+    // BT.709's curve undone: the decoder's K-2 takes code values to linear light
+    // (((V + 0.099) / 1.099)^(1/0.45), V / 4.5 below 0.081); the encoder makes code values.
+    let gamma = NonLinearity::Gamma {
+        e: 0.45,
+        s: 4.5,
+        t: 0.081,
+        a: 1.099,
+        b: 0.099,
+    };
+    let planes = [(ramp8.clone(), 8, false)];
+    let cs = coded(&planes, gamma).unwrap();
+    assert_eq!(rsiz(&cs), 0x8200);
+    let nlt = segment(&cs, 0xff76).unwrap();
+    assert_eq!(nlt[..4], [0xff, 0xff, 7, 1]);
+    assert_eq!(nlt.len(), 4 + 15);
+    // E to 16 fractional bits: 0.45 is 0x00_7333.
+    assert_eq!(nlt[4..7], [0x00, 0x73, 0x33]);
+    let (max, mse) = errors(&decoded(&cs)[0], &ramp8);
+    assert!(max <= 2 && mse < 0.5, "gamma: {max} {mse}");
+    // A rising table on unsigned samples, a falling one on signed 10-bit ones.
+    let table = NonLinearity::Lut {
+        dmin: 0.0,
+        dmax: 1.0,
+        values: vec![0.0, 0.5, 0.75, 1.0],
+    };
+    let cs = coded(&planes, table).unwrap();
+    let nlt = segment(&cs, 0xff76).unwrap();
+    assert_eq!(nlt[..6], [0xff, 0xff, 7, 2, 0, 3]);
+    assert_eq!(nlt[14], 16);
+    let (max, _) = errors(&decoded(&cs)[0], &ramp8);
+    assert!(max <= 1, "table: {max}");
+    let signed: Vec<i32> = (0..W * H)
+        .map(|i| (i * 1023 / (W * H - 1)) as i32 - 512)
+        .collect();
+    let cs = coded(
+        &[(signed.clone(), 10, true)],
+        NonLinearity::Lut {
+            dmin: 0.0,
+            dmax: 1.0,
+            values: vec![1.0, 0.3, 0.0],
+        },
+    )
+    .unwrap();
+    let (max, _) = errors(&decoded(&cs)[0], &signed);
+    assert!(max <= 2, "falling table: {max}");
+    // Refused: a table that turns back, E of 0, a parameter past 8 integer bits.
+    for nlt in [
+        NonLinearity::Lut {
+            dmin: 0.0,
+            dmax: 1.0,
+            values: vec![0.0, 1.0, 0.5],
+        },
+        NonLinearity::Gamma {
+            e: 0.0,
+            s: 1.0,
+            t: 0.0,
+            a: 1.0,
+            b: 0.0,
+        },
+        NonLinearity::Gamma {
+            e: 1.0,
+            s: 300.0,
+            t: 0.0,
+            a: 1.0,
+            b: 0.0,
+        },
+    ] {
+        assert!(matches!(coded(&planes, nlt), Err(Error::Request(_))));
+    }
+}
+
+#[test]
+fn trellis_coded_quantization_is_written_and_read() {
+    let planes = [(ramp(0, 8, false), 8, false), (ramp(4, 8, false), 8, false)];
+    let at = |tcq: bool, step: f32| {
+        encode(
+            &inputs(&planes),
+            &EncodeParams {
+                width: W,
+                height: H,
+                levels: 2,
+                reversible: false,
+                mct: false,
+                step,
+                tcq,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    for step in [1.0 / 128.0, 1.0 / 16.0] {
+        let plain = at(false, step);
+        let cs = at(true, step);
+        assert_eq!(rsiz(&cs), 0x8004);
+        assert_eq!(segment(&cs, 0xff5c).unwrap()[0] & 31, 10);
+        let got = decoded(&cs);
+        let back = decoded(&plain);
+        for c in 0..2 {
+            let (max, mse) = errors(&got[c], &planes[c].0);
+            let (_, plain_mse) = errors(&back[c], &planes[c].0);
+            // TCQ's union quantizers are twice as fine: no worse than Part 1's at the step.
+            assert!(
+                mse <= plain_mse * 1.25 + 0.25,
+                "step {step}: {mse} against {plain_mse}"
+            );
+            assert!(
+                f64::from(max) <= 4.0 + 256.0 * f64::from(step),
+                "step {step}: {max}"
+            );
+        }
+    }
+    let refused = |p: EncodeParams| {
+        assert!(matches!(
+            encode(&inputs(&planes), &p),
+            Err(Error::Request(_))
+        ));
+    };
+    let base = EncodeParams {
+        width: W,
+        height: H,
+        levels: 1,
+        mct: false,
+        tcq: true,
+        ..Default::default()
+    };
+    refused(base.clone());
+    refused(EncodeParams {
+        reversible: false,
+        dead_zone: 0.25,
+        ..base.clone()
+    });
+    refused(EncodeParams {
+        reversible: false,
+        ht: true,
         ..base
     });
 }

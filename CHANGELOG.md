@@ -8,6 +8,13 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Encoder: Part 2's trellis coded quantization (`EncodeParams::tcq`, T.801 Annex D): each
+  code-block's indices chosen by D.3's Viterbi search against the decoder's reconstruction,
+  written as quantization style 10 with Rsiz 0x0004.
+- Encoder: Part 2's gamma-style and table-style non-linear point transforms
+  (`NonLinearity::Gamma`, `NonLinearity::Lut`, Tnlt 1 and 2, Annex K): the samples given are
+  mapped by the decoder's map's inverse, rounded, and the NLT written at each component's own
+  depth.
 - Encoder: Part 2's variable DC offsets (`EncodeParams::dc_offsets`, a DCO segment, T.801
   Annex B) and variable scalar quantization (`EncodeParams::dead_zone`, quantization style
   4, Annex C), with Rsiz bits 0x0001 and 0x0002; in the CLI (`--dc-offsets`,
@@ -104,6 +111,8 @@ brackets are pull requests in the original development repository, which is not 
   extensions the decoder refuses, speed work and the crates.io release.
 
 ### Changed
+- `NonLinearity` is `Clone` and `PartialEq`, no longer `Copy` or `Eq`, as its new variants
+  hold floats and a table.
 - A CBD stating another number of components than SIZ is refused as unsupported, not
   corrupt: the standard allows it.
 - HTJ2K cleanup decoding is faster: each quad row's codewords, MEL events and UVLC values
