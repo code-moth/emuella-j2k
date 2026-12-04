@@ -11,6 +11,8 @@ brackets are pull requests in the original development repository, which is not 
 - JPX renderer: non-integer pixel formats (fixed point, floats, mantissa and exponent
   channels; `pxfm`, T.801 M.11.7.8) are drawn as intensities, 1.0 the full one (Table
   M.24bis), clamped. They were refused.
+- CLI: `jpx pack --pixel-format` (each layer's `pxfm`) and `--colour-params` (H.273 code
+  points, `colr` method 5).
 - JPX writer: compositing layer extensions (`JpxParams::extensions`, `JpxExtensionParams`,
   `JpxGroupParams`; `jclx` with `jlxi`, T.801 M.11.21–22) and a multiple codestream box
   (`JpxParams::multiple_codestreams`; `j2cx` with `j2ci`, M.11.23–24).

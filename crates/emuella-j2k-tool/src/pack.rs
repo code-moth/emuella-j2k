@@ -63,6 +63,12 @@ or JP2/JPH file, taken as it is.
       --color-space <list>    Each codestream's enumerated colour space, by number or name
                               (sRGB, greyscale, sYCC, ...); default sRGB for three
                               components or more, greyscale for fewer
+      --pixel-format <list>   Each layer's channels' pixel formats (pxfm), one a channel:
+                              int, fixed:<fraction bits>, float:<mantissa bits>, half
+                              (float:10) or single (float:23)
+      --colour-params <P,T,M[,full|narrow]>  H.273 code points for every layer (colr
+                              method 5): colour primaries, transfer characteristics,
+                              matrix coefficients, and the range (default full)
   -q, --quiet                 Print nothing on success
 
 list: the codestreams, their sizes and colour spaces (as `info` shows them).
@@ -400,6 +406,57 @@ fn color_space(flag: &str, v: &str) -> Res<u32> {
         .ok_or_else(|| Error::Usage(format!("{flag}: no colour space `{v}`")))
 }
 
+/// A pixel format by name (Table M.35bis): int, fixed:<n>, float:<n>, half or single.
+fn pixel_format(flag: &str, name: &str) -> Res<engine::PixelFormat> {
+    let bits = |v: &str| -> Res<u16> {
+        v.parse()
+            .ok()
+            .filter(|&n: &u16| n < 0x1000)
+            .ok_or_else(|| Error::Usage(format!("{flag}: `{v}` is not 0 to 4095 bits")))
+    };
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "int" | "integer" => engine::PixelFormat::Integer,
+        "half" => engine::PixelFormat::Float { mantissa_bits: 10 },
+        "single" => engine::PixelFormat::Float { mantissa_bits: 23 },
+        other => match other.split_once(':') {
+            Some(("fixed", n)) => engine::PixelFormat::Fixed {
+                fraction_bits: bits(n)?,
+            },
+            Some(("float", n)) => engine::PixelFormat::Float {
+                mantissa_bits: bits(n)?,
+            },
+            _ => {
+                return usage(format!(
+                    "{flag}: `{name}` is not int, fixed:<n>, float:<n>, half or single \
+                     (mantissa and exponent channels need channel definitions, which `jpx \
+                     pack` does not write)"
+                ));
+            }
+        },
+    })
+}
+
+/// H.273 code points: primaries, transfer, matrix, then `full` (the default) or `narrow`.
+fn colour_params_of(flag: &str, v: &str) -> Res<engine::ColourParams> {
+    let parts: Vec<&str> = v.split(',').map(str::trim).collect();
+    let code = |s: &str| -> Res<u16> {
+        s.parse()
+            .map_err(|_| Error::Usage(format!("{flag}: `{s}` is not a code point")))
+    };
+    let (full_range, codes) = match parts[..] {
+        [p, t, m] => (true, [p, t, m]),
+        [p, t, m, "full"] => (true, [p, t, m]),
+        [p, t, m, "narrow"] => (false, [p, t, m]),
+        _ => return usage(format!("{flag}: expected P,T,M[,full|narrow], not `{v}`")),
+    };
+    Ok(engine::ColourParams {
+        primaries: code(codes[0])?,
+        transfer: code(codes[1])?,
+        matrix: code(codes[2])?,
+        full_range,
+    })
+}
+
 pub fn run_jpx(mut items: Vec<String>) -> Res<()> {
     let action = if items.is_empty() {
         String::new()
@@ -409,6 +466,8 @@ pub fn run_jpx(mut items: Vec<String>) -> Res<()> {
     match action.as_str() {
         "pack" => {
             let mut params = JpxParams::default();
+            let mut pixel_formats = Vec::new();
+            let mut colour_params = None;
             let Some(c) = parse(items, JPX_HELP, true, |flag, a| {
                 match flag {
                     "--fragment" => {
@@ -417,6 +476,16 @@ pub fn run_jpx(mut items: Vec<String>) -> Res<()> {
                             return usage("--fragment needs a positive size");
                         }
                         params.fragment_size = Some(n);
+                    }
+                    "--pixel-format" => {
+                        pixel_formats = a
+                            .value(flag)?
+                            .split(',')
+                            .map(|s| pixel_format(flag, s.trim()))
+                            .collect::<Res<_>>()?;
+                    }
+                    "--colour-params" | "--color-params" => {
+                        colour_params = Some(colour_params_of(flag, &a.value(flag)?)?);
                     }
                     "--color-space" | "--colour-space" => {
                         params.color_spaces = a
@@ -435,6 +504,15 @@ pub fn run_jpx(mut items: Vec<String>) -> Res<()> {
             let inputs = expand(&c.inputs)?;
             let streams = codestreams(&inputs, &c.coding)?;
             let refs: Vec<&[u8]> = streams.iter().map(Vec::as_slice).collect();
+            if !pixel_formats.is_empty() || colour_params.is_some() {
+                params.layers = (0..refs.len())
+                    .map(|_| engine::JpxLayerParams {
+                        pixel_formats: pixel_formats.clone(),
+                        colour_params,
+                        ..Default::default()
+                    })
+                    .collect();
+            }
             let bytes = engine::jpx_file(&refs, &params)?;
             let out = output(&c)?;
             write_file(out, &bytes)?;

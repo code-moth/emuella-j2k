@@ -792,6 +792,49 @@ fn jpx_pack_list_and_extract() {
         ok(&[&"decode", &single, &"-o", &back, &"-q"]);
         assert_eq!(read(&back), read(&gray));
     }
+    // Pixel formats and H.273 code points for every layer, read back by `info`.
+    let file = dir.join("p.jpx");
+    ok(&[
+        &"jpx",
+        &"pack",
+        &gray,
+        &"-o",
+        &file,
+        &"-q",
+        &"--pixel-format",
+        &"fixed:8",
+        &"--colour-params",
+        &"9,16,9,narrow",
+    ]);
+    let bytes = read(&file);
+    let scene = emuella_j2k_engine::jpx_scene(&bytes).unwrap();
+    assert_eq!(
+        scene.layers[0].pixel_formats,
+        vec![(
+            0,
+            emuella_j2k_engine::PixelFormat::Fixed { fraction_bits: 8 }
+        )]
+    );
+    // Method 5 first, the enumerated space after it for readers without it.
+    let colours = &scene.layers[0].colours;
+    assert_eq!(colours[0][0], 5);
+    let p = emuella_j2k_engine::ColourParams::parse(&colours[0][3..]).unwrap();
+    assert_eq!(
+        (p.primaries, p.transfer, p.matrix, p.full_range),
+        (9, 16, 9, false)
+    );
+    for bad in [
+        &["--pixel-format", "mantissa"][..],
+        &["--pixel-format", "float:5000"],
+        &["--colour-params", "1,13"],
+    ] {
+        let mut args: Vec<&dyn AsRef<std::ffi::OsStr>> =
+            vec![&"jpx", &"pack", &gray, &"-o", &file, &"-q"];
+        for o in bad {
+            args.push(o);
+        }
+        assert_ne!(run(&args).status.code(), Some(0), "{bad:?}");
+    }
 }
 
 #[test]

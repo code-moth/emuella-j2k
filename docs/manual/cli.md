@@ -292,7 +292,8 @@ emuella-j2k mj2 info movie.mj2
 ## `jpx`
 
 ```
-emuella-j2k jpx pack <input>... -o <out.jpx> [--fragment <bytes>] [--color-space <list>] [coding options]
+emuella-j2k jpx pack <input>... -o <out.jpx> [--fragment <bytes>] [--color-space <list>]
+    [--pixel-format <list>] [--colour-params <P,T,M[,full|narrow]>] [coding options]
 emuella-j2k jpx list <in.jpx>
 emuella-j2k jpx info <in.jpx>
 emuella-j2k jpx extract <in.jpx> -o <dir>
@@ -302,6 +303,9 @@ emuella-j2k jpx extract <in.jpx> --codestream <n> -o <file>
 - **pack**: each input becomes a codestream and a compositing layer. `--fragment` splits each
   codestream into fragments listed by fragment tables at the file's end. `--color-space` gives
   each codestream's enumerated space by number or name (`sRGB`, `greyscale`, `sYCC`, …).
+  `--pixel-format` gives every layer's channels' pixel formats (`pxfm`), one a channel: `int`,
+  `fixed:<fraction bits>`, `float:<mantissa bits>`, `half` or `single`. `--colour-params`
+  gives every layer H.273 code points (`colr` method 5, before the enumerated space).
 - **list**: codestreams, sizes and colour spaces. **info**: layers, registration, colour,
   opacity, the composition's instruction sets, the instructions as carried out, and the frames.
 - **extract**: codestreams as `<dir>/<name>_<n>.j2c`, or one to a file.
