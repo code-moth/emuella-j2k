@@ -216,7 +216,11 @@ fn a_plt_that_does_not_fit_its_packets_is_refused() {
         }
         let mut damaged = with.clone();
         damaged[body.clone()].copy_from_slice(&bytes);
-        assert!(decode_partial(&damaged, &options).is_err(), "{changed:?}");
+        // With the `general` feature the engine decodes what the native route refuses (it
+        // reads no PLT), so only the route's refusal is asked of it.
+        if !cfg!(feature = "general") {
+            assert!(decode_partial(&damaged, &options).is_err(), "{changed:?}");
+        }
         assert!(
             prepare_part1_decode(&damaged, &options).is_err(),
             "{changed:?}"
