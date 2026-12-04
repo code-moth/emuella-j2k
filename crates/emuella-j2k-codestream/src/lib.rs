@@ -21588,16 +21588,8 @@ fn validate_supported_part1_native_multitile_partial_profile(
         .checked_mul(codestream.siz.tile_count_y()?)
         .and_then(|count| usize::try_from(count).ok())
         .ok_or(CodestreamError::SizeOverflow)?;
-    let expected_markers = 3_usize
-        .checked_add(
-            tile_count
-                .checked_mul(2)
-                .ok_or(CodestreamError::SizeOverflow)?,
-        )
-        .and_then(|count| count.checked_add(1))
-        .ok_or(CodestreamError::SizeOverflow)?;
-    if codestream.markers.len() != expected_markers
-        || input.get(..2) != Some(&[0xff, 0x4f])
+    // SOC, SIZ, COD and QCD, then each tile's SOT, any PLT series, SOD, then EOC.
+    if input.get(..2) != Some(&[0xff, 0x4f])
         || codestream
             .markers
             .first()
@@ -21610,6 +21602,10 @@ fn validate_supported_part1_native_multitile_partial_profile(
             .markers
             .get(2)
             .is_none_or(|segment| segment.marker != Marker::Qcd)
+        || codestream
+            .markers
+            .get(3)
+            .is_none_or(|segment| segment.marker != Marker::Sot)
     {
         return Err(unsupported(
             None,
@@ -21626,34 +21622,46 @@ fn validate_supported_part1_native_multitile_partial_profile(
             "native multi-tile partial decode requires one ordered SOT/SOD pair for every SIZ tile",
         ));
     }
+    let mut marker_position = 3_usize;
     for (tile_position, tile) in codestream.tiles.iter().enumerate() {
-        let marker_position = 3_usize
-            .checked_add(
-                tile_position
-                    .checked_mul(2)
-                    .ok_or(CodestreamError::SizeOverflow)?,
-            )
-            .ok_or(CodestreamError::SizeOverflow)?;
         let tile_index = u16::try_from(tile_position).map_err(|_| CodestreamError::SizeOverflow)?;
-        if tile.tile_index != tile_index
-            || tile.tile_part_index != 0
-            || tile.tile_part_count != Some(1)
-            || codestream
+        let sot = marker_position;
+        let sod = codestream.markers[sot.min(codestream.markers.len())..]
+            .iter()
+            .skip(1)
+            .position(|segment| segment.marker != Marker::Plt)
+            .and_then(|skipped| sot.checked_add(skipped + 1));
+        let ordered = tile.tile_index == tile_index
+            && tile.tile_part_index == 0
+            && tile.tile_part_count == Some(1)
+            && codestream
                 .markers
-                .get(marker_position)
-                .is_none_or(|segment| segment.marker != Marker::Sot)
-            || codestream
-                .markers
-                .get(marker_position + 1)
-                .is_none_or(|segment| segment.marker != Marker::Sod)
-        {
+                .get(sot)
+                .is_some_and(|segment| segment.marker == Marker::Sot)
+            && sod
+                .and_then(|sod| codestream.markers.get(sod))
+                .is_some_and(|segment| segment.marker == Marker::Sod);
+        let Some(sod) = sod.filter(|_| ordered) else {
             return Err(unsupported(
                 None,
                 Some(Marker::Sot),
                 UnsupportedConstruct::MarkerSegment,
                 "native multi-tile partial decode requires ordered single-part SOT/SOD tile structures without tile-header overrides",
             ));
+        };
+        if sod > sot + 1 {
+            // A PLT series is informational here, but it must describe the payload exactly.
+            tile_part_packet_lengths_from_plt_at(input, codestream, tile, |_| Some(sod))?;
         }
+        marker_position = sod + 1;
+    }
+    if marker_position + 1 != codestream.markers.len() {
+        return Err(unsupported(
+            None,
+            Some(Marker::Eoc),
+            UnsupportedConstruct::MarkerSegment,
+            "native multi-tile partial decode requires exactly one terminal EOC marker",
+        ));
     }
     let eoc = codestream
         .markers
