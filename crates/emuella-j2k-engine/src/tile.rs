@@ -169,6 +169,8 @@ pub(crate) struct Band {
     pub half_step: f32,
     /// Twice Part 2's dead-zone adjustment nz_b (Annex C), in half steps; 0 in Part 1.
     pub nz2: f32,
+    /// Whether its indices are trellis coded (Part 2, Annex D).
+    pub tcq: bool,
     pub precincts: Vec<Precinct>,
 }
 
@@ -332,6 +334,9 @@ pub(crate) fn make_comp(
             if nz != 0.0 && style.reversible {
                 return corrupt("a variable dead-zone with a reversible transform (Annex C)");
             }
+            if quant.tcq() && style.reversible {
+                return corrupt("trellis coded quantization with a reversible transform (Annex D)");
+            }
             let (exp, mant) = if quant.derived() {
                 let n2 = depth2(r)
                     + bp.steps
@@ -433,6 +438,7 @@ pub(crate) fn make_comp(
                 mb: mb as u8,
                 half_step: 0.5_f32 * step,
                 nz2: 2.0 * nz,
+                tcq: quant.tcq(),
                 precincts,
             });
         }
@@ -864,6 +870,88 @@ fn ht_cleanup(
     })
 }
 
+/// Annex D's inverse quantization of one code-block's indices (`values`, the block decoder's:
+/// twice each magnitude plus the half step of the last bit-plane decoded, signed), written
+/// through `put(row, column, coefficient)`. A block decoded to its last cleanup pass takes
+/// the full TCQ reconstruction (D.4.1): the trellis walked in Part 1's scan order (stripes
+/// of four rows, column by column; D.2), each index reconstructed by its state's union
+/// quantizer (Figure D.2, Δ of D-1 the half step). Other blocks take the approximate
+/// reconstruction (D.4.2): Part 1's, with the index's lowest bit cleared where it was decoded.
+fn tcq_dequantize(
+    block: &Block,
+    band: &Band,
+    values: &[i32],
+    bw: usize,
+    mut put: impl FnMut(usize, usize, f32),
+) {
+    let half = band.half_step;
+    let planes = band.mb.saturating_sub(block.zero_planes);
+    let passes: u32 = block.kept.iter().map(|g| u32::from(g.passes)).sum();
+    let full = planes == 0 || passes >= 3 * u32::from(planes) - 2;
+    if bw == 0 {
+        return;
+    }
+    let bh = values.len() / bw;
+    if !full {
+        for (k, &v) in values.iter().enumerate() {
+            // An odd value has its lowest bit-plane decoded: that bit cleared, reconstructed
+            // at the middle of what is left (r = 1/2, E-6).
+            let x = if v % 2 != 0 {
+                let q = ((v.unsigned_abs() - 1) / 2) & !1;
+                if q == 0 {
+                    0.0
+                } else {
+                    v.signum() as f32 * (2 * q + 1) as f32 * half
+                }
+            } else {
+                v as f32 * half
+            };
+            put(k / bw, k % bw, x);
+        }
+        return;
+    }
+    // Table D.4: A0 in states 0, 1, 4, 5; A1 in 2, 3, 6, 7. Table D.5: the next state by
+    // the index's parity.
+    const A1: [bool; 8] = [false, false, true, true, false, false, true, true];
+    const NEXT: [[usize; 2]; 8] = [
+        [0, 4],
+        [4, 0],
+        [1, 5],
+        [5, 1],
+        [6, 2],
+        [2, 6],
+        [7, 3],
+        [3, 7],
+    ];
+    let mut state = 0;
+    for top in (0..bh).step_by(4) {
+        for col in 0..bw {
+            for row in top..(top + 4).min(bh) {
+                let v = values[row * bw + col];
+                let mut q = v.signum() * ((v.unsigned_abs() as i32 - 1).max(0) / 2);
+                let a1 = A1[state];
+                if a1 && q.abs() == 1 {
+                    q = -q;
+                }
+                // Figure D.2 in units of Δ: A0 (2q - 1) above zero, 2q below; A1 2q above,
+                // (2q + 1) below.
+                let r = match (a1, q.signum()) {
+                    (_, 0) => 0,
+                    (false, 1) => 2 * q - 1,
+                    (false, _) => 2 * q,
+                    (true, 1) => 2 * q,
+                    (true, _) => 2 * q + 1,
+                };
+                // Towards zero by rΔ, r = 1/8 for |q| <= 2 (D.4.1's suggestion).
+                let pull = if q.abs() <= 2 { 0.125 } else { 0.0 };
+                let x = (r as f32 - r.signum() as f32 * pull) * half;
+                put(row, col, x);
+                state = NEXT[state][(q.unsigned_abs() % 2) as usize];
+            }
+        }
+    }
+}
+
 /// A tile's decoded components, those not wanted `None`.
 type DecodedTile = Vec<Option<(TileComp, Samples)>>;
 
@@ -1031,6 +1119,18 @@ fn decode_tile(
                 let bw = (job.block.x1 - job.block.x0) as usize;
                 let half = job.band.half_step;
                 let nz2 = job.band.nz2;
+                if job.band.tcq {
+                    if job.ht || job.roi != 0 {
+                        return unsupported(
+                            "trellis coded quantization with HT code-blocks or a region of \
+                             interest",
+                        );
+                    }
+                    tcq_dequantize(job.block, job.band, values, bw, |row, col, v| {
+                        plane[(y + row) * w + x + col] = v;
+                    });
+                    continue;
+                }
                 for (row, chunk) in values.chunks_exact(bw).enumerate() {
                     let at = (y + row) * w + x;
                     if nz2 == 0.0 {

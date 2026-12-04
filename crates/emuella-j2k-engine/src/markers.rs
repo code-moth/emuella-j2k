@@ -315,9 +315,14 @@ pub(crate) struct Quant {
 }
 
 impl Quant {
-    /// Whether steps are derived from the LL band's (E-5): styles 1 and 3.
+    /// Whether steps are derived from the LL band's (E-5): styles 1, 3 and 9.
     pub fn derived(&self) -> bool {
-        matches!(self.style, 1 | 3)
+        matches!(self.style, 1 | 3 | 9)
+    }
+
+    /// Whether the indices are trellis coded (Annex D): styles 9 and 10.
+    pub fn tcq(&self) -> bool {
+        matches!(self.style, 9 | 10)
     }
 
     /// Subband `band`'s dead-zone adjustment nz_b (C-1, C-2); 0 without one.
@@ -952,7 +957,9 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
     let mut nz = Vec::new();
     let steps = match style {
         0 => body.iter().map(|&b| (b >> 3, 0)).collect(),
-        1 | 2 => {
+        // Part 1's scalar styles, and trellis coded quantization's (Annex D, Table A.12: 9
+        // derived, 10 expounded), whose steps are written alike.
+        1 | 2 | 9 | 10 => {
             if body.len() < 2 {
                 return corrupt("QCD or QCC states no step");
             }
@@ -997,15 +1004,9 @@ fn parse_quant(seg: &[u8], at: usize) -> Result<Quant> {
                 .map(|c| step_of(u16::from_be_bytes([c[0], c[1]])))
                 .collect()
         }
-        // Trellis coded quantization (Annex D).
-        9 | 10 => {
-            return unsupported(format!(
-                "Part 2's trellis coded quantization (quantization style {style})"
-            ));
-        }
         _ => return corrupt(format!("quantization style {style}")),
     };
-    if style != 1 && Vec::<(u8, u16)>::is_empty(&steps) {
+    if !matches!(style, 1 | 9) && Vec::<(u8, u16)>::is_empty(&steps) {
         return corrupt("QCD or QCC states no step");
     }
     Ok(Quant {

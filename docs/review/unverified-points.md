@@ -171,7 +171,20 @@ unless Annex O's examples settle them.
         negative ones away, which neither C.1's symmetric dead-zone of 2(1 − nz_b)Δ_b nor
         C-4's quantizer, sign(a)·⌊(|a| + nz_b·Δ_b)/Δ_b⌋, allows. Read symmetrically:
         (q̄ − r·2^(M_b−N) + nz_b)·Δ_b for q̄ < 0. Worth checking against Kakadu.
-- [ ] Not implemented yet: TCQ quantization (D), visual masking (E), ROI shapes (L).
+- [x] ⚠ **Trellis coded quantization (Annex D; Table A.12 styles 9 and 10). Decoded.** Steps
+      as Part 1's (9 derived, 10 expounded); Δ of D-1 is half Part 1's step. A block decoded
+      to its last cleanup pass takes D.4.1's full reconstruction: Tables D.3–D.5 over the
+      block in Part 1's scan order (D.2), A1's ±1 negation undone, Figure D.2's levels (A0:
+      (2q − 1)Δ above zero, 2qΔ below; A1: 2qΔ above, (2q + 1)Δ below), r = 1/8 for |q| ≤ 2
+      and 0 otherwise (D.4.1's "reasonable setting"). Other blocks take D.4.2's: Part 1's
+      reconstruction with q's lowest bit cleared where decoded. Refused: with a reversible
+      transform (corrupt), with HT blocks or a region of interest (unsupported: Annex D
+      describes neither). Readings:
+      - Figure D.2's index rows are misprinted ("−3 −1 −1" and "0 0" where the sequence runs
+        −3 −2 −1 and 0 1; D2's last Q reads 6 for 5 in Figure D.1); the levels and Figure D.1
+        settle them.
+      - Table D.3's r is printed "01,25"; read as 0.125.
+- [ ] Not implemented yet: visual masking (E), ROI shapes (L).
 - [ ] New in the consolidated text:
       - Rsiz (Table A.2): 0x0400 arbitrary shaped ROI, 0x0800 precinct-dependent
         quantization (which widens SOT's TPsot and TNsot to 16 bits, Tables A.3/A.4, though

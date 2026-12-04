@@ -1344,12 +1344,17 @@ fn part2_features_it_does_not_read_are_refused() {
     let segs = main_segments(&cs);
     let (cod, _, _) = segs.iter().find(|s| s.1 == 0xff52).unwrap();
     let (qcd, _, _) = segs.iter().find(|s| s.1 == 0xff5c).unwrap();
-    // T.801 Table A.12: 3 to 5 variable scalar (read), 9 and 10 trellis coded (refused);
+    // T.801 Table A.12: 3 to 5 variable scalar, 9 and 10 trellis coded (both read);
     // 6 to 8 and 11 up reserved.
+    // Trellis coded quantization is read (tests/tcq.rs): with this reversible codestream's
+    // 5-3 it is corrupt (Annex D: irreversible transforms only).
     for style in [9_u8, 10] {
         let mut b = cs.clone();
         b[qcd + 4] = (b[qcd + 4] & 0xe0) | style;
-        unsupported(&b, "trellis coded quantization");
+        assert!(
+            decode_cs(&b).is_err(),
+            "TCQ style {style} over a reversible codestream"
+        );
     }
     // Variable dead-zone styles are read (tests/vsq.rs): a reversible codestream's QCD body is
     // not one of theirs.

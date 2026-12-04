@@ -8,6 +8,9 @@ brackets are pull requests in the original development repository, which is not 
 ## [Unreleased]
 
 ### Added
+- Part 2's trellis coded quantization (T.801 Annex D, quantization styles 9 and 10), decoded:
+  the full trellis reconstruction for blocks decoded to the end, the approximate one
+  otherwise. Such codestreams were refused.
 - Part 2's variable scalar quantization (T.801 Annex C, quantization styles 3 to 5), decoded:
   dead-zone adjustments in extended QCD and QCC segments. Such codestreams were refused.
 - Part 2's gamma-style and table-style non-linear point transforms (NLT types 1 and 2, T.801
