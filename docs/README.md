@@ -27,7 +27,7 @@ requests remain bounded while the project prepares its first release.
   [lossy HTJ2K](ht-lossy-public-api.md) contain encoder limits and evidence.
 - [C ABI safety contract](c-abi-safety-contract.md) covers the experimental
   native interface.
-- [Planned](planned.md) lists encoder features not yet implemented.
+- [Planned](planned.md) lists work not done yet: encoder features, Part 2 decoding, speed and release.
 
 ## Integrate or contribute
 
