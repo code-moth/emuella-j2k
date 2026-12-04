@@ -1614,6 +1614,108 @@ fn packed_headers_round_trip() {
     }
 }
 
+/// The packet lengths in each tile-part's PLT segments: as many as its packets, summing to its
+/// body, each landing on the next SOP where there are SOP markers; headers counted only where
+/// they are in the packets. The samples are as without PLT.
+#[test]
+fn plt_lists_each_packet() {
+    use emuella_j2k_engine::{EncodeParams, PackedHeaders, Progression, TileParts};
+    let base = EncodeParams {
+        width: 157,
+        height: 101,
+        layers: vec![0.5, 2.0, f64::INFINITY],
+        plt: true,
+        ..Default::default()
+    };
+    let variants = [
+        base.clone(),
+        EncodeParams {
+            tile_size: Some((64, 64)),
+            sop: true,
+            eph: true,
+            ..base.clone()
+        },
+        EncodeParams {
+            tile_size: Some((80, 80)),
+            progression: Progression::Rpcl,
+            precincts: vec![(4, 4), (5, 5)],
+            tile_parts: TileParts::ByResolution,
+            tlm: true,
+            ..base.clone()
+        },
+        EncodeParams {
+            packed_headers: PackedHeaders::TileParts,
+            sop: true,
+            ..base.clone()
+        },
+        EncodeParams {
+            packed_headers: PackedHeaders::Main,
+            tile_size: Some((64, 64)),
+            sop: true,
+            ..base.clone()
+        },
+        EncodeParams {
+            ht: true,
+            sop: true,
+            ..base.clone()
+        },
+    ];
+    for v in variants {
+        let (bytes, max, _) = round_trip(3, 8, false, &v);
+        assert_eq!(max, 0, "{v:?}");
+        let (without, _, _) = round_trip(
+            3,
+            8,
+            false,
+            &EncodeParams {
+                plt: false,
+                ..v.clone()
+            },
+        );
+        let mut at = bytes.windows(2).position(|w| w == [0xff, 0x90]).unwrap();
+        let mut packets = 0;
+        while bytes[at..at + 2] == [0xff, 0x90] {
+            let psot = u32::from_be_bytes(bytes[at + 6..at + 10].try_into().unwrap()) as usize;
+            let mut i = at + 12;
+            let mut lengths = Vec::new();
+            let mut z = 0;
+            while bytes[i..i + 2] != [0xff, 0x93] {
+                let len = usize::from(u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]));
+                if bytes[i + 1] == 0x58 {
+                    assert_eq!(bytes[i + 4], z, "Zplt");
+                    z += 1;
+                    let mut value = 0;
+                    for &b in &bytes[i + 5..i + 2 + len] {
+                        value = (value << 7) | usize::from(b & 0x7f);
+                        if b & 0x80 == 0 {
+                            lengths.push(value);
+                            value = 0;
+                        }
+                    }
+                }
+                i += 2 + len;
+            }
+            assert!(z > 0, "a PLT in each tile-part");
+            let body = at + psot - (i + 2);
+            assert_eq!(lengths.iter().sum::<usize>(), body, "{v:?}");
+            let mut p = i + 2;
+            for len in &lengths {
+                if v.sop {
+                    assert_eq!(bytes[p..p + 2], [0xff, 0x91], "{v:?}");
+                }
+                p += len;
+            }
+            packets += lengths.len();
+            at += psot;
+        }
+        assert_eq!(bytes[at..], [0xff, 0xd9]);
+        if v.sop {
+            let sops = without.windows(2).filter(|w| *w == [0xff, 0x91]).count();
+            assert_eq!(packets, sops, "a length for every packet");
+        }
+    }
+}
+
 /// JP2 boxes: an ICC profile in `colr`, resolutions in `res`, XML and UUID boxes, each where
 /// it belongs, the samples unchanged; and the refusals.
 #[test]

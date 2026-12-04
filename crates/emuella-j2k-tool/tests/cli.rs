@@ -330,6 +330,7 @@ fn lossy_options_are_accepted() {
             "--sop",
             "--eph",
             "--tlm",
+            "--plt",
             "--packed-headers",
             "ppt",
             "--tile-parts",

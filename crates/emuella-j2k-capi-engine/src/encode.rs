@@ -93,6 +93,8 @@ pub struct ej2k_encode_options {
     pub icc_profile_size: usize,
     /// Appended after ABI version 1: `EJ2K_ALPHA_*`, with a JP2 file.
     pub alpha: u32,
+    /// Appended after ABI version 1: PLT markers listing each tile-part's packet lengths.
+    pub plt: u32,
 }
 
 impl Default for ej2k_encode_options {
@@ -137,6 +139,7 @@ impl Default for ej2k_encode_options {
             icc_profile: std::ptr::null(),
             icc_profile_size: 0,
             alpha: EJ2K_ALPHA_AUTO,
+            plt: 0,
         }
     }
 }
@@ -241,6 +244,7 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
             TileParts::One
         },
         tlm: o.tlm != 0,
+        plt: o.plt != 0,
         comment,
         jp2,
         jp2_boxes: Jp2Boxes {

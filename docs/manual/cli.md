@@ -212,6 +212,7 @@ previews. A 5-3 file cut short of `inf` is lossy.
 | `--sop`, `--eph` | SOP before each packet, EPH after each packet header |
 | `--packed-headers <ppm\|ppt>` | packet headers in the main header or each tile-part header |
 | `--tlm` | a TLM marker of tile-part lengths |
+| `--plt` | PLT markers of each tile-part's packet lengths |
 | `--guard-bits <n>` | 0–7 (default 2) |
 | `--roi <x0,y0,x1,y1>[:<c,...>]` | a region of interest coded first by max-shift (Part 1 blocks) |
 | `--comment <text>` | a COM marker |

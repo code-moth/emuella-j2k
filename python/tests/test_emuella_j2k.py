@@ -146,9 +146,10 @@ def test_components_selection():
 def test_progressions_and_options(order):
     a = smooth(70, 90, 3)
     data = j2k.encode(
-        a, progression=order, codeblock=(32, 16), sop=True, eph=True, tlm=True,
+        a, progression=order, codeblock=(32, 16), sop=True, eph=True, tlm=True, plt=True,
         comment="hello", levels=4, tiles=(48, 48), threads=2,
     )
+    assert b"\xff\x58" in data
     i = j2k.info(data)
     assert i["progression"] == order
     assert i["codeblock"] == (32, 16)

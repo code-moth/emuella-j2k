@@ -7,20 +7,8 @@ is known to be missing so that it can be picked up later.
 
 Each feature in this section is something
 [Pillow's JPEG 2000 plugin](https://pillow.readthedocs.io/en/stable/handbook/image-file-formats.html#jpeg-2000)
-(through OpenJPEG) can write and Emuella cannot. All three need encoder work, not
+(through OpenJPEG) can write and Emuella cannot. Both need encoder work, not
 only new options in the bindings.
-
-### Writing PLT markers
-
-Pillow's `plt=True` writes PLT (packet length) marker segments, which needs
-OpenJPEG 2.4.0 or newer. PLT lists the length of each packet in a tile-part so a
-reader can find a packet without decoding the ones before it.
-
-Today the encoder writes TLM (tile-part lengths) but never PLT, and the decoder
-skips PLT segments when it reads them. Writing PLT would be an encode option
-alongside `tlm`; the encoder already knows each packet's length when it writes the
-tile-part. The decoder could then use PLT, where present, to reach a packet directly
-for regional and reduced-resolution requests.
 
 ### JP2 files labelled CMYK or YCbCr
 
@@ -101,6 +89,11 @@ The same text would settle the open questions in the checklist, in particular wh
 encoder may be writing them swapped, which would mis-declare files it writes.
 
 ## Speed
+
+- **PLT in the engine's decoder.** The encoder writes PLT (`plt`), and the facade's
+  bounded routes check it, but the engine reads every packet header in a tile to decode a
+  region or a reduced resolution. Using PLT, where present, to go straight to the packets a
+  request needs would save that walk on large tiles.
 
 - **HTJ2K block decoding.** HTJ2K is where the decoder is furthest behind: about
   220 ms lossless against about 139 ms for OpenJPH without SIMD on the same image. The

@@ -438,6 +438,10 @@ pub struct EncodeParams {
     pub packed_headers: PackedHeaders,
     /// A TLM marker listing every tile-part's length.
     pub tlm: bool,
+    /// PLT markers in each tile-part header listing the length of each of its packets: the
+    /// packet's bytes in the tile-part, its SOP marker included and, where the headers are
+    /// packed, its header not.
+    pub plt: bool,
     /// A COM marker.
     pub comment: Option<String>,
     /// A region of interest, coded by max-shift (Part 1 code-blocks only).
@@ -504,6 +508,7 @@ impl Default for EncodeParams {
             tile_parts: TileParts::One,
             packed_headers: PackedHeaders::Inline,
             tlm: false,
+            plt: false,
             comment: None,
             roi: None,
             jp2: false,
@@ -2052,7 +2057,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         };
         if params.packed_headers == PackedHeaders::Main {
             let mut runs = Vec::new();
-            for (_, _, heads) in parts {
+            for (_, _, heads, _) in parts {
                 runs.extend_from_slice(&(heads.len() as u32).to_be_bytes());
                 runs.extend_from_slice(heads);
             }
@@ -2064,7 +2069,7 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         let mut zppt: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
         let ppts: Vec<Vec<Vec<u8>>> = parts
             .iter()
-            .map(|(t, _, heads)| {
+            .map(|(t, _, heads, _)| {
                 if params.packed_headers == PackedHeaders::TileParts {
                     let first = zppt.entry(*t).or_insert(0);
                     let segs = segments(heads, *first);
@@ -2075,17 +2080,28 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
                 }
             })
             .collect();
+        let plts: Vec<Vec<Vec<u8>>> = parts
+            .iter()
+            .map(|(.., packets)| {
+                if params.plt {
+                    plt_segments(packets)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         let lengths: Vec<u32> = parts
             .iter()
             .zip(&ppts)
-            .map(|((_, p, _), ppt)| {
-                (p.len() + 14 + ppt.iter().map(|s| s.len() + 4).sum::<usize>()) as u32
+            .zip(&plts)
+            .map(|(((_, p, _, _), ppt), plt)| {
+                (p.len() + 14 + ppt.iter().chain(plt).map(|s| s.len() + 4).sum::<usize>()) as u32
             })
             .collect();
         if params.tlm {
             for (z, chunk) in parts.chunks(10920).zip(lengths.chunks(10920)).enumerate() {
                 let mut tlm = vec![z as u8, 0x60];
-                for ((t, _, _), len) in chunk.0.iter().zip(chunk.1) {
+                for ((t, ..), len) in chunk.0.iter().zip(chunk.1) {
                     tlm.extend_from_slice(&(*t as u16).to_be_bytes());
                     tlm.extend_from_slice(&len.to_be_bytes());
                 }
@@ -2096,17 +2112,20 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
         let total: std::collections::HashMap<u32, u8> =
             parts
                 .iter()
-                .fold(std::collections::HashMap::new(), |mut m, (t, _, _)| {
+                .fold(std::collections::HashMap::new(), |mut m, (t, ..)| {
                     *m.entry(*t).or_insert(0) += 1;
                     m
                 });
-        for (((t, part, _), len), ppt) in parts.iter().zip(&lengths).zip(&ppts) {
+        for ((((t, part, ..), len), ppt), plt) in parts.iter().zip(&lengths).zip(&ppts).zip(&plts) {
             let index = seen.entry(*t).or_insert(0);
             let mut sot = (*t as u16).to_be_bytes().to_vec();
             sot.extend_from_slice(&len.to_be_bytes());
             sot.push(*index);
             sot.push(total[t]);
             marker(&mut out, 0xff90, &sot);
+            for seg in plt {
+                marker(&mut out, 0xff58, seg);
+            }
             for seg in ppt {
                 marker(&mut out, 0xff61, seg);
             }
@@ -2249,6 +2268,14 @@ fn encode_mapped(components: &[EncodeComponent<'_>], params: &EncodeParams) -> R
     } {
         return request("more packet headers than 256 PPM or PPT segments hold");
     }
+    if params.plt
+        && parts
+            .iter()
+            .any(|(.., packets)| plt_segments(packets).len() > 256)
+    {
+        // Zplt counts 256 segments a tile-part.
+        return request("a tile-part with more packet lengths than 256 PLT segments hold");
+    }
     let out = assemble(&parts, layer_count);
     if params.jp2 {
         return Ok(jp2_file(&out, &comps, params));
@@ -2269,8 +2296,34 @@ struct TileWork {
     floor: f64,
 }
 
-/// A tile's index, one of its tile-parts, and its packet headers where they are packed.
-type TilePart = (u32, Vec<u8>, Vec<u8>);
+/// A tile's index, one of its tile-parts, its packet headers where they are packed, and the
+/// length of each of its packets in the tile-part.
+type TilePart = (u32, Vec<u8>, Vec<u8>, Vec<u32>);
+
+/// A tile-part's PLT segments (from Zplt on): its packets' lengths, seven bits a byte, most
+/// significant first, no length split between segments.
+fn plt_segments(packets: &[u32]) -> Vec<Vec<u8>> {
+    let mut segs: Vec<Vec<u8>> = Vec::new();
+    for &len in packets {
+        let mut bytes = vec![(len & 0x7f) as u8];
+        let mut rest = len >> 7;
+        while rest > 0 {
+            bytes.push((rest & 0x7f) as u8 | 0x80);
+            rest >>= 7;
+        }
+        bytes.reverse();
+        match segs.last_mut() {
+            // Lplt counts itself, Zplt and the lengths: at most 65535.
+            Some(seg) if seg.len() + bytes.len() <= 65533 => seg.extend_from_slice(&bytes),
+            _ => {
+                let mut seg = vec![segs.len() as u8];
+                seg.extend_from_slice(&bytes);
+                segs.push(seg);
+            }
+        }
+    }
+    segs
+}
 
 /// The most packed headers one PPM or PPT segment holds.
 const PACKED_CHUNK: usize = 65532;
@@ -2300,6 +2353,7 @@ fn write_parts(
         let mut current_res = None;
         let mut part = Vec::new();
         let mut heads = Vec::new();
+        let mut lengths = Vec::new();
         let packed = params.packed_headers != PackedHeaders::Inline;
         let mut nsop = 0_u16;
         let empty = Vec::new();
@@ -2314,7 +2368,12 @@ fn write_parts(
                 && current_res.is_some_and(|cur| cur != r)
                 && (!part.is_empty() || !heads.is_empty())
             {
-                parts.push((t, std::mem::take(&mut part), std::mem::take(&mut heads)));
+                parts.push((
+                    t,
+                    std::mem::take(&mut part),
+                    std::mem::take(&mut heads),
+                    std::mem::take(&mut lengths),
+                ));
             }
             current_res = Some(r);
             let before = |k: usize| if l == 0 { 0 } else { cuts[l - 1][ti][k] };
@@ -2322,6 +2381,7 @@ fn write_parts(
             let res = &tcs[c].res[r];
             let mut bits = BitWriter::new();
             let mut body = Vec::new();
+            let mut body_len = 0;
             let any = (0..res.bands.len()).any(|b| {
                 work.members
                     .get(&(c, r, b, p))
@@ -2429,6 +2489,7 @@ fn write_parts(
                         for &(len, passes) in &pieces {
                             bits.write(len as u32, *lb + floor_log2(u32::from(passes)));
                         }
+                        body_len += end(to) - end(from);
                         if measure {
                             bodies += end(to) - end(from);
                         } else {
@@ -2446,15 +2507,18 @@ fn write_parts(
                 part.extend_from_slice(&nsop.to_be_bytes());
                 nsop = nsop.wrapping_add(1);
             }
+            let mut length = if params.sop { 6 } else { 0 } + body_len;
             if packed {
                 heads.extend_from_slice(&head);
             } else {
+                length += head.len();
                 part.extend_from_slice(&head);
             }
             part.extend_from_slice(&body);
+            lengths.push(length as u32);
         }
-        if !part.is_empty() || !heads.is_empty() || !parts.iter().any(|(pt, _, _)| *pt == t) {
-            parts.push((t, part, heads));
+        if !part.is_empty() || !heads.is_empty() || !parts.iter().any(|(pt, ..)| *pt == t) {
+            parts.push((t, part, heads, lengths));
         }
     }
     Ok((parts, bodies))
@@ -2737,4 +2801,39 @@ fn ht_with_refinement(
         ht: true,
         ..Coded::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plt_segments;
+
+    /// PLT lengths come back as written, numbered segments of at most 65535 bytes (Lplt
+    /// included), no length split between two.
+    #[test]
+    fn plt_segments_split_between_lengths() {
+        let lengths: Vec<u32> = (0..40_000_u32)
+            .map(|i| [0, 1, 127, 128, 300, 16_383, 16_384, 1 << 28][i as usize % 8] + i % 3)
+            .collect();
+        let segs = plt_segments(&lengths);
+        assert!(segs.len() > 1);
+        let mut back = Vec::new();
+        for (z, seg) in segs.iter().enumerate() {
+            assert_eq!(usize::from(seg[0]), z);
+            assert!(seg.len() + 2 <= 65535);
+            assert_eq!(seg.last().unwrap() & 0x80, 0, "a length split");
+            let mut v = 0_u32;
+            for &b in &seg[1..] {
+                v = (v << 7) | u32::from(b & 0x7f);
+                if b & 0x80 == 0 {
+                    back.push(v);
+                    v = 0;
+                }
+            }
+        }
+        assert_eq!(back, lengths);
+        // A segment is only closed where the next length would not fit.
+        for pair in segs.windows(2) {
+            assert!(pair[0].len() + 5 > 65533);
+        }
+    }
 }

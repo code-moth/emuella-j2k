@@ -91,7 +91,7 @@ For an MJ2 frame of two fields, `ej2k_open` with no flags decodes both fields wo
 | `mct` | colour transform over the first three components | on |
 | `ht`, `mixed` | HTJ2K blocks; HTMIX | off |
 | `code_block_style` | Part 1 styles: bypass 0x01, reset 0x02, terminate 0x04, causal 0x08, predictable termination 0x10, segmentation 0x20 | 0 |
-| `sop`, `eph`, `tlm`, `tile_parts_by_resolution` | markers and tile-parts | off |
+| `sop`, `eph`, `tlm`, `plt`, `tile_parts_by_resolution` | markers and tile-parts (`plt` appended after ABI version 1) | off |
 | `format` | `EJ2K_FORMAT_CODESTREAM` or `EJ2K_FORMAT_JP2` (JPH when `ht`) | codestream |
 | `guard_bits` | 0–7 | 2 |
 | `threads` | threads to code on | 1 |

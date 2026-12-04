@@ -79,6 +79,11 @@ RPCL).
   images; the list runs from the lowest resolution and the last value repeats.
 - **TLM** (`--tlm`) records tile-part lengths in the main header so a decoder can find tiles
   without walking the file. It helps large tiled files on slow storage.
+- **PLT** (`--plt`) records each packet's length in its tile-part's header, so a decoder can
+  reach a packet (a precinct, a resolution) without reading the packet headers before it.
+  Each length counts the packet's bytes in the tile-part: its SOP marker, and its header
+  unless the headers are packed into PPM or PPT. Like TLM, it costs a few bytes and is
+  counted against the rate.
 - **Tile-parts by resolution** (`--tile-parts resolution`) let a reader take all low-resolution
   data from the front of each tile.
 

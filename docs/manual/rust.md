@@ -162,7 +162,7 @@ let jp2 = engine::encode(&comps, &params)?;
 | Wavelet | `reversible` [true], `step` [1/256 of the range], `levels` [5], `decomposition` [none: Part 2 DFS, one entry per level], `kernel` [none: Part 2 ATK, `Kernel::reversible_53()`, `irreversible_53()`, `irreversible_97()`] |
 | Components | `mct` [true], `array_mct` [none: Part 2 matrix and offsets], `nlt` [none: `NonLinearity::BinaryComplement`] |
 | Blocks | `code_block` [(6, 6) exponents: 64×64], `code_block_style` [0], `ht` [false], `mixed` [false], `guard_bits` [2] |
-| Packets | `precincts` [none: maximal], `progression` [`Lrcp`], `progression_changes` [none], `sop`, `eph`, `tlm` [false], `packed_headers` [`Inline`; `Main` for PPM, `TileParts` for PPT] |
+| Packets | `precincts` [none: maximal], `progression` [`Lrcp`], `progression_changes` [none], `sop`, `eph`, `tlm` [false], `plt` [false], `packed_headers` [`Inline`; `Main` for PPM, `TileParts` for PPT] |
 | Rate | `layers` [one layer, every pass; bits per pixel, rising, `f64::INFINITY` for every pass], `layer_psnr` [none; dB, rising] |
 | ROI | `roi` [none: `Roi { x0, y0, x1, y1, components }`, max-shift] |
 | File | `jp2` [false: a bare codestream; true: JP2, or JPH when `ht`], `jp2_boxes` [`Jp2Boxes`: `icc_profile`, `capture_resolution`, `display_resolution`, `xml`, `uuid`, `channels`], `comment` |
