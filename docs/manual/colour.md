@@ -110,6 +110,17 @@ The decoded output carries no profile: it is sRGB (or what you asked for).
 The encoder embeds a profile you give it in place of the enumerated colour space
 (`--icc file.icc`, `jp2_boxes.icc_profile`, `icc_profile` in C).
 
+### Naming an enumerated colour space
+
+Without a profile, a JP2 or JPH file says sRGB for three colours or more and greyscale for
+fewer. To name another space, give it (`--color-space`, `jp2_boxes.color_space`,
+`color_space` in C and Python): sRGB (16), greyscale (17), sYCC (18) or CMYK (12, from JPX's
+list, as OpenJPEG 2.5.3 and later write it and Pillow labels its CMYK images). The samples are
+written as they are: for sYCC, give Y, Cb and Cr (subsampled if you like), usually with the
+colour transform off. With alpha left to `auto`, one component past the space's colours is
+straight alpha, so CMYK takes four colours and a fifth for alpha. A JPX file takes any
+enumerated space for its layer.
+
 ## JPX compositing and colour
 
 Rendering a JPX composition brings each layer to sRGB before compositing. sRGB, greyscale and

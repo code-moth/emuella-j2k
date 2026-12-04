@@ -397,6 +397,11 @@ typedef struct ej2k_encode_options {
     /* Appended after ABI version 1: PLT markers listing the length of each
      * packet in each tile-part. */
     uint32_t plt;
+    /* Appended after ABI version 1. With format EJ2K_FORMAT_JP2: the
+     * enumerated colour space the file names, 16 sRGB, 17 greyscale, 18 sYCC
+     * (samples Y, Cb, Cr) or 12 CMYK; 0 (default) for sRGB or greyscale by
+     * the number of colours. */
+    uint32_t color_space;
 } ej2k_encode_options;
 
 /* Fill options with the defaults; pass sizeof(*options). */

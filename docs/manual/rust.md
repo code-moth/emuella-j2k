@@ -165,7 +165,7 @@ let jp2 = engine::encode(&comps, &params)?;
 | Packets | `precincts` [none: maximal], `progression` [`Lrcp`], `progression_changes` [none], `sop`, `eph`, `tlm` [false], `plt` [false], `packed_headers` [`Inline`; `Main` for PPM, `TileParts` for PPT] |
 | Rate | `layers` [one layer, every pass; bits per pixel, rising, `f64::INFINITY` for every pass], `layer_psnr` [none; dB, rising] |
 | ROI | `roi` [none: `Roi { x0, y0, x1, y1, components }`, max-shift] |
-| File | `jp2` [false: a bare codestream; true: JP2, or JPH when `ht`], `jp2_boxes` [`Jp2Boxes`: `icc_profile`, `capture_resolution`, `display_resolution`, `xml`, `uuid`, `channels`], `comment` |
+| File | `jp2` [false: a bare codestream; true: JP2, or JPH when `ht`], `jp2_boxes` [`Jp2Boxes`: `icc_profile`, `color_space` [none: grey or sRGB by colours; 16, 17, 18 or 12], `capture_resolution`, `display_resolution`, `xml`, `uuid`, `channels`], `comment` |
 | Work | `threads` [1]; the output does not depend on it |
 
 Components may be subsampled (`dx`, `dy`); each then holds

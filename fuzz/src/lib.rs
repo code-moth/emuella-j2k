@@ -501,6 +501,8 @@ fn encoded(data: &[u8]) -> Option<EncodeParams> {
                 2 => ChannelDefinitions::Opacity,
                 _ => ChannelDefinitions::PremultipliedOpacity,
             },
+            // Each space a JP2 file may name, or none; refused with an ICC profile.
+            color_space: [None, Some(16), Some(17), Some(18), Some(12)][b.byte() as usize % 5],
         }
     } else {
         Jp2Boxes::default()

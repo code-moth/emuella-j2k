@@ -3,25 +3,12 @@
 Work that is not done yet, grouped by area. Nothing here is scheduled; the list records what
 is known to be missing so that it can be picked up later.
 
-## Encoder: features Pillow can write
+## Encoder: a feature Pillow can write
 
-Each feature in this section is something
+Digital-cinema codestreams are something
 [Pillow's JPEG 2000 plugin](https://pillow.readthedocs.io/en/stable/handbook/image-file-formats.html#jpeg-2000)
-(through OpenJPEG) can write and Emuella cannot. Both need encoder work, not
+(through OpenJPEG) can write and Emuella cannot. They need encoder work, not
 only new options in the bindings.
-
-### JP2 files labelled CMYK or YCbCr
-
-Pillow can write JP2 files whose colour specification says CMYK or YCbCr (sYCC);
-CMYK needs OpenJPEG 2.5.3 or newer.
-
-Today the JP2 and JPH writers label a file grey or sRGB by its component count,
-or with an ICC profile. Writing these two would add the enumerated colour spaces
-CMYK (12) and sYCC (18) to the JP2 writer.
-
-Until then there is a workaround: `jpx_write` takes any enumerated colour space,
-so a JPX file can already be labelled CMYK or sYCC. Python's
-`decode(to_srgb=True)` already converts sYCC to sRGB on reading.
 
 ### Digital-cinema profiles
 

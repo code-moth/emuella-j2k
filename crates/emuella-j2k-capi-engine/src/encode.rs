@@ -95,6 +95,9 @@ pub struct ej2k_encode_options {
     pub alpha: u32,
     /// Appended after ABI version 1: PLT markers listing each tile-part's packet lengths.
     pub plt: u32,
+    /// Appended after ABI version 1: with a JP2 file, the enumerated colour space the file
+    /// names (16 sRGB, 17 greyscale, 18 sYCC, 12 CMYK); 0 for sRGB or greyscale by colours.
+    pub color_space: u32,
 }
 
 impl Default for ej2k_encode_options {
@@ -140,6 +143,7 @@ impl Default for ej2k_encode_options {
             icc_profile_size: 0,
             alpha: EJ2K_ALPHA_AUTO,
             plt: 0,
+            color_space: 0,
         }
     }
 }
@@ -249,6 +253,7 @@ unsafe fn params(o: &ej2k_encode_options) -> Result<EncodeParams> {
         jp2,
         jp2_boxes: Jp2Boxes {
             icc_profile: (!icc.is_empty()).then(|| icc.to_vec()),
+            color_space: (o.color_space != 0).then_some(o.color_space),
             channels,
             ..Jp2Boxes::default()
         },

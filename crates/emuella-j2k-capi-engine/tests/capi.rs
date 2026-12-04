@@ -787,3 +787,40 @@ fn plt_is_written_when_asked() {
     o.struct_size = std::mem::offset_of!(ej2k_encode_options, plt) as u32;
     assert!(!has_plt(encode(&planes, 8, &o).bytes()));
 }
+
+#[test]
+fn colour_spaces_are_named_when_asked() {
+    let planes = pattern(9, 7, 4, 255);
+    let mut o = encode_options();
+    (o.width, o.height, o.format) = (9, 7, EJ2K_FORMAT_JP2);
+    let named = |o: &ej2k_encode_options| {
+        let (_, info) = emuella_j2k_engine::codestream_of(encode(&planes, 8, o).bytes()).unwrap();
+        let info = info.unwrap();
+        (info.color_space, info.channel_definitions.len())
+    };
+    // RGBA by default; CMYK of four colours when asked.
+    assert_eq!(named(&o), (Some(16), 4));
+    o.color_space = 12;
+    assert_eq!(named(&o), (Some(12), 0));
+    // A space a JP2 file cannot name is refused.
+    o.color_space = 14;
+    let comps: Vec<ej2k_component> = planes
+        .iter()
+        .map(|p| ej2k_component {
+            samples: p.as_ptr(),
+            stride: 0,
+            precision: 8,
+            is_signed: 0,
+            dx: 1,
+            dy: 1,
+        })
+        .collect();
+    let mut out = null_mut();
+    // SAFETY: live locals.
+    let status = unsafe { ej2k_encode(comps.as_ptr(), comps.len(), &o, &mut out) };
+    assert_ne!(status, EJ2K_OK);
+    // A caller built before `color_space` was appended gets the default.
+    o.color_space = 12;
+    o.struct_size = std::mem::offset_of!(ej2k_encode_options, color_space) as u32;
+    assert_eq!(named(&o), (Some(16), 4));
+}

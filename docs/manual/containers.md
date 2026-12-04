@@ -14,8 +14,8 @@
 (enumerated space, or an ICC profile by method 2 or 3), palette, component mapping, channel
 definitions, resolution. `info` lists every box.
 
-**Written**: the codestream with an enumerated colour space (sRGB or grey by component count),
-or an ICC profile; capture and display resolutions; XML and UUID boxes; channel definitions for
+**Written**: the codestream with an enumerated colour space (sRGB or grey by component count,
+or sRGB, grey, sYCC or CMYK as asked), or an ICC profile; capture and display resolutions; XML and UUID boxes; channel definitions for
 straight or premultiplied alpha.
 
 ```sh

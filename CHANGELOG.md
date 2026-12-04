@@ -17,10 +17,13 @@ brackets are pull requests in the original development repository, which is not 
   renders sYCC and ICC-profiled colours as sRGB. Each is checked against Pillow.
 - Encoder: PLT markers (`plt`) listing each tile-part's packet lengths, in the CLI (`--plt`),
   C (`plt`, appended to `ej2k_encode_options`) and Python (`plt=True`, as Pillow's).
-- Documentation: `docs/planned.md` lists work not done yet: encoder features (JP2
-  files labelled CMYK or sYCC, digital-cinema profiles, exact gains for small tiles, settings per
-  component, ROI per tile, refinement in later HT layers), the Part 2 extensions the decoder
-  refuses, speed work and the crates.io release.
+- JP2 and JPH files labelled sYCC or CMYK (or sRGB or grey as asked): `Jp2Boxes::color_space`,
+  `--color-space`, `color_space` in C and Python (as Pillow labels YCbCr and CMYK images); with
+  default alpha, one component past the space's colours is alpha.
+- Documentation: `docs/planned.md` lists work not done yet: encoder features (digital-cinema
+  profiles, exact gains for small tiles, settings per component, ROI per tile, refinement in
+  later HT layers), the Part 2 extensions the decoder refuses, speed work and the crates.io
+  release.
 
 ## [0.1.0] — not yet tagged
 

@@ -131,10 +131,15 @@ fn structure_layout() {
         assert_eq!(size_of::<ej2k_decode_options>(), 40 + 8 * 4);
         assert_eq!(size_of::<ej2k_plane>(), 40 + 8);
         assert_eq!(size_of::<ej2k_component>(), 32);
-        assert_eq!(size_of::<ej2k_encode_options>(), 26 * 4 + 9 * 8 + 8);
+        // alpha, plt and color_space appended, then padding to 8.
+        assert_eq!(size_of::<ej2k_encode_options>(), 26 * 4 + 9 * 8 + 16);
         assert_eq!(
             std::mem::offset_of!(ej2k_encode_options, alpha),
             26 * 4 + 9 * 8
+        );
+        assert_eq!(
+            std::mem::offset_of!(ej2k_encode_options, color_space),
+            26 * 4 + 9 * 8 + 8
         );
     }
 }

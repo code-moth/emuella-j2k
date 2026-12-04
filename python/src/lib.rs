@@ -781,6 +781,31 @@ fn progression(name: &str) -> PyResult<engine::Progression> {
     })
 }
 
+/// `color_space=`: None, an enumerated colour space's number, or "srgb", "grey" ("gray"),
+/// "sycc" ("ycbcr") or "cmyk".
+fn enumerated_space(space: Option<&Bound<'_, PyAny>>) -> PyResult<Option<u32>> {
+    let Some(space) = space.filter(|s| !s.is_none()) else {
+        return Ok(None);
+    };
+    if let Ok(n) = space.extract::<u32>() {
+        return Ok(Some(n));
+    }
+    let name: String = space.extract().map_err(|_| {
+        PyTypeError::new_err("color_space is an int or one of 'srgb', 'grey', 'sycc', 'cmyk'")
+    })?;
+    Ok(Some(match name.to_ascii_lowercase().as_str() {
+        "srgb" | "rgb" => 16,
+        "grey" | "gray" | "greyscale" | "grayscale" | "l" => 17,
+        "sycc" | "ycbcr" | "ycc" => 18,
+        "cmyk" => 12,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "color_space {name:?} is not 'srgb', 'grey', 'sycc' or 'cmyk'"
+            )));
+        }
+    }))
+}
+
 /// `alpha=`: None for the last of two or four components straight alpha, True or
 /// "straight", "premultiplied", False or "none".
 fn alpha_kind(alpha: Option<&Bound<'_, PyAny>>) -> PyResult<engine::ChannelDefinitions> {
@@ -874,7 +899,7 @@ fn exponent(size: u32) -> PyResult<u8> {
     ht=None, mixed=false, tiles=None, progression="LRCP", codeblock=(64, 64), precision=None,
     mct=None, subsampling=None, format="j2k", sop=false, eph=false, tlm=false, plt=false, comment=None, threads=None, alpha=None,
     origin=(0, 0), tile_origin=(0, 0), precincts=None, icc_profile=None, xml=None, xmp=None,
-    capture_resolution=None, display_resolution=None))]
+    capture_resolution=None, display_resolution=None, color_space=None))]
 #[allow(clippy::too_many_arguments)]
 fn encode<'py>(
     py: Python<'py>,
@@ -908,8 +933,15 @@ fn encode<'py>(
     xmp: Option<&Bound<'py, PyAny>>,
     capture_resolution: Option<(f64, f64)>,
     display_resolution: Option<(f64, f64)>,
+    color_space: Option<&Bound<'py, PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let format = format.to_ascii_lowercase();
+    let color_space = enumerated_space(color_space)?;
+    if color_space.is_some() && format == "j2k" {
+        return Err(PyValueError::new_err(
+            "color_space is for a file: format 'jp2', 'jph' or 'jpx'",
+        ));
+    }
     let precincts = precinct_exponents(precincts)?;
     let xml: Vec<String> = match xml.filter(|x| !x.is_none()) {
         None => Vec::new(),
@@ -1042,7 +1074,8 @@ fn encode<'py>(
         levels,
         code_block: (exponent(codeblock.0)?, exponent(codeblock.1)?),
         progression: self::progression(progression)?,
-        mct: mct.unwrap_or(alike),
+        // sYCC's samples are already decorrelated.
+        mct: mct.unwrap_or(alike && color_space != Some(18)),
         ht,
         mixed,
         sop,
@@ -1058,6 +1091,7 @@ fn encode<'py>(
                 channels.clone()
             },
             icc_profile,
+            color_space: color_space.filter(|_| format != "jpx"),
             capture_resolution,
             display_resolution,
             xml,
@@ -1071,9 +1105,14 @@ fn encode<'py>(
     // A JPX file's channel definitions are its compositing layer's.
     let jpx = engine::JpxParams {
         layers: vec![engine::JpxLayerParams {
-            channel_definitions: channels.definitions(comps.len()).map_err(py_err)?,
+            channel_definitions: match color_space {
+                Some(space) => channels.definitions_in(comps.len(), space),
+                None => channels.definitions(comps.len()),
+            }
+            .map_err(py_err)?,
             ..Default::default()
         }],
+        color_spaces: color_space.into_iter().collect(),
         ..Default::default()
     };
     let out = py
