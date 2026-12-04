@@ -29,8 +29,9 @@ precision and sign, and the 13 it refuses are refused here too.
 ## Colour transforms inside the codestream
 
 The reversible (RCT) and irreversible (ICT) component transforms are part of decoding and are
-always undone: you get R, G, B, not Y, Cb, Cr, from an RGB file. Part 2's array-based transform
-(irreversible decorrelation) is undone the same way.
+always undone: you get R, G, B, not Y, Cb, Cr, from an RGB file. Part 2's multiple component
+transforms (array decorrelation, SERM, dependency and wavelet-based) are undone the same way,
+and its non-linear point transforms (binary complement, gamma, lookup table) applied last.
 
 ## sYCC
 
@@ -124,5 +125,8 @@ enumerated space for its layer.
 ## JPX compositing and colour
 
 Rendering a JPX composition brings each layer to sRGB before compositing. sRGB, greyscale and
-sYCC layers are handled directly; other colour goes through a `ColourConvert` hook you supply
-from Rust (for example, one that calls the ICC engine) and is refused by the command.
+sYCC layers are handled directly, as are layers whose H.273 code points (`colr` method 5) name
+one of them; other colour goes through a `ColourConvert` hook you supply from Rust (for
+example, one that calls the ICC engine) and is refused by the command. Channels of a
+non-integer pixel format (`pxfm`: fixed point, floats, mantissa and exponent) are drawn as
+intensities, 1.0 the full one, clamped to 0 to 1.

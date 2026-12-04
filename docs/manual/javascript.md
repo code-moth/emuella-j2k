@@ -2,7 +2,8 @@
 
 `emuella-j2k-wasm` compiles the engine to WebAssembly with wasm-bindgen. It decodes, describes
 and encodes JPEG 2000 and HTJ2K in browsers, web workers and Node.js, with no plugin and no
-server round trip. It reads bare codestreams and JP2, JPH, JPX and Motion JPEG 2000 files. The
+server round trip. It reads bare codestreams and JP2, JPH, JPX and Motion JPEG 2000 files, and
+writes JPX files of several codestreams (`jpxWrite`). The
 option tables are in [`wasm/README.md`](../../wasm/README.md); this page shows how to use it.
 
 ## Building
@@ -91,7 +92,27 @@ download(new Blob([jph], { type: 'image/jph' }), 'canvas.jph');
 Encoding takes `Uint8Array`, `Uint8ClampedArray` (an `ImageData`'s `data`) or `Uint16Array`
 samples. Without `alpha`, the fourth channel of RGBA input is dropped. With `alpha`, it is kept
 and the JP2 file's channel definitions mark it as straight (`true`, `"straight"`) or
-premultiplied (`"premultiplied"`) opacity.
+premultiplied (`"premultiplied"`) opacity. Every Part 2 coding option of the engine is an
+`encode` option too (`decomposition`, `subLevels`, `kernel`, `arrayMct`, `dcOffsets`,
+`deadZone`, `tcq`, `nlt` with `nltParams`, `bypassExtension`).
+
+## Writing a JPX file
+
+```js
+import { encode, jpxWrite } from './pkg/emuella_j2k_wasm.js';
+const background = encode(bg.data, bg.width, bg.height, { jp2: false });
+const logo = encode(lg.data, lg.width, lg.height, { jp2: false, alpha: true });
+const jpx = jpxWrite([background, logo], {
+  layers: [{ codestreams: [0] }, { codestreams: [1], opacity: 'last' }],
+  composition: { width: bg.width, height: bg.height, sets: [
+    { instructions: [{ offset: [0, 0] }, { offset: [16, 16] }] },
+  ] },
+});
+```
+
+`jpxWrite` also takes `colorSpaces`, `fragmentSize`, layer `channelDefinitions`,
+`colourParams` (H.273) and `pixelFormats`, instruction `size`, `life`, `crop` and `rotation`,
+compositing layer `extensions` and `multipleCodestreams`; see the README's table.
 
 ## Node.js
 

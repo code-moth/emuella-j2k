@@ -62,7 +62,8 @@ layer extensions box (`jclx`) repeats its codestream and compositing layer heade
 codestreams renumbered, and `JpxScene::extensions` their presentation threads. A global
 presentation thread is the composition's frames, then each extension's thread
 (`JpxScene::presentation(t)`, `presentation_threads`); `render_frame` draws one, over what
-the composition left in the background. At most 65,535 codestreams and layers.
+the composition left in the background, its duration cut short where a later extension's
+LIFE-START begins (M.11.22). At most 65,535 codestreams and layers.
 
 ### Writing
 
@@ -77,6 +78,10 @@ instruction sets (a presentation thread) and the box with its LIFE-START. A laye
 codestreams are numbered as a reader takes them: the top level's as they are, the extension's
 first replica's from the top level's count on. `multiple_codestreams` puts the extensions'
 codestreams in one multiple codestream box (`j2cx`).
+
+The same parameters are in the C API (`ej2k_write_jpx_with`), Python (`jpx_write`) and
+WebAssembly (`jpxWrite`); the command line's `jpx pack` writes one layer a codestream, with
+pixel formats and H.273 colour.
 
 ### Pixel formats and parameterized colour
 

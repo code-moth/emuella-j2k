@@ -55,8 +55,10 @@ request (area, reduction, components, layers) decodes only the code-blocks that 
 ```text
 Source ─▶ main header + SOT index ─▶ tiles the area meets ─▶ packets (layers ≤ L)
        ─▶ code-blocks (Part 1: own MQ/EBCOT decoder; HT: own HT decoder over -ht's tables)
-       ─▶ dequantization ─▶ inverse DWT (5-3, 9-7, ATK; DFS) over the area's reach
-       ─▶ inverse MCT / array MCT / NLT ─▶ planes ─▶ apply_jp2 ─▶ ICC
+       ─▶ dequantization (scalar, variable dead-zone, TCQ; per precinct with QPD/QPC)
+       ─▶ visual masking ─▶ inverse DWT (5-3, 9-7, ATK; DFS, ADS) over the area's reach
+       ─▶ inverse RCT/ICT, or Part 2's component transform stages ─▶ level shift or DCO
+       ─▶ NLT ─▶ planes ─▶ apply_jp2 ─▶ ICC
 ```
 
 Its arithmetic deliberately follows OpenJPEG's (lifting order and band scaling of the 9-7, step
@@ -81,7 +83,8 @@ With the `general` feature (default), the facade's decode calls choose:
 `engine::encode` takes component planes and `EncodeParams`:
 
 ```text
-planes ─▶ DC shift ─▶ MCT (RCT/ICT/array) ─▶ forward DWT per tile ─▶ quantization
+planes ─▶ NLT's inverse ─▶ DC shift or DCO ─▶ MCT (RCT/ICT/array) ─▶ forward DWT per tile
+       ─▶ quantization (scalar, variable dead-zone, or TCQ's Viterbi search)
        ─▶ code-blocks on threads (Part 1, HT, or both for HTMIX; ROI shift)
        ─▶ rate control (PCRD-opt to rates or PSNRs) ─▶ layers ─▶ packets in progression order
        ─▶ codestream (SOP/EPH, PPM/PPT, TLM, tile-parts) ─▶ JP2/JPH boxes

@@ -61,13 +61,24 @@ DFS and ATK files are checked against OpenJPH on a Kakadu-written file and on th
 Array transforms are checked on OpenJPEG's permutation files and the encoder's own (no other
 decoder at hand reads them). NLT binary complement is checked by hand and on the encoder's files.
 
+The rest of Part 2 was implemented from T.801 (06/2021) and is checked against values worked
+by hand from its equations, and by round trips through the encoder where it writes them:
+ADS against Figure F.14 and Annex O's FBI and SPACL decompositions; the component transforms
+(dependency, decorrelation, SERM, wavelet-based, in series, in tile-part headers, CBD with
+another component count) against Annex J's equations and O.3.2's example; DCO, variable
+scalar and trellis-coded quantization, visual masking, NLT gamma and tables, NLT in tile-part
+headers and QPD/QPC against Annexes B to E and K and A.3.11–12. No other implementation was
+at hand to read or write any of them.
+
 ## Containers
 
 - **MJ2**: FFmpeg's decode of its QuickTime JPEG 2000 files equals the engine's, frame by frame;
   FFmpeg reads the files `mj2_file` and `mj2_movie` write, decodes their frames as the engine
   does, and its stream copy of copied audio gives back the source bytes.
-- **JPX**: OpenJPEG decodes the first codestream of a contiguous JPX file exactly; compositing
-  is checked by round trips (its box layouts await review against the text).
+- **JPX**: OpenJPEG decodes the first codestream of a contiguous JPX file exactly; compositing,
+  compositing layer extensions, pixel formats and H.273 colour are checked by round trips and
+  by files built box by box from T.801 (06/2021) Annex M; no independent compositor was at
+  hand.
 
 ## ICC
 
@@ -103,6 +114,9 @@ release workflows are run by hand.
 
 The points written without the standards' texts are listed in
 [`docs/review/unverified-points.md`](../review/unverified-points.md) for a reviewer: the T.803
-tolerance tables as transcribed, several Part 2 marker details (notably the Rsiz capability bits
-the encoder writes for DFS and ATK), JPX `opct`/`creg`/LIFE layouts, MJ2 field-order values, and
-three black-point detection rules fitted to littleCMS.
+tolerance tables as transcribed, JPX `opct`/`creg`/LIFE layouts, MJ2 field-order values, and
+three black-point detection rules fitted to littleCMS. The Part 2 points have since been
+checked against T.801 (06/2021); the readings that remain are of misprints and open choices
+in that text (SERM's example, C-3's sign, K-3's normalization, the QPD/QPC field sizes, the
+extended SOT's length, CBD output sizes, pixel-format rendering), awaiting an independent
+implementation.
