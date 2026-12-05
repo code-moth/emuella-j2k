@@ -7,6 +7,11 @@ brackets are pull requests in the original development repository, which is not 
 
 ## [Unreleased]
 
+### Changed
+- Engine: `Source` requires `Send` as well as `Sync`, so a `Codestream` is `Send` and can be
+  kept once opened rather than opened again. A `Source` that is `Sync` but not `Send` no longer
+  qualifies.
+
 ### Added
 - JPX writing with layers, a composition and compositing layer extensions in the bindings:
   Python `jpx_write(..., layers=, composition=, extensions=, multiple_codestreams=)` (dicts),
