@@ -42,8 +42,10 @@ fn requantized(cs: &[u8], style: u8, body: impl Fn(&[u16]) -> Vec<u8>) -> Vec<u8
     let sq = cs[at + 4];
     // Style 2's steps, 16 bits a band.
     let steps: Vec<u16> = cs[at + 5..at + 2 + len]
-        .chunks_exact(2)
-        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_be_bytes(c))
         .collect();
     assert_eq!(sq & 31, 2, "the encoder writes scalar expounded");
     let mut new = vec![(sq & 0xe0) | style];
