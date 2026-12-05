@@ -3,7 +3,7 @@
 //! `tests/data/make_fixtures.py`), and its own areas, threads, stops and damage.
 
 use emuella_j2k_engine::{
-    DecodeParams, Error, Plane, codestream_of, decode, decode_stoppable, parse,
+    DecodeParams, Error, Plane, codestream_of, decode, decode_stoppable, decode_with_stop, parse,
 };
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
@@ -135,6 +135,21 @@ fn components_stop_and_limits() {
     assert_eq!(
         decode_stoppable(&parse(cs).unwrap(), &DecodeParams::default(), Some(&stop)),
         Err(Error::Stopped)
+    );
+    // A stop function is asked as the flag is read: true stops, false lets the decode run.
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let stopping = || {
+        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    };
+    assert_eq!(
+        decode_with_stop(&parse(cs).unwrap(), &DecodeParams::default(), &stopping),
+        Err(Error::Stopped)
+    );
+    assert!(asked.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    assert_eq!(
+        decode_with_stop(&parse(cs).unwrap(), &DecodeParams::default(), &|| false),
+        decode(&parse(cs).unwrap(), &DecodeParams::default())
     );
     let limited = DecodeParams {
         max_samples: Some(100),

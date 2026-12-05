@@ -24,7 +24,7 @@ set by the caller, decodes can be stopped, and refusals are errors, never aborts
 |---|---|---|---|---|---|---|
 | samples delivered | `DecodeParams::max_samples` | `DecodeLimits::max_output_samples` (default 256 Mi) | `max_samples` | `max_samples=` | `maxSamples` (default 64 Mi) | `--max-samples` |
 | threads | `threads` | `parallel` feature | `threads` | `threads=` | — (one) | `--threads` |
-| stop | `decode_stoppable` + `AtomicBool` | — | `ej2k_stop_*` | — | — | — |
+| stop | `decode_stoppable` + `AtomicBool`, or `decode_with_stop` + a function | — | `ej2k_stop_*` | — | — | — |
 | JPX render work | `RenderOptions::max_samples`, `max_work` | — | — | — | — | — |
 | JPIP | `Config`, `Limits` | — | — | — | — | `serve --max-*` |
 
@@ -32,8 +32,8 @@ Choose `max_samples` from the memory you can spare: the engine holds 4 bytes per
 working space for the tiles being decoded.
 
 For a service decoding untrusted uploads, a reasonable starting point is: a sample limit that
-fits your memory budget per request, one or two threads per request, a stop flag tied to a
-timeout, and the reduction or area you actually need (decoding a thumbnail with `reduce` costs a
+fits your memory budget per request, one or two threads per request, a stop flag or stop
+function tied to a timeout, and the reduction or area you actually need (decoding a thumbnail with `reduce` costs a
 fraction of the full decode).
 
 ## Error kinds
