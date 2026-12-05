@@ -222,7 +222,12 @@ unsafe fn layer(l: &ej2k_jpx_layer) -> Result<JpxLayerParams> {
             EJ2K_OPACITY_CHROMA_KEY => Some(Opacity::ChromaKey(key.to_vec())),
             o => return argument(format!("opacity {o} is none of EJ2K_OPACITY_*")),
         },
-        channel_definitions: defs.chunks_exact(3).map(|d| (d[0], d[1], d[2])).collect(),
+        channel_definitions: defs
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|&[a, b, c]| (a, b, c))
+            .collect(),
         colour_params: (l.has_colour_params != 0).then_some(ColourParams {
             primaries: l.primaries,
             transfer: l.transfer,
