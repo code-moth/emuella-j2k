@@ -120,7 +120,10 @@ pub(crate) fn unsupported<T>(message: impl Into<String>) -> Result<T> {
 }
 
 /// Bytes the decoder reads from: a slice in memory, a file, or anything read by position.
-pub trait Source: Sync {
+///
+/// `Send` as well as `Sync`, so an opened [`Codestream`] is `Send` and can be kept and moved
+/// between threads rather than opened again.
+pub trait Source: Send + Sync {
     /// The number of bytes.
     fn len(&self) -> u64;
     /// Whether there are none.
@@ -332,3 +335,9 @@ impl Stop<'_> {
         }
     }
 }
+
+// An opened codestream can be kept by a caller that must itself be `Send` and `Sync`.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Codestream<'static>>();
+};
